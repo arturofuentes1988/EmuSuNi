@@ -43,7 +43,10 @@
     openbor: { on: "", ra: 0, st: 0, ch: 0, bios: "no", pl: 4, files: ".pak", note: "n_openbor" },
     // (v00.25) The PS Vita, experimental: Vita3K, with the player's own firmware 3.74 and vita-keys.txt (src/Vita.cpp);
     // no achievements, states nor cheats (Achievements.cpp, IngameMenu.cpp); a .vpk or a decrypted dump's .zip.
-    psvita: { on: "", ra: 0, st: 0, ch: 0, bios: "vita", pl: 1, files: ".vpk .zip", note: "n_vita" }
+    psvita: { on: "", ra: 0, st: 0, ch: 0, bios: "vita", pl: 1, files: ".vpk .zip", note: "n_vita" },
+    // (v00.26) The GameCube, experimental: Dolphin (src/Systems.cpp); no BIOS, no achievements yet (Achievements.cpp:
+    // ConsoleId 0), save states with their disc; GameCube discs only, no Wii; a game on several discs is one game.
+    gamecube: { on: "", ra: 0, st: 1, ch: 0, bios: "no", pl: 4, files: ".iso .gcm .rvz .gcz .ciso .wia .tgc .dol .m3u", note: "n_gc" }
   };
   var ONLINE = { friends: "on_friends", link: "on_link", wfc: "on_wfc", psp: "on_psp", dcnet: "on_dcnet" };
   // (v2) The online badge's server, short; "own" EmuSuNi's server, "comm" the community's.
@@ -53,7 +56,7 @@
                vita: "bios_vita" };
   // (v2) The filters: each console's maker.
   var MAKER = { snes: "nintendo", nes: "nintendo", n64: "nintendo", gb: "nintendo", gbc: "nintendo", gba: "nintendo",
-                nds: "nintendo", "3ds": "nintendo", ps1: "sony", psp: "sony", psvita: "sony", dc: "sega", naomi: "sega",
+                nds: "nintendo", "3ds": "nintendo", gamecube: "nintendo", ps1: "sony", psp: "sony", psvita: "sony", dc: "sega", naomi: "sega",
                 atomiswave: "sega", sg1000: "sega", sms: "sega", gg: "sega", md: "sega", saturn: "sega",
                 atari2600: "atari", atari7800: "atari", atarijaguar: "atari", pce: "other", arcade: "other",
                 openbor: "other" };
