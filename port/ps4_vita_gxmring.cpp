@@ -8,10 +8,10 @@
 // game's thread and a delete in the renderer's. On the console a draw costs 8.6 microseconds (Uncharted, 01.78), 19
 // times the PC's.
 //
-// What (the port's table, ps4_vita_sys.h: "gxmringcount", 49, and "gxmring", 48, both OFF):
-//   "count" (the file vita-gxmringcount-on; the PC EMUSUNI_VITA_GXMRINGCOUNT=1): the same ways as ever, counted: a line every 2^20 commands
+// What (the port's table, ps4_vita_sys.h: "gxmringcount", 49, OFF, and "gxmring", 48, ON since 00.26):
+//   "count" (the files vita-gxmring-off and vita-gxmringcount-on; the PC EMUSUNI_VITA_GXMRING=0 EMUSUNI_VITA_GXMRINGCOUNT=1): the same ways as ever, counted: a line every 2^20 commands
 //           says how many came from the game's ring and how many with new.
-//   on      (the file vita-gxmring-on; the PC EMUSUNI_VITA_GXMRING=1): each immediate context gets a ring of its own of 32,768 commands
+//   on      (by default; the file vita-gxmring-off turns it off; the PC EMUSUNI_VITA_GXMRING=0): each immediate context gets a ring of its own of 32,768 commands
 //           (the emulator's memory, not the game's), used first; full, the game's ring and then new as ever. The
 //           renderer frees in the order it got them, as with the game's ring: a count of frees. And the thread that
 //           makes commands and the renderer's each get an arena of the app's heap of their own (ps4_heap_thread_arena,
@@ -70,9 +70,9 @@ int Mode() {
     if (s_mode.compare_exchange_strong(none, want)) {
         emusuni_vita_log("vita: gxmring: the GPU library's commands: %s",
                          want == 2 ? "a ring of the emulator's own (32768 commands) first, and arenas of their own for the "
-                                     "threads that make and free them (the file vita-gxmring-on; read once)"
-                         : want == 1 ? "as ever, counted (the file vita-gxmringcount-on; read once)"
-                                     : "as ever (the files vita-gxmring-on / vita-gxmringcount-on change it; read once)");
+                                     "threads that make and free them (the file vita-gxmring-off turns it off; read once)"
+                         : want == 1 ? "as ever, counted (the files vita-gxmring-off and vita-gxmringcount-on; read once)"
+                                     : "as ever (the file vita-gxmring-off; vita-gxmringcount-on with it counts them; read once)");
     }
     return s_mode.load(std::memory_order_acquire);
 }

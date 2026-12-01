@@ -62,8 +62,8 @@ private:
 // Azahar / Citra .txt (CTRPF's): its cheats made the game's list, all off - as Find Cheats Online's CTRPF file -, never
 // Azahar's own file (saves/3ds/Azahar/cheats/<title ID>.txt), so that none is on twice.
 bool Importable(SystemId system);
-// A folder's subfolders and .cht files - (the 3DS) .txt too -, by name (hidden ones and the drives' system folders left
-// out; 5000 at most).
+// A folder's subfolders and .cht files - (the 3DS) .txt too; ((02.04) the Arcade) its .ini files instead -, by name
+// (hidden ones and the drives' system folders left out; 5000 at most).
 struct Folder
 {
   std::vector<std::string> folders;
@@ -71,7 +71,7 @@ struct Folder
   bool readable = false, cut = false;
   std::string error;  // why it can't be opened
 };
-Folder ReadFolder(const std::string& dir, bool txt = false);
+Folder ReadFolder(const std::string& dir, bool txt = false, bool ini = false);
 // What a file chosen is read as: a RetroArch .cht (the Dreamcast's addresses; the 3DS's Gateway / Action Replay codes),
 // or an Azahar cheats file (a 3DS game's .txt: "[Name]", then lines of 8 + 8 hexadecimal digits) made a .cht.
 enum class Kind
@@ -80,6 +80,9 @@ enum class Kind
   ChtDreamcast,
   Cht3ds,
   Azahar,
+  // ((02.04, Lei) The Arcade's: a FinalBurn Neo .ini (its "cheat" lines), copied as <set>.ini.new beside the game's
+  // file - `to` -, put in place as the game starts (src/ArcadeCheats.h).
+  Fbneo,
 };
 Kind KindFor(SystemId system, const std::string& file);
 enum class Import
@@ -89,6 +92,7 @@ enum class Import
   NotCht,      // not a RetroArch .cht ("cheats = N", then cheatN_...)
   NotAzahar,   // (01.89) not Azahar's form
   No3dsCodes,  // (01.89) a .cht for the 3DS without a code of Gateway / Action Replay lines
+  NotFbneo,    // (02.04) not a FinalBurn Neo cheat file (no "cheat" line)
   Unreadable,
   TooBig,      // over 4 MB
   NotWritten,  // nothing changed

@@ -90,6 +90,9 @@ struct Frame
   void* staging_data = nullptr;
   bool upload = false;
   uint32_t upload_w = 0, upload_h = 0, upload_row = 0;
+  // ((02.12) UpdateTexture) A texture's new pixels in the staging buffer instead, for this frame.
+  VkImage texture_upload = VK_NULL_HANDLE;
+  uint32_t texture_w = 0, texture_h = 0;
   // The image's pixels as the CPU sees them (linear, host-visible), for screenshots.
   const uint8_t* pixels = nullptr;
   size_t row_bytes = 0;
@@ -108,6 +111,7 @@ struct Texture
   VkDescriptorSet set = VK_NULL_HANDLE;
   VkDeviceSize offset = 0, size = 0;  // in the arena
   bool arena = false;
+  uint32_t width = 0, height = 0;  // ((02.12) UpdateTexture's check)
 };
 
 VkInstance s_instance = VK_NULL_HANDLE;
@@ -1699,6 +1703,22 @@ void Display::EndFrame()
             VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
   }
+  else if (frame.texture_upload != VK_NULL_HANDLE)
+  {
+    // ((02.12) UpdateTexture) A texture's new pixels (a game's video), the same way.
+    Barrier(frame.commands, frame.texture_upload, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy copy = {};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {frame.texture_w, frame.texture_h, 1};
+    vkCmdCopyBufferToImage(frame.commands, frame.staging, frame.texture_upload, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &copy);
+    Barrier(frame.commands, frame.texture_upload, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+  }
+  frame.texture_upload = VK_NULL_HANDLE;
   // The GPU filters' passes into their images (the last one draws inside the render pass).
   GpuFilter::Record(frame.commands, s_current);
   VkClearValue clear = {};
@@ -1834,8 +1854,30 @@ ImTextureID Display::CreateTexture(const void* rgba, uint32_t width, uint32_t he
   vkCreateImageView(s_device, &view, nullptr, &texture.view);
   texture.set = ImGui_ImplVulkan_AddTexture(s_sampler, texture.view,
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  texture.width = width;
+  texture.height = height;
   s_textures.push_back(texture);
   return reinterpret_cast<ImTextureID>(texture.set);
+}
+
+bool Display::UpdateTexture(ImTextureID id, const void* rgba, uint32_t width, uint32_t height)
+{
+  if (!rgba || width == 0 || height == 0 || static_cast<VkDeviceSize>(width) * height * 4 > GAME_STAGING_SIZE)
+    return false;
+  const auto it = std::find_if(s_textures.begin(), s_textures.end(),
+                               [&](const Texture& t) { return reinterpret_cast<ImTextureID>(t.set) == id; });
+  if (it == s_textures.end() || it->width != width || it->height != height)
+    return false;
+  // The frame EndFrame renders next (as UploadGameFrame): its staging buffer may still be read by the GPU.
+  Frame& frame = s_frames[(s_current + 1) % IMAGES];
+  if (frame.upload)
+    return false;  // (a game's picture waits there)
+  vkWaitForFences(s_device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+  std::memcpy(frame.staging_data, rgba, static_cast<size_t>(width) * height * 4);
+  frame.texture_upload = it->image;
+  frame.texture_w = width;
+  frame.texture_h = height;
+  return true;
 }
 
 void Display::DestroyTexture(ImTextureID id)
@@ -1847,6 +1889,11 @@ void Display::DestroyTexture(ImTextureID id)
     {
       QueueGuard lock(QUEUE_OTHER);
       vkDeviceWaitIdle(s_device);
+    }
+    for (Frame& frame : s_frames)
+    {
+      if (frame.texture_upload == it->image)
+        frame.texture_upload = VK_NULL_HANDLE;  // ((02.12) its new pixels, waiting: not copied into a gone image)
     }
     ImGui_ImplVulkan_RemoveTexture(it->set);
     vkDestroyImageView(s_device, it->view, nullptr);

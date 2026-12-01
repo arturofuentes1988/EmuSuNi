@@ -51,6 +51,8 @@ public:
   // A NAOMI's or Atomiswave's Arcade Button: TEST (its operator menu) or SERVICE, chosen with Left / Right.
   bool ArcadeTest() const { return m_arcade_test; }
   void Toast(const std::string& text, float seconds = 2.2f);
+  // ((01.94) One is on the screen now: a notice for later waits for it to end.)
+  bool ToastShown() const { return m_toast_time > 0.0f && !m_toast.empty(); }
   void Draw(ImDrawList* dl, float dt);
   // Changed while the menu was open: the emulator applies them.
   bool TakeSettingsChanged();

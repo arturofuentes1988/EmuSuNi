@@ -79,6 +79,33 @@ if [ -n "$MUGEN_OBJECT" ]; then
     cp -r "$MUGEN_OUT/mugen-engine" "$STAGE/mugen"
     cp "$MUGEN_OUT/ikemen-go-license.txt" "$STAGE/licenses/ikemen-go-license.txt"
 fi
+# The GameCube's: Dolphin's Sys folder - its own free GameCube fonts and DSP ROM, its shaders and the GameCube games'
+# fixes (GameSettings), about 4 MB - in /app0/dolphin/dolphin-emu/Sys, which the core reads (src/Emulator.cpp: its system
+# folder) and never writes; only in a build that has its core (build.sh with-gamecube): from beside its object, where
+# scripts/build-gamecube-core.sh trims it. Nothing of Nintendo's.
+GAMECUBE_OBJECT="$(grep "^GAMECUBE_CORE_OBJECT:FILEPATH=." "$BUILD/CMakeCache.txt" 2>/dev/null | cut -d= -f2- || true)"
+if [ -n "$GAMECUBE_OBJECT" ]; then
+    GAMECUBE_OUT="$(dirname "$GAMECUBE_OBJECT")"
+    if [ ! -f "$GAMECUBE_OUT/dolphin-sys/GC/dsp_rom.bin" ]; then
+        echo "package: no dolphin-sys beside $GAMECUBE_OBJECT: build-gamecube-core.sh again" >&2
+        exit 1
+    fi
+    mkdir -p "$STAGE/dolphin/dolphin-emu"
+    cp -r "$GAMECUBE_OUT/dolphin-sys" "$STAGE/dolphin/dolphin-emu/Sys"
+    # (01.97) All of it in one zip, /app0/dolphin/Sys.zip: its 728 small files (1.2 MB) took 46 MB of the package,
+    # 64 KiB each at least - 01.96 weighed 236 MB for it. The app unpacks it once into the player's system folder
+    # (<system>/dolphin/dolphin-emu/Sys: src/AssetPack.h's Unpack, src/Emulator.cpp) and gives the core that folder.
+    # Only with an app that does (its log line in the eboot); EMUSUNI_DOLPHIN_LOOSE=1 leaves the files loose, as before.
+    if [ "${EMUSUNI_DOLPHIN_LOOSE:-0}" = 1 ]; then
+        echo "Dolphin's Sys loose (EMUSUNI_DOLPHIN_LOOSE=1)"
+    elif ! LC_ALL=C grep -q -a -F "gamecube: its files (Sys.zip)" "$STAGE/eboot.bin"; then
+        echo "Dolphin's Sys loose: this eboot's app doesn't unpack Sys.zip"
+    else
+        mapfile -t DOLPHIN_FILES < <(ls "$STAGE/dolphin/dolphin-emu/Sys")
+        python3 -I "$HERE/make-asset-pack.py" -o "$STAGE/dolphin/Sys.zip" "$STAGE/dolphin/dolphin-emu/Sys" "${DOLPHIN_FILES[@]}"
+        rmdir "$STAGE/dolphin/dolphin-emu/Sys" "$STAGE/dolphin/dolphin-emu"
+    fi
+fi
 # FinalBurn Neo's high-score table (hiscore.dat: the games keep their scores, with Hiscores enabled),
 # which the app copies to /data/EmuSuNi/system/fbneo at the first arcade game (src/Emulator.cpp).
 FBNEO_METADATA="${FBNEO_DIR:-$HOME/src/FBNeo}/metadata"
@@ -96,6 +123,9 @@ else
     echo "package: no $N64_CHEATS - the N64's cheats by the cartridge are left out" >&2
 fi
 echo "$VERSION" > "$STAGE/xmb/version.txt"
+# (01.97) What the stage's loose files cost: a package keeps each file in whole 64 KiB blocks (01.96's Dolphin Sys
+# folder: 728 files of 1.2 MB took 46 MB). Says so, stops nothing.
+python3 -I "$HERE/preflight.py" --stage "$STAGE" || true
 # The Sony Piglet modules aren't used (the display is Mesa's RADV): an empty module folder.
 mkdir -p "$BUILD/no-modules"
 # Plain param.sfo values: the homebrew identity RADV needs (see build.sh).

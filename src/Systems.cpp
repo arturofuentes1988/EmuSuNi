@@ -188,6 +188,17 @@ const std::vector<System>& Systems()
       {SystemId::MUGEN, "mugen", "MUGEN", "MUGEN", "MUGEN", "MUGEN", "MUGEN", 0x8E1B1B, 0x8E1B1B, "mugen/",
        "/usb0/Roms/mugen", {".lua"}, "", "", &Cores::IKEMEN, true},
 #endif
+#ifdef EMUSUNI_GAMECUBE
+      // The Nintendo GameCube (with-gamecube, experimental): Dolphin (scripts/build-gamecube-core.sh). A disc image -
+      // ISO/GCM, RVZ (the smallest), GCZ, CISO, WIA, an NKit .iso - or a homebrew .dol/.elf, read by the core itself
+      // from its path (by_path: no .zip); no BIOS (Dolphin starts the games itself). Only GameCube discs: the core
+      // refuses a Wii game. A game on several discs: its discs side by side ("(Disc 1)", "(Disc 2)") or an .m3u of
+      // them, one game as the PlayStation's (Library.cpp). The badge in an indigo no other console has.
+      {SystemId::GAMECUBE, "gamecube", "GameCube", "GameCube", "GameCube", "GAMECUBE", "GAMECUBE", 0x5B4FA8, 0x5B4FA8,
+       "gamecube/", "/usb0/Roms/gamecube",
+       {".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wia", ".tgc", ".dol", ".m3u"},
+       "Nintendo - GameCube", "libretro-thumbnails/Nintendo_-_GameCube", &Cores::DOLPHIN, true},
+#endif
   };
   return SYSTEMS;
 }

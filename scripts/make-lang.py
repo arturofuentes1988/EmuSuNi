@@ -9,7 +9,10 @@ This writes assets/xmb/lang/<code>.ini (the first part, then the EmuSuNi one) an
 small fonts with only the characters the menus use: assets/xmb/fonts/NotoSans{JP,SC,KR}-{Regular,Bold}.ttf, cut from
 Google's Noto Sans variable fonts (SIL Open Font License) in $NOTO_DIR (default ~/noto: NotoSansJP.ttf,
 NotoSansSC.ttf, NotoSansKR.ttf). Without fontTools or those fonts the fonts are left as they are and the characters
-each language uses that its font lacks are counted.
+each language uses that its font lacks are counted. (02.11) Also NotoSans{JP,SC,KR}-Text.ttf, regular: the common
+characters of each language that its menus' font lacks (the game descriptions translated into it - Japanese JIS X
+0208's first level of kanji, Chinese GB2312's first level of hanzi, Korean KS X 1001's 2350 hangul), loaded only for
+the menu's language (PS4Lang::ExtraFonts).
 
   make-lang.py            check and write the .ini files (and the fonts when it can)
 fontTools: python3 -m venv ~/fontenv && ~/fontenv/bin/pip install fonttools; run it with ~/fontenv/bin/python3.
@@ -145,6 +148,23 @@ def wanted(code, chars):
     return text
 
 
+def common_chars(code):
+    """(02.11) A language's common characters (the texts translated into it on the PS4, the game descriptions): the
+    first level of kanji of JIS X 0208 (Japanese), of hanzi of GB2312 (Chinese), KS X 1001's hangul (Korean)."""
+    codec, rows = {"ja": ("euc_jp", range(0xB0, 0xD0)), "zh": ("gb2312", range(0xB0, 0xD8)),
+                   "ko": ("euc_kr", range(0xB0, 0xC9))}[code]
+    out = set()
+    for a in rows:
+        for b in range(0xA1, 0xFF):
+            try:
+                c = bytes([a, b]).decode(codec)
+            except UnicodeDecodeError:
+                continue
+            if len(c) == 1:
+                out.add(c)
+    return out
+
+
 def make_font(code, chars):
     from fontTools.ttLib import TTFont
     from fontTools.varLib import instancer
@@ -163,6 +183,18 @@ def make_font(code, chars):
         out = os.path.join(FONTS, f"NotoSans{CJK[code]}-{name}.ttf")
         font.save(out)
         print(f"  {os.path.basename(out)}: {os.path.getsize(out) // 1024} KiB, {len(text)} characters")
+    # (02.11) The common characters the menus' font lacks, regular only: the descriptions' letters.
+    extra = common_chars(code) - text
+    font = instancer.instantiateVariableFont(TTFont(source), {"wght": 400})
+    options = subset.Options()
+    options.layout_features = ["*"]
+    options.name_IDs = ["*"]
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(text="".join(sorted(extra)))
+    subsetter.subset(font)
+    out = os.path.join(FONTS, f"NotoSans{CJK[code]}-Text.ttf")
+    font.save(out)
+    print(f"  {os.path.basename(out)}: {os.path.getsize(out) // 1024} KiB, {len(extra)} characters")
 
 
 def main():

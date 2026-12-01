@@ -25,4 +25,12 @@ bool Read(const std::string& path, std::string* data);
 // The file to read as a FILE: the loose file, or a stream over the zip entry's bytes (fclose frees them). nullptr: not
 // there (errno says why).
 FILE* Open(const std::string& path);
+// (01.97) A zip of the package unpacked into a folder of the player's data, for a core that reads many small files by
+// their own paths: the GameCube's Dolphin and its Sys folder - 728 files of 1.2 MB that took 46 MB of the package
+// loose (scripts/package.sh: <assets>/dolphin/Sys.zip). Done once for each zip: its mark (the zip's size, its
+// directory's CRC-32 and its files' count) is kept beside the folder, in "<folder>.unpacked", written after the last
+// file; the same zip again costs one small read. A newer zip's files replace the older ones, and the files the newer
+// one doesn't have are removed. False (and `error`, in English, for the log and the menu): the zip can't be read, or a
+// file can't be written - the folder is then not to be used. Not for two threads at once on one folder.
+bool Unpack(const std::string& zip, const std::string& folder, std::string* error);
 }  // namespace AssetPack

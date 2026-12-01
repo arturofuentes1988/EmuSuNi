@@ -49,6 +49,10 @@ public:
   // An RGBA8 texture for ImDrawList::AddImage (0 on failure).
   ImTextureID CreateTexture(const void* rgba, uint32_t width, uint32_t height);
   void DestroyTexture(ImTextureID texture);
+  // ((02.12) A game's video, src/GameVideos.h) A texture of CreateTexture's made these pixels (its own size) before the
+  // next frame draws: copied through that frame's staging buffer, which a game's picture uses (UploadGameFrame) - false
+  // when one is waiting there, the texture isn't one of them or the size isn't its own.
+  bool UpdateTexture(ImTextureID texture, const void* rgba, uint32_t width, uint32_t height);
 
   // The next frame's game picture (RGB565, pitch in bytes); drawn with GameTexture().
   void UploadGameFrame(const void* pixels, uint32_t width, uint32_t height, size_t pitch);

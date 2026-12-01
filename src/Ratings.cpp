@@ -78,6 +78,13 @@ const std::vector<ConsolePlatforms>& Table()
       {SystemId::ARCADE, {"Arcade", "SNK Neo Geo MVS", "SNK Neo Geo AES"}},
       {SystemId::NAOMI, {"Sega Naomi", "Sega Naomi 2", "Arcade"}},
       {SystemId::ATOMISWAVE, {"Sammy Atomiswave", "Arcade"}},
+      // ((02.11) Their stars, genres, LaunchBox's pictures and descriptions: a copy made before them is made again.)
+#ifdef EMUSUNI_GAMECUBE
+      {SystemId::GAMECUBE, {"Nintendo GameCube"}},
+#endif
+#ifdef EMUSUNI_VITA
+      {SystemId::VITA, {"Sony Playstation Vita"}},
+#endif
   };
   return TABLE;
 }
@@ -265,6 +272,7 @@ void ReadCopyData(const std::string& path, CopyData* copy)
       continue;
     if (game.rating.half_stars < 0)
       game.rating.votes = 0;
+    game.rating.id = id;  // ((02.10) Game Pictures': its pictures are found by it)
     game.names.assign(fields.begin() + (meta ? 5 : 4), fields.end());
     copy->by_id.emplace(id, copy->games.size());
     copy->games.push_back(std::move(game));
@@ -605,6 +613,16 @@ std::string CopyPath(const std::string& data_dir)
   return data_dir + "/cache/ratings/launchbox.tsv";
 }
 
+std::string ImagesPath(const std::string& data_dir)
+{
+  return data_dir + "/cache/ratings/launchbox-images.tsv";
+}
+
+std::string OverviewsPath(const std::string& data_dir)
+{
+  return data_dir + "/cache/ratings/launchbox-overviews.tsv";
+}
+
 Copy ReadCopy(const std::string& data_dir)
 {
   Copy copy;
@@ -695,21 +713,91 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
   std::vector<Game> games;
   std::unordered_map<uint32_t, size_t> by_id;
   // The lines: <Game> ... </Game> (every game, first in the file), then <GameAlternateName> ... (their other names),
-  // then <GameImage> (not needed: the reading stops there). LaunchBox writes an element a line; a text's '<' is
-  // written "&lt;", so a line beginning with '<' is always markup.
+  // then <GameImage> (the last: (02.10) the kept games' logos, banners, marquees, cartridges and discs - ImagesPath).
+  // LaunchBox writes an element a line; a text's '<' is written "&lt;", so a line beginning with '<' is always markup.
   enum class In
   {
     Nothing,
     Game,
     Alternate,
+    Image,
   } in = In::Nothing;
   std::string name, platform, id_text, rating_text, votes_text, value;
+  // ((02.10) A picture: its kind's letter, its region's (U North America, E Europe, J Japan, ' ' any other), its file;
+  // the first of each game's kind and region kept. Written as they come: Metadata.xml has them in the ids' order
+  // (checked 28-11-2026) - nothing of them kept in memory but the game's kinds and regions seen.)
+  const std::string images_path = path.substr(0, path.rfind('/') + 1) + "launchbox-images.tsv",
+                    images_part = images_path + ".part";
+  std::ofstream images_out(images_part, std::ios::binary | std::ios::trunc);
+  // ((02.12) "Box - 3D (X)" in this first line says the list has the Wheel's 3D boxes: GamePictures::LaunchBoxHas3D.)
+  images_out << "# EmuSuNi game pictures (src/GamePictures.h): LaunchBox's Clear Logo (L), Banner (B), Arcade - Marquee "
+                "(M), Cart - Front (C), Disc (D), Screenshot - Gameplay (S, 4 a game), Screenshot - Game Title (T), "
+                "Box - 3D (X) of the star ratings' copy's games, from Metadata.xml of "
+             << date << "\n"
+             << "# id<TAB>kind<TAB>region (U North America, E Europe, J Japan, empty any other)<TAB>file on "
+                "images.launchbox-app.com\n";
+  size_t images_kept = 0;
+  uint32_t seen_of = 0, images_last = 0;
+  bool images_ordered = true;
+  std::set<uint16_t> seen;  // (the game's kinds and regions written)
+  std::string file_text, type_text, region_text;
+  const auto image_kind = [](const std::string& type) {
+    return type == "Clear Logo" ? 'L' : type == "Banner" ? 'B' : type == "Arcade - Marquee" ? 'M' :
+           type == "Cart - Front" ? 'C' : type == "Disc" ? 'D' :
+           // ((02.10) «Diapositivas»: the game's screenshots, the title screen's)
+           type == "Screenshot - Gameplay" ? 'S' : type == "Screenshot - Game Title" ? 'T' :
+           // ((02.12) the Wheel theme's 3D box)
+           type == "Box - 3D" ? 'X' : '\0';
+  };
+  uint32_t shots_of = 0;  // (the game whose gameplay screenshots are being counted: 4 kept at most)
+  int shots = 0;
+  // ((02.10) «descripción»: each kept game's Overview - one line, or several until its end tag (the line breaks kept) -
+  // written as it comes into a file beside the copy, then in the ids' order (the games aren't in it in Metadata.xml).)
+  std::string overview;
+  bool overview_open = false;
+  const std::string overviews_path = path.substr(0, path.rfind('/') + 1) + "launchbox-overviews.tsv";
+  const std::string overviews_part = overviews_path + ".part", overviews_unsorted = overviews_path + ".unsorted";
+  std::ofstream overviews_out(overviews_unsorted, std::ios::binary | std::ios::trunc);
+  struct OverviewAt
+  {
+    uint32_t id;
+    uint64_t at;
+    uint32_t size;
+  };
+  std::vector<OverviewAt> overview_at;
+  uint64_t overview_bytes = 0;
+  const auto image_region = [](const std::string& region) {
+    if (region == "North America" || region == "United States" || region == "Canada")
+      return 'U';
+    if (region == "Europe" || region == "United Kingdom" || region == "Germany" || region == "France" ||
+        region == "Spain" || region == "Italy" || region == "The Netherlands" || region == "Sweden" ||
+        region == "Australia")
+      return 'E';
+    return region == "Japan" ? 'J' : ' ';
+  };
   // ((01.18) And its genres, most players, cooperative play, ESRB rating: the games without a rating that have the
   // first two are kept too - their genres and players, no stars.)
   std::string genres_text, players_text, coop_text, esrb_text;
   int unrated = 0;
   bool alternates = false, done = false;
   auto line = [&](const char* begin, const char* end) {
+    if (overview_open)
+    {
+      // ((02.10) An Overview of several lines: each one as it is, until its end tag; 16 KB at most.)
+      const char* stop = end;
+      while (stop > begin && stop[-1] == '\r')
+        stop--;
+      const std::string piece(begin, stop);
+      const size_t close = piece.find("</Overview>");
+      if (overview.size() < 16384)
+        overview += "\n" + piece.substr(0, close);
+      if (close != std::string::npos)
+      {
+        overview_open = false;
+        overview = Unescape(overview.data(), overview.data() + overview.size());
+      }
+      return;
+    }
     while (begin < end && (*begin == ' ' || *begin == '\t'))
       begin++;
     while (end > begin && (end[-1] == ' ' || end[-1] == '\r' || end[-1] == '\t'))
@@ -721,6 +809,7 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
       if (Is(begin, end, "<Game>"))
       {
         in = In::Game;
+        overview.clear();  // (02.10)
         name.clear();
         platform.clear();
         id_text.clear();
@@ -740,8 +829,56 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
       }
       else if (alternates && Is(begin, end, "<GameImage>"))
       {
-        done = true;
+        in = In::Image;  // ((02.10) Game Pictures' list: 00.73 to 02.09 stopped here)
+        id_text.clear();
+        file_text.clear();
+        type_text.clear();
+        region_text.clear();
       }
+      return;
+    }
+    if (in == In::Image)
+    {
+      if (Is(begin, end, "</GameImage>"))
+      {
+        in = In::Nothing;
+        const uint32_t id = static_cast<uint32_t>(std::strtoul(id_text.c_str(), nullptr, 10));
+        const char kind = image_kind(type_text), region = image_region(region_text);
+        // ((02.10) a gameplay screenshot: the game's first 4, whatever their region)
+        bool wanted = kind != 'S';
+        if (kind == 'S')
+        {
+          if (id != shots_of)
+            shots_of = id, shots = 0;
+          wanted = shots < 4;
+        }
+        if (id != seen_of)
+        {
+          seen.clear();
+          seen_of = id;
+        }
+        if (kind != '\0' && wanted && !file_text.empty() && file_text.size() < 120 &&
+            file_text.find_first_of("/\\\t") == std::string::npos && by_id.count(id) &&
+            (kind == 'S' ||
+             seen.insert(static_cast<uint16_t>((static_cast<uint16_t>(kind) << 8) | static_cast<uint8_t>(region)))
+                 .second))
+        {
+          images_ordered = images_ordered && id >= images_last;
+          images_last = id;
+          images_out << id << '\t' << kind << '\t' << (region == ' ' ? "" : std::string(1, region)) << '\t' << file_text
+                     << '\n';
+          images_kept++;
+          shots += kind == 'S' ? 1 : 0;
+        }
+      }
+      else if (Element(begin, end, "DatabaseID", &value))
+        id_text = value;
+      else if (Element(begin, end, "FileName", &value))
+        file_text = value;
+      else if (Element(begin, end, "Type", &value))
+        type_text = value;
+      else if (Element(begin, end, "Region", &value))
+        region_text = value;
       return;
     }
     if (in == In::Game)
@@ -768,10 +905,44 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
           Game game{id, platform, rating, {Clean(name)}};
           by_id.emplace(id, games.size());
           games.push_back(std::move(game));
+          // ((02.10) its Overview: one line in the file - its line breaks "\n", its backslashes "\\", no tabs)
+          while (!overview.empty() && std::isspace(static_cast<unsigned char>(overview.back())))
+            overview.pop_back();
+          if (!overview.empty() && overviews_out)
+          {
+            std::string text;
+            text.reserve(overview.size() + 16);
+            for (const char c : overview)
+            {
+              if (c == '\\')
+                text += "\\\\";
+              else if (c == '\n')
+                text += "\\n";
+              else if (c == '\t')
+                text += ' ';
+              else if (c != '\r')
+                text += c;
+            }
+            if (!text.empty())
+            {
+              const std::string row = std::to_string(id) + "\t" + text + "\n";
+              overviews_out << row;
+              overview_at.push_back({id, overview_bytes, static_cast<uint32_t>(row.size())});
+              overview_bytes += row.size();
+            }
+          }
         }
       }
       else if (Element(begin, end, "Name", &value))
         name = value;
+      else if (Element(begin, end, "Overview", &value))
+        overview = value;  // ((02.10) one line)
+      else if (Is(begin, std::min(end, begin + 10), "<Overview>") &&
+               std::string(begin, end).find("</Overview>") == std::string::npos)
+      {
+        overview.assign(begin + 10, end);  // ((02.10) several lines: the next ones until its end tag)
+        overview_open = true;
+      }
       else if (Element(begin, end, "Genres", &value))
         genres_text = value;
       else if (Element(begin, end, "MaxPlayers", &value))
@@ -853,11 +1024,22 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
   }
   unzCloseCurrentFile(zip);
   unzClose(zip);
+  // ((02.10) a pass stopped or failed: its pictures' list and its descriptions go - never half of them kept)
+  const auto drop_lists = [&] {
+    images_out.close();
+    overviews_out.close();
+    std::remove(images_part.c_str());
+    std::remove(overviews_unsorted.c_str());
+  };
   if (failed)
+  {
+    drop_lists();
     return false;
+  }
   const int rated = static_cast<int>(games.size()) - unrated;
   if (rated == 0)
   {
+    drop_lists();
     *error = "no rated game of the app's consoles in Metadata.xml";
     return false;
   }
@@ -883,6 +1065,7 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
     if (!out)
     {
       std::remove(part.c_str());
+      drop_lists();
       *error = "the copy couldn't be written (is the storage full?)";
       return false;
     }
@@ -890,8 +1073,62 @@ bool Extract(const std::string& zip_path, const std::string& path, std::string* 
   if (std::rename(part.c_str(), path.c_str()) != 0)
   {
     std::remove(part.c_str());
+    drop_lists();
     *error = "the copy couldn't be written";
     return false;
+  }
+  // ((02.10) The Overviews in the ids' order (OverviewsPath): each row read from the file written as they came; one that
+  // can't be written leaves the stars as they are.)
+  {
+    overviews_out.close();
+    std::sort(overview_at.begin(), overview_at.end(),
+              [](const OverviewAt& x, const OverviewAt& y) { return x.id < y.id; });
+    std::ifstream from(overviews_unsorted, std::ios::binary);
+    std::ofstream to(overviews_part, std::ios::binary | std::ios::trunc);
+    to << "# EmuSuNi: LaunchBox's Overview of the star ratings' copy's games (src/Ratings.h OverviewsPath), from "
+          "Metadata.xml of "
+       << date << ": " << overview_at.size() << " games; id<TAB>text (\\n a line break, \\\\ a backslash)\n";
+    std::string row;
+    for (const OverviewAt& each : overview_at)
+    {
+      row.resize(each.size);
+      from.seekg(static_cast<std::streamoff>(each.at));
+      if (!from.read(row.data(), static_cast<std::streamsize>(each.size)))
+        break;
+      to << row;
+    }
+    to.flush();
+    const bool written = static_cast<bool>(to) && static_cast<bool>(from);
+    to.close();
+    from.close();
+    std::remove(overviews_unsorted.c_str());
+    if (!written || std::rename(overviews_part.c_str(), overviews_path.c_str()) != 0)
+    {
+      std::remove(overviews_part.c_str());
+      Log("LaunchBox's descriptions couldn't be written in " + overviews_path);
+    }
+    else
+    {
+      Log(std::to_string(overview_at.size()) + " LaunchBox descriptions in " + overviews_path + " (" +
+          std::to_string(overview_bytes / 1024) + " KiB)");
+    }
+  }
+  // ((02.10) Game Pictures' list, beside the copy (ImagesPath): one that can't be written leaves the stars as they are;
+  // one not in the ids' order isn't kept - GamePictures looks a game up in it by halves.)
+  {
+    images_out.flush();
+    const bool written = static_cast<bool>(images_out);
+    images_out.close();
+    if (!written || !images_ordered || std::rename(images_part.c_str(), images_path.c_str()) != 0)
+    {
+      std::remove(images_part.c_str());
+      Log("LaunchBox's list of game pictures couldn't be written in " + images_path +
+          (images_ordered ? std::string() : std::string(": Metadata.xml's pictures aren't in the ids' order")));
+    }
+    else
+    {
+      Log(std::to_string(images_kept) + " LaunchBox game pictures listed in " + images_path);
+    }
   }
   *count = rated;
   return true;

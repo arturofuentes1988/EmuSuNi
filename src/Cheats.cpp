@@ -305,6 +305,20 @@ std::string LowerName(std::string text)
   return text;
 }
 
+// ((02.04) A FinalBurn Neo cheat file's cheats: its "cheat "<name>"" lines - a blank name, " ", is a separator -, as
+// CheatDownload's RunArcade counts the FBNeo-cheats file.)
+int FbneoCheats(const std::string& text)
+{
+  int count = 0;
+  std::istringstream lines(text);
+  for (std::string line; std::getline(lines, line);)
+  {
+    if (line.rfind("cheat \"", 0) == 0 && line.rfind("cheat \" \"", 0) != 0 && line.rfind("cheat \"\"", 0) != 0)
+      count++;
+  }
+  return count;
+}
+
 // RetroArch's own form: "cheats = N" (N a number, quoted or not), and a key "cheat<i>_..." - read as Parse reads them
 // (the key from the line's start, the spaces before "=" left out), so a file that passes is one Parse takes.
 bool IsRetroArchCht(const std::string& text)
@@ -420,6 +434,8 @@ const char* ImportProblem(Import result)
     return "Not an Azahar cheats file ([Name], then lines of 8 + 8 hexadecimal digits): nothing was changed";
   case Import::No3dsCodes:
     return "No 3DS codes (Gateway / Action Replay) in this file: nothing was changed";
+  case Import::NotFbneo:
+    return "Not a FinalBurn Neo cheat file: nothing was changed";
   case Import::TooBig:
     return "Too big for a .cht file: nothing was changed";
   case Import::Unreadable:
@@ -433,6 +449,8 @@ const char* ImportProblem(Import result)
 
 Kind KindFor(SystemId system, const std::string& file)
 {
+  if (system == SystemId::ARCADE)
+    return Kind::Fbneo;  // ((02.04))
   if (system == SystemId::DC)
     return Kind::ChtDreamcast;
   if (system != SystemId::THREEDS)
@@ -440,7 +458,7 @@ Kind KindFor(SystemId system, const std::string& file)
   return file.size() > 4 && LowerName(file.substr(file.size() - 4)) == ".txt" ? Kind::Azahar : Kind::Cht3ds;
 }
 
-Folder ReadFolder(const std::string& dir, bool txt)
+Folder ReadFolder(const std::string& dir, bool txt, bool ini)
 {
   Folder folder;
   constexpr size_t MOST = 5000;
@@ -461,7 +479,9 @@ Folder ReadFolder(const std::string& dir, bool txt)
     if (it->is_directory(type_error))
       folder.folders.push_back(name);
     else if (name.size() > 4 &&
-             (LowerName(name.substr(name.size() - 4)) == ".cht" || (txt && LowerName(name.substr(name.size() - 4)) == ".txt")) &&
+             (ini ? LowerName(name.substr(name.size() - 4)) == ".ini" :  // ((02.04) the Arcade's: FinalBurn Neo's)
+                  (LowerName(name.substr(name.size() - 4)) == ".cht" ||
+                   (txt && LowerName(name.substr(name.size() - 4)) == ".txt"))) &&
              it->is_regular_file(type_error))
       folder.files.emplace_back(name, it->file_size(type_error));
   }
@@ -495,6 +515,42 @@ Import ImportFile(const std::string& from, const std::string& to, Kind kind, boo
   // "cheats" line.)
   if (text.compare(0, 3, "\xEF\xBB\xBF") == 0)
     text.erase(0, 3);
+  if (kind == Kind::Fbneo)
+  {
+    // ((02.04, Lei: his .ini files from the internet had no way in) The Arcade's: FinalBurn Neo's own form, written as
+    // <set>.ini.new beside the game's file (`to`) - put in its place as the game starts (the one before kept as .bak:
+    // src/ArcadeCheats.h), the core reading its cheats only then; back in the game it starts again with them
+    // (src/Emulator.cpp).
+    *codes = FbneoCheats(text);
+    if (*codes == 0)
+      return failed(Import::NotFbneo, "not a FinalBurn Neo cheat file");
+    const std::string next = to + ".new";
+    const bool there = (std::filesystem::file_size(to, ec) > 0 && !ec) || std::filesystem::exists(next, ec);
+    if (there && !replace)
+      return Import::Exists;
+    std::filesystem::create_directories(std::filesystem::path(to).parent_path(), ec);
+    const std::string part = next + ".part";
+    {
+      std::ofstream out(part, std::ios::binary | std::ios::trunc);
+      out.write(text.data(), static_cast<std::streamsize>(text.size()));
+      out.flush();
+      if (!out.good())
+      {
+        out.close();
+        std::filesystem::remove(part, ec);
+        return failed(Import::NotWritten, "it couldn't be written");
+      }
+    }
+    std::filesystem::remove(next, ec);
+    std::filesystem::rename(part, next, ec);
+    if (ec)
+    {
+      std::filesystem::remove(part, ec);
+      return failed(Import::NotWritten, "it couldn't be put in its place");
+    }
+    LogF("cheats: %s imported as %s (%d cheats; in place as the game starts)", from.c_str(), next.c_str(), *codes);
+    return Import::Done;
+  }
   if (kind == Kind::Azahar)
   {
     // ((01.90, the owner: "si quedan invisibles ... importa y no pasa nada") Its cheats made the game's list, as Find

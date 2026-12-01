@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -50,6 +51,27 @@ int sceNetResolverStartNtoa(int rid, const char* hostname, uint32_t* addr, int t
 #include "NetplayLibrary.h"
 #include "UsageStats.h"
 
+#ifdef EMUSUNI_N64
+// ((02.07) scripts/build-n64-core.sh: Mupen64Plus-Next's rollback states, local only - FastStates, WrapCore.)
+extern "C" {
+size_t mupen64plus_retro_emusuni_state_size(void);
+bool mupen64plus_retro_emusuni_state_save(void* data, size_t size);
+bool mupen64plus_retro_emusuni_state_load(const void* data, size_t size);
+uint32_t mupen64plus_retro_emusuni_memory_crc(void);
+const char* mupen64plus_retro_emusuni_state_report(void);
+}
+#endif
+#ifdef EMUSUNI_PS1
+// ((02.07) scripts/build-ps1-core.sh: SwanStation's own rollback states - its software renderer's -, local only.)
+extern "C" {
+size_t swanstation_retro_emusuni_state_size(void);
+bool swanstation_retro_emusuni_state_save(void* data, size_t size);
+bool swanstation_retro_emusuni_state_load(const void* data, size_t size);
+uint32_t swanstation_retro_emusuni_memory_crc(void);
+const char* swanstation_retro_emusuni_state_report(void);
+}
+#endif
+
 // The voice chat (src/Voice.h, its own module): its packets go on this socket. Without it (a build before it, the PC
 // test) nothing is sent.
 #if __has_include("Voice.h") && !defined(EMUSUNI_NO_VOICE)
@@ -70,6 +92,9 @@ inline void SetSending(bool) {}
 
 namespace Netplay
 {
+// ((02.09) Testers' n64-watch, ps1-watch (TestersOnline): the N64's and the PS1's rooms may be watched (WatchableRoom).
+bool TestersWatch(const std::string& key);
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
@@ -110,6 +135,9 @@ constexpr int32_t NO_FRAME = INT32_MAX;
 // (01.05) A spectator plays the host's final inputs WATCH_DELAY s behind its frame (its buffer: the inputs come in
 // bursts, the host's match waits now and then), asks for the host's state again WATCH_ASK_EVERY s apart at most.
 constexpr double WATCH_DELAY = 1.0, WATCH_ASK_EVERY = 3.0;
+// ((02.09) The N64's: a spectator's state is a resync every player takes (SendWatchState) - one for each spectator
+// WATCH_RESYNC_EVERY s apart at most.)
+constexpr double WATCH_RESYNC_EVERY = 10.0;
 using NetProto::FIRST_WATCHER;
 using NetProto::MAX_WATCHERS;
 constexpr int BROWSE_PAGES = 4;  // pages of the list asked for (ListAll's: as many rooms as fit each, 6 to 20)
@@ -179,6 +207,7 @@ struct Config
   std::vector<std::string> blocked;
   bool show_country = true;  // (01.05) our country shown to the others (country=off: not)
   bool ranked = true;        // (01.07) "Appear in the Ranking" (ranking=off: no - the server counts nothing of ours)
+  TestOptions tests;         // ((02.02) the testers' build's Test Options: test_ps1_rollback, test_ps1_software...)
 };
 
 bool SplitHostPort(const std::string& text, std::string* host, uint16_t* port)
@@ -219,6 +248,21 @@ bool IsOn(const std::string& value)
   return value == "on" || value == "1" || value == "yes" || value == "true";
 }
 
+// ((02.02) Test Options as netplay.ini keeps them (UseTestOptions: at a room's start, and when the menu sets them).)
+std::atomic<int> s_menu_ps1_rollback{2}, s_menu_software{1}, s_menu_dark{1}, s_menu_save_every{2};  // (the factory's)
+std::atomic<int> s_menu_n64_rollback{2};  // ((02.07) the N64's rollback: the factory's 2 frames)
+std::atomic<int> s_menu_changed{0};  // (TestersOnline reads them again at once, not in its 5 s)
+
+void UseTestOptions(const TestOptions& o)
+{
+  s_menu_ps1_rollback = o.ps1_rollback;
+  s_menu_software = o.ps1_software ? 1 : 0;
+  s_menu_dark = o.dark ? 1 : 0;
+  s_menu_save_every = o.save_every;
+  s_menu_n64_rollback = o.n64_rollback;
+  s_menu_changed = 1;
+}
+
 Config LoadConfig(const std::string& data_dir)
 {
   Config c;
@@ -244,6 +288,16 @@ Config LoadConfig(const std::string& data_dir)
       c.show_country = value != "off" && value != "0" && value != "no";  // (01.05)
     else if (key == "ranking")
       c.ranked = value != "off" && value != "0" && value != "no";  // (01.07)
+    else if (key == "test_ps1_rollback")  // ((02.02) Test Options)
+      c.tests.ps1_rollback = std::clamp(static_cast<int>(std::strtol(value.c_str(), nullptr, 10)), 0, 2);
+    else if (key == "test_ps1_software")
+      c.tests.ps1_software = value == "on" || value == "1" || value == "yes";
+    else if (key == "test_dark")
+      c.tests.dark = value != "off" && value != "0" && value != "no";
+    else if (key == "test_save_every")
+      c.tests.save_every = std::clamp(static_cast<int>(std::strtol(value.c_str(), nullptr, 10)), 1, 2);
+    else if (key == "test_n64_rollback")  // ((02.07))
+      c.tests.n64_rollback = std::clamp(static_cast<int>(std::strtol(value.c_str(), nullptr, 10)), 0, 2);
     else if (key == "blocked")
     {
       for (size_t at = 0; at <= value.size() && c.blocked.size() < 100;)
@@ -806,6 +860,9 @@ struct Peer
   // The round trip (00.92: the median of the last samples); its voice chat; muted by us.
   double rtt_ms = -1.0, last_ping = 0.0;
   bool voice_on = false, muted = false;
+  // ((02.15) Ring the Host, the host's side: its last ring that came, how many - NetProto::BUZZ_EVERY / BUZZ_MOST.)
+  double buzz_at = -1e9;
+  int buzz_count = 0;
   // (00.92) The round trips (ms, newest last) and their jitter (AddRoundTrip); the pings sent (their time, answered)
   // for the losses; the round trips since the guest's game runs (the start's delay).
   std::deque<float> rtt_samples;
@@ -872,13 +929,16 @@ struct Peer
   // `acked` the newest it has every input of).
   bool watch_started = false, watch_options = false, watch_wants = false;
   int32_t watch_from = NO_FRAME;
+  double watch_state_at = -100.0;  // ((02.09) when its state went last: the N64's is a resync - SendWatchState)
   int seat_said = -1;  // ((01.91) the Seat told it last: -1 none yet)
+  std::string watch_layout_said;  // ((02.04) the match's players and ports told it last: WatchPlayers)
   // (01.05) Its file of the room's game as it said it (GameVersion): whether it has it, its version; the last of ours it
   // got (S.version_serial: none yet 0).
   LobbyGame said_game = LobbyGame::Looking;
   std::string version;
   bool version_in = false;
   uint32_t version_sent = 0;
+  std::string clash_said;  // ((02.09) the version of the other TV family the log said last: SayTvClash)
   // (01.05) A player of the match: those in the room as it started (the host's Start, a guest's StartGame and Go), and
   // one that joined it under way once every console added it (JoinResume). A console that came during the match is
   // present before that (late): the match waits for no input of it, gives it no port. The host's view of one late:
@@ -922,6 +982,7 @@ struct Saved
   size_t size = 0;
   std::vector<uint8_t> data;
   uint32_t memory_crc = 0;  // (Rules::check_memory: the memory's checksum as the state was saved, on a check's frame)
+  bool fast = false;  // ((02.07) the core's own state (s_fast's: FastSave), local only - never sent: StartResync)
 };
 
 enum class Match
@@ -1029,6 +1090,9 @@ struct Session
   int local_count = 1;
   int32_t local_next = 0;
   std::vector<Saved> ring;
+  // ((02.02) Testers: the ring's states every save_every frames - the others not saved, a rollback from the newest one
+  // before its frame (TestersSaveEvery; 1 as ever).)
+  int save_every = 1;
   int32_t rollback_to = NO_FRAME;
   int32_t floor = 0;  // no rollback to a frame before it (a resync's frame)
   bool replaying = false;
@@ -1048,6 +1112,12 @@ struct Session
     int frames = 0, passes = 0, stalls = 0, waits = 0, rollbacks = 0, replayed = 0, deepest = 0, caught = 0;
     int waited_for[MAX_MEMBERS] = {};
     int margin[MAX_MEMBERS] = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX};
+    // ((02.04, the owner: "trata de mejorar el rollback") What the core costs on this console: a frame run, one run
+    // again (a rollback's), a state saved and one loaded - their time and the most one took (LogWindow: the PS4's own
+    // numbers in its log).)
+    double run_ms = 0.0, again_ms = 0.0, save_ms = 0.0, load_ms = 0.0;
+    double run_most = 0.0, again_most = 0.0, save_most = 0.0, load_most = 0.0;
+    int runs = 0, agains = 0, saves = 0, loads = 0;
   };
   std::deque<Second> seconds;
   Second second;
@@ -1058,6 +1128,37 @@ struct Session
   // core's time per frame (its average: how long a pass may wait for an input about to come).
   double last_pump = 0.0, pump_gap = 0.0;
   double core_ms = 0.0;
+  // ((02.02) A rollback's load measured (its average), counted by RollbackReach where reach_counts_load: the PS1's
+  // 1.75 ms on the PC, 6-12 ms on the PS4 - more than its frames.)
+  double load_ms = 0.0;
+  bool reach_counts_load = false;
+  // ((02.04, the owner: "trata de mejorar el rollback") Testers' rollback-lean (the PS1's): no state saved for a frame
+  // run with every input in (never rolled back to) - save_now: the first frame run before its inputs, saved whatever
+  // save_every says; last_predicted: the frame before was one -; and the reach down to 0 where a rollback doesn't fit
+  // (delay-based then, this console alone: RollbackReach, ChooseDelay).)
+  bool lean = false, last_predicted = false, save_now = false;
+  // ((02.07, the owner's "Si" to the N64's rollback) fast: the N64's rollback - the host's core option
+  // emusuni-rdp-sync, agreed, says it to every console (GameLoaded) - the ring's states Mupen64Plus-Next's own (s_fast:
+  // ~8.4 MiB, taken between two frames without running any; its retro_serialize runs a frame inside, never a ring of
+  // them: ring_never), the checksum the memory's without the pages the RDP drew (MemoryCrc). save_ms: a state's save
+  // measured (its average: RollbackReach counts it with each frame); fast_waits, fast_retries: the frames that waited
+  // for their inputs, their state refused (RunFrame), the loads tried again after a frame (FastLoad) - logged each 10 s.
+  // ((02.07, the owner: "pasarla ya") The PS1 too (testers' ps1-fast-states): its own states in the ring alone - the
+  // same frames, nothing agreed. fast_transient: a refusal passes (the N64's: that frame has no state) - the PS1's is
+  // its Vulkan renderer's, retro_serialize's for the rest of the match then; fast_crc: the checksum the core's (the
+  // N64's).)
+  bool fast = false, ring_never = false, fast_transient = false, fast_crc = false;
+  double save_ms = 0.0;
+  int fast_waits = 0, fast_retries = 0;
+  // ((02.07, the owner: "mejoraste el rollback? porfavor hacelo para ps1 y n64") Testers' delay-margins (the PS1's,
+  // the N64's): the input delay by how early our inputs reach the others - early_seconds: the seconds in a row they
+  // reached every console 2 frames or more ahead (AdaptDelay).)
+  bool margins = false;
+  int early_seconds = 0;
+  // ((02.07, the owner's "Sí, súmalas") Testers' rollback-smooth (the PS1's, the N64's): quiet_replays - a rollback's
+  // frames run again unheard (the PS1's, where they run undrawn: SkipAudio); smooth_sync - the time sync a frame at a
+  // time, every 20 frames, not up to 4 in a row every 60 (FramesAllowed).)
+  bool quiet_replays = false, smooth_sync = false;
   double room_logged = 0.0;  // (00.92) the room's last line of its players' pings in the log
   double last_resync = -100.0;
   double resync_started = -1.0;
@@ -1136,6 +1237,11 @@ struct Session
   int watch_extra = 0;
   double watch_most_behind = 0.0;
   std::string watch_offer;
+  // ((02.04) A spectator: the match's players - nickname, country, ports - as the host said them (WatchPlayers;
+  // watch_layout false: a host before it, none said).)
+  bool watch_layout = false;
+  int watch_first[MAX_MEMBERS] = {}, watch_count[MAX_MEMBERS] = {};
+  std::string watch_nick[MAX_MEMBERS], watch_country[MAX_MEMBERS];
   // ((01.91, the owner) A spectator: the host said a player's place is free in the match under way (Seat); the room to
   // join as a player when this game ends (JoinAfterWatching: its code, the data folder).
   bool seat_open = false;
@@ -1169,6 +1275,13 @@ struct Session
   uint32_t version_serial = 1;
   std::string my_country;
   int room_watchers = -1;
+  // ((02.15) Ring the Host: what the host's app does (ControlKind::Features; in: it said it), our rings (the last's time,
+  // how many), and the host's side: the rings that came, for the menu (TakeBuzz) - the room's.)
+  bool host_features_in = false;
+  uint32_t host_features = 0;
+  double buzz_last = -1e9;
+  int buzz_sent = 0;
+  std::deque<std::string> buzzes;
 } S;
 
 // The core the emulator calls in a match (WrapCore: its controller devices kept) and the core itself - outside the
@@ -1605,6 +1718,18 @@ Session::Second LastSeconds(int count)
     sum.replayed += s.replayed;
     sum.deepest = std::max(sum.deepest, s.deepest);
     sum.caught += s.caught;
+    sum.run_ms += s.run_ms;  // ((02.04) the core's costs)
+    sum.again_ms += s.again_ms;
+    sum.save_ms += s.save_ms;
+    sum.load_ms += s.load_ms;
+    sum.run_most = std::max(sum.run_most, s.run_most);
+    sum.again_most = std::max(sum.again_most, s.again_most);
+    sum.save_most = std::max(sum.save_most, s.save_most);
+    sum.load_most = std::max(sum.load_most, s.load_most);
+    sum.runs += s.runs;
+    sum.agains += s.agains;
+    sum.saves += s.saves;
+    sum.loads += s.loads;
     for (int m = 0; m < MAX_MEMBERS; m++)
     {
       sum.waited_for[m] += s.waited_for[m];
@@ -1693,19 +1818,52 @@ void RunCore()
   S.core->run();
   const double ms = (Now() - start) * 1000.0;
   S.core_ms = S.core_ms <= 0.0 ? ms : S.core_ms * 0.95 + ms * 0.05;
+  if (S.replaying)  // ((02.04) Second's costs)
+  {
+    S.second.again_ms += ms;
+    S.second.again_most = std::max(S.second.again_most, ms);
+    S.second.agains++;
+  }
+  else
+  {
+    S.second.run_ms += ms;
+    S.second.run_most = std::max(S.second.run_most, ms);
+    S.second.runs++;
+  }
+}
+
+// ((02.07) A core's own rollback states (SetFastStates; WrapCore: Mupen64Plus-Next's), none otherwise.
+FastStates s_fast;
+
+// ((02.09) The N64's (Rules::load_sent_state): Mupen64Plus-Next's retro_serialize and retro_unserialize run a frame of
+// the game inside, which reads the controllers - the inputs given last, another frame's on each console (a guest ahead,
+// a spectator behind; Super Smash Bros. went otherwise after a resync): every console's the same before each, none
+// pressed.)
+void NoInputsForState()
+{
+  if (!S.rules.load_sent_state || !S.apply)
+    return;
+  const PortInput none[1] = {};
+  S.apply(none, 1);  // (every port past the count: none pressed)
 }
 
 bool SerializeTo(std::vector<uint8_t>* out, size_t* size)
 {
   if (!S.core)
     return false;
+  NoInputsForState();
   const size_t n = S.core->serialize_size();
   if (n == 0)
     return false;
   if (out->size() < n)
     out->resize(n);
+  const double start = Now();
   if (!S.core->serialize(out->data(), n))
     return false;
+  const double ms = (Now() - start) * 1000.0;  // ((02.04) Second's costs)
+  S.second.save_ms += ms;
+  S.second.save_most = std::max(S.second.save_most, ms);
+  S.second.saves++;
   *size = n;
   return true;
 }
@@ -1713,6 +1871,8 @@ bool SerializeTo(std::vector<uint8_t>* out, size_t* size)
 // The checksum of the console's memory as it is now (Rules::check_memory).
 uint32_t MemoryCrc()
 {
+  if (S.fast_crc)
+    return s_fast.memory_crc();  // ((02.07) the N64's rollback: its RDRAM without the RDP's pages, and its saves)
   uLong c = crc32(0L, Z_NULL, 0);
   if (!S.core || !S.core->get_memory_data || !S.core->get_memory_size)
     return 0;
@@ -1726,18 +1886,132 @@ uint32_t MemoryCrc()
   return static_cast<uint32_t>(c);
 }
 
+// ((02.07) The N64's rollback: a state of Mupen64Plus-Next's own into *out, grown to its size (the TLB's entries may add
+// to it). False: refused - the frame ended inside a COP0 write, an RSP task or an RDP command, where m64p saves none
+// either (1 in 300-600 frames of SM64 and MK64 on the PC: scripts/build-n64-core.sh) - that frame has no state.
+#ifndef __PS4__
+// ((02.07) The PC's tests: EMUSUNI_N64_REFUSE=S,L - every Sth save and every Lth load refused before the core is asked,
+// as its own refusals (nothing touched): RunFrame's wait, FastLoad's frame and try again.)
+bool FastRefused(bool load)
+{
+  static int every[2] = {-1, -1}, count[2] = {0, 0};
+  if (every[0] < 0)
+  {
+    every[0] = every[1] = 0;
+    if (const char* spec = std::getenv("EMUSUNI_N64_REFUSE"))
+      std::sscanf(spec, "%d,%d", &every[0], &every[1]);
+  }
+  const int i = load ? 1 : 0;
+  return every[i] > 0 && ++count[i] % every[i] == 0;
+}
+#endif
+
+bool FastSave(std::vector<uint8_t>* out, size_t* size)
+{
+  const size_t n = s_fast.size();
+  if (n == 0)
+    return false;
+  if (out->size() < n)
+    out->resize(n);
+#ifndef __PS4__
+  if (FastRefused(false))
+    return false;
+#endif
+  const double start = Now();
+  const bool ok = s_fast.save(out->data(), n);
+  const double ms = (Now() - start) * 1000.0;
+  S.second.save_ms += ms;
+  S.second.save_most = std::max(S.second.save_most, ms);
+  S.second.saves++;
+  S.save_ms = S.save_ms <= 0.0 ? ms : S.save_ms * 0.9 + ms * 0.1;
+  if (ok)
+    *size = n;
+  return ok;
+}
+
+// ((02.07) The N64's rollback: a state of its own loaded - the RDRAM's pages that changed, only their recompiled code
+// thrown away. Refused (the frame now ended inside a COP0 write, an RSP task or an RDP command): one frame more with
+// any inputs - the rollback runs them again anyway - and again (the core's tests: always in at the first try).
+bool FastLoad(const uint8_t* data, size_t size)
+{
+  for (int tries = 0;; tries++)
+  {
+    const double start = Now();
+#ifndef __PS4__
+    const bool ok = !FastRefused(true) && s_fast.load(data, size);
+#else
+    const bool ok = s_fast.load(data, size);
+#endif
+    const double ms = (Now() - start) * 1000.0;
+    S.second.load_ms += ms;
+    S.second.load_most = std::max(S.second.load_most, ms);
+    S.second.loads++;
+    if (ok || tries == 3 || !S.fast_transient)
+      return ok;  // (the PS1's own refused: a broken one - the core reset -, the rollback's resync)
+    S.fast_retries++;
+    const bool was = S.replaying;
+    S.replaying = true;
+    RunCore();
+    S.replaying = was;
+  }
+}
+
 bool SaveRing(int32_t frame)
 {
   if (S.ring.empty())
     return true;
+  // ((02.02, the owner: "Se puede mejorar el rollback de ps1? Tal vez comprimiendo el estado o usando alguna otra
+  // técnica") Testers: a state every save_every frames only (and the floor's: a rollback's earliest) - a frame's cost
+  // less its save on the others, a rollback from the newest state before its frame (Rollback) a frame or so longer.)
+  if (S.save_every > 1 && frame % S.save_every != 0 && frame != S.floor && !S.save_now)
+    return true;
   Saved& s = S.ring[static_cast<size_t>(frame) % S.ring.size()];
   s.frame = -1;
-  if (!SerializeTo(&s.data, &s.size))
-    return false;
+  s.fast = S.fast && FastSave(&s.data, &s.size);
+  if (!s.fast)
+  {
+    // ((02.07) The N64's refused: no state for that frame (RunFrame). The PS1's refused - its Vulkan renderer, whose
+    // VRAM lives on the GPU -: retro_serialize's for the rest of the match.)
+    if (S.fast && S.fast_transient)
+      return false;
+    if (S.fast)
+    {
+      S.fast = false;
+      LogF("netplay: the PS1's own states refused (%s): retro_serialize's for the rest of the match",
+           s_fast.report ? s_fast.report() : "-");
+    }
+    if (!SerializeTo(&s.data, &s.size))
+      return false;
+  }
   if (S.rules.check_memory && frame % std::max(S.rules.check_every, 1) == 0)
     s.memory_crc = MemoryCrc();
   s.frame = frame;
   return true;
+}
+
+// (02.00) The context of the state being loaded now (SavestateContext): 1 a state of this very instance (the ring's, a
+// frame's reload), 3 another console's (the host's) - libretro's RETRO_SAVESTATE_CONTEXT_*; -1 none.
+std::atomic<int> s_load_context{-1};
+
+bool Unserialize(const void* data, size_t size, int context)
+{
+  NoInputsForState();
+  s_load_context = context;
+  const double start = Now();
+  const bool ok = S.core && S.core->unserialize(data, size);
+  const double ms = (Now() - start) * 1000.0;  // ((02.04) Second's costs)
+  S.second.load_ms += ms;
+  S.second.load_most = std::max(S.second.load_most, ms);
+  S.second.loads++;
+  s_load_context = -1;
+  return ok;
+}
+
+// (02.00) The host: the state it sends loaded here too (Rules::load_sent_state).
+void LoadSent(const uint8_t* state, size_t size)
+{
+  if (S.rules.load_sent_state && S.host && state && size > 0 && !Unserialize(state, size, 1))
+    LogLine("netplay: the state sent couldn't be loaded here too");
 }
 
 bool LoadRing(int32_t frame)
@@ -1745,7 +2019,9 @@ bool LoadRing(int32_t frame)
   if (S.ring.empty())
     return false;
   Saved& s = S.ring[static_cast<size_t>(frame) % S.ring.size()];
-  return s.frame == frame && S.core && S.core->unserialize(s.data.data(), s.size);
+  if (s.frame != frame || !S.core)
+    return false;
+  return s.fast ? FastLoad(s.data.data(), s.size) : Unserialize(s.data.data(), s.size, 1);
 }
 
 // A frame's start (Rules::reload_each_frame): its state, just saved in the ring (or now), loaded again.
@@ -1760,7 +2036,7 @@ void Reload(int32_t frame)
   }
   size_t size = 0;
   if (SerializeTo(&S.scratch, &size))
-    S.core->unserialize(S.scratch.data(), size);
+    Unserialize(S.scratch.data(), size, 1);
 }
 
 void OnDesync(int32_t frame);
@@ -1768,10 +2044,24 @@ void OnDesync(int32_t frame);
 // The frames since `rollback_to` again, with the inputs known now.
 void Rollback()
 {
-  const int32_t from = std::max(S.rollback_to, S.floor);
+  int32_t from = std::max(S.rollback_to, S.floor);
   S.rollback_to = NO_FRAME;
   if (from >= S.frame)
     return;
+  // ((02.02) Testers' save_every: from the newest state saved at or before that frame - the frames since it again.
+  // (02.07) And the N64's rollback: a frame whose state was refused has none.)
+  if (S.save_every > 1 || S.fast)
+  {
+    int32_t base = NO_FRAME;
+    for (const Saved& s : S.ring)
+    {
+      if (s.frame >= S.floor && s.frame <= from && (base == NO_FRAME || s.frame > base))
+        base = s.frame;
+    }
+    if (base != NO_FRAME)
+      from = base;
+  }
+  const double load_start = Now();
   if (!LoadRing(from))
   {
     // (Never expected: the ring holds every frame a rollback can reach. The states are made the same again.)
@@ -1779,6 +2069,8 @@ void Rollback()
     OnDesync(from);
     return;
   }
+  const double load_ms = (Now() - load_start) * 1000.0;
+  S.load_ms = S.load_ms <= 0.0 ? load_ms : S.load_ms * 0.9 + load_ms * 0.1;
   S.replaying = true;
   for (int32_t f = from; f < S.frame; f++)
   {
@@ -1796,6 +2088,36 @@ void Rollback()
   S.second.rollbacks++;
   S.second.replayed += S.frame - from;
   S.second.deepest = std::max(S.second.deepest, static_cast<int>(S.frame - from));
+}
+
+// ((02.09) The ring's newest state at or before `frame`, not before the floor (as Rollback's search); NO_FRAME none.)
+int32_t RingAtOrBefore(int32_t frame)
+{
+  int32_t base = NO_FRAME;
+  for (const Saved& s : S.ring)
+  {
+    if (s.frame >= S.floor && s.frame <= frame && (base == NO_FRAME || s.frame > base))
+      base = s.frame;
+  }
+  return base;
+}
+
+// ((02.09) Our frames from `from` - its state just loaded - to ours again, with the inputs known now: a rollback's, not
+// counted as one (a spectator's state made there: SendWatchState).
+void RunAgain(int32_t from)
+{
+  S.replaying = true;
+  for (int32_t f = from; f < S.frame; f++)
+  {
+    if (f != from)
+    {
+      SaveRing(f);
+      Reload(f);
+    }
+    Apply(f);
+    RunCore();
+  }
+  S.replaying = false;
 }
 
 void CompareCheck(int32_t frame, uint32_t mine, Peer& p, uint32_t theirs)
@@ -2074,16 +2396,26 @@ bool TakeStatePacket(const std::vector<uint8_t>& raw, int32_t* frame, uint32_t* 
     else if (sram_size > 0)
       LogF("netplay: the host's battery save is %u bytes, ours %zu: not taken", sram_size, mine_size);
   }
-  if (!S.core->unserialize(state, state_size))
+  const double load_start = Now();
+  if (!Unserialize(state, state_size, 3))
   {
     LogF("netplay: the host's state (%u bytes) couldn't be loaded", state_size);
     return false;
   }
+  LogF("netplay: the host's state: %u KiB, loaded here in %.1f ms", state_size >> 10,
+       (Now() - load_start) * 1000.0);  // ((02.04) what a load costs here - the N64's too)
   return true;
 }
 
-// The states differ at `frame`. The host sends its state again (StartResync); a guest asks it to.
-void StartResync();
+// The states differ at `frame`. The host sends its state again (StartResync: false not now); a guest asks it to.
+bool StartResync();
+
+// ((02.07) A resync's: the ring's states forgotten - its frames from before it.)
+void ForgetRing()
+{
+  for (Saved& s : S.ring)
+    s.frame = -1;
+}
 
 void OnDesync(int32_t frame)
 {
@@ -2108,29 +2440,36 @@ void OnDesync(int32_t frame)
 
 // The host: its state at the newest frame whose inputs every console has (the others can load it and run on to where
 // they are), with the resync count raised: every checksum made before it is left out.
-void StartResync()
+bool StartResync()
 {
   if (!S.host || S.match != Match::Running)
-    return;
+    return false;
   const double now = Now();
   for (const Peer& p : S.peers)
   {
     if (InMatch(p) && ((p.bulk_out.active && !p.bulk_out.Done() && p.bulk_out.kind == BulkKind::Resync) ||
                       !p.bulk_queue.empty()))
-      return;  // (one at a time)
+      return false;  // (one at a time)
   }
   if (now - S.last_resync < 1.0)
-    return;
+    return false;
   if (S.rollback_to < S.frame)
     Rollback();
   const int32_t latest = RemoteLatest();
   int32_t at = latest == NO_FRAME ? S.frame : std::max(S.floor, std::min(latest + 1, S.frame));
   const uint8_t* state = nullptr;
   size_t size = 0;
+  // ((02.07) The N64's and the PS1's own states in the ring: no other console's to load. The host goes back to that
+  // frame's (LoadRing), makes the state there, loads it as the guests will where Rules::load_sent_state says so (the
+  // N64's retro_serialize runs a frame inside; the PS1's runs none) and runs its frames again from it, as a guest does
+  // (ApplyResync). Its load refused there: the state of now, as when the ring has none.)
+  bool back = false;
   if (at < S.frame && !S.ring.empty())
   {
     const Saved& s = S.ring[static_cast<size_t>(at) % S.ring.size()];
-    if (s.frame == at)
+    if (s.frame == at && s.fast)
+      back = LoadRing(at);
+    else if (s.frame == at)
     {
       state = s.data.data();
       size = s.size;
@@ -2138,17 +2477,48 @@ void StartResync()
   }
   if (!state)
   {
-    at = S.frame;
+    if (!back)
+      at = S.frame;
     if (!SerializeTo(&S.scratch, &size))
     {
       LogLine("netplay: resync: the state couldn't be made");
-      return;
+      return false;
     }
     state = S.scratch.data();
   }
   S.epoch++;
   std::vector<uint8_t> raw;
-  MakeStatePacket(at, state, size, at == S.frame, &raw);
+  MakeStatePacket(at, state, size, at == S.frame || back, &raw);
+  if (at == S.frame || back)
+    LoadSent(state, size);  // ((02.00) Rules::load_sent_state)
+  if (back)
+  {
+    ForgetRing();  // (as a guest's resync: ApplyResync)
+    S.floor = at;
+    S.replaying = true;
+    for (int32_t f = at; f < S.frame; f++)
+    {
+      SaveRing(f);
+      Reload(f);
+      Apply(f);
+      RunCore();
+    }
+    S.replaying = false;
+    S.rollback_to = NO_FRAME;
+    S.floor = at;
+    S.check_floor = at;
+    S.my_checks.clear();
+    S.last_check = {-1, 0};
+    S.next_check = (at + S.rules.check_every - 1) / S.rules.check_every * S.rules.check_every;
+  }
+  else if (at == S.frame && S.rules.load_sent_state)
+  {
+    // ((02.09) The N64's: our frames now from the state loaded too - our checksums from before it another run's (one of
+    // this very frame, told a guest or a spectator, would differ from theirs), the next one made from it.)
+    S.my_checks.clear();
+    S.last_check = {-1, 0};
+    S.next_check = (at + S.rules.check_every - 1) / S.rules.check_every * S.rules.check_every;
+  }
   S.last_resync = now;
   S.check_floor = std::max(S.check_floor, at);
   for (Peer& p : S.peers)
@@ -2158,8 +2528,29 @@ void StartResync()
     p.checks.clear();
     SendBulk(p, BulkKind::Resync, raw);
   }
+  // ((02.09) The N64's (Rules::load_sent_state): every console goes on from this state, the host too - the spectators
+  // as well, each one watching or asking to (SendWatchState: theirs is this one).
+  if (S.rules.load_sent_state && (at == S.frame || back))
+  {
+    for (Peer& w : S.watchers)
+    {
+      if (!w.present || !w.watch_options || (!w.watch_wants && w.watch_from == NO_FRAME))
+        continue;
+      // (One already playing our inputs keeps them as they go - final either way, no gap -; one asking, from here.)
+      if (w.watch_wants || w.watch_from == NO_FRAME)
+      {
+        w.watch_from = at;
+        w.acked = at - 1;
+      }
+      w.watch_wants = false;
+      w.watch_state_at = now;
+      SendBulk(w, BulkKind::State, raw);
+      LogF("netplay: %s watches: resync %u's state of frame %d sent too", w.info.nick.c_str(), S.epoch, at);
+    }
+  }
   S.stats.resyncs++;
   LogF("netplay: resync %u: the state of frame %d sent (the host at frame %d)", S.epoch, at, S.frame);
+  return true;
 }
 
 // A guest: the host's resync state loaded, and the frames from it to ours run again.
@@ -2175,6 +2566,10 @@ void ApplyResync(const std::vector<uint8_t>& raw)
   }
   S.epoch = epoch;
   const int32_t was = S.frame;
+  // ((02.07) The ring's states before the resync gone and the floor's saved first: a frame its run again doesn't save
+  // (save_every's, the PS1's testers' 2) kept its old state, past the new floor, which a rollback could take.)
+  ForgetRing();
+  S.floor = at;
   if (at < S.frame)
   {
     S.replaying = true;
@@ -2256,8 +2651,14 @@ void SendWatch(Peer& p)
   w.U8(static_cast<uint8_t>(ports));
   w.U8(full ? 1 : 0);
   w.U16(static_cast<uint16_t>(std::max(S.rules.check_every, 1)));
-  w.U32(static_cast<uint32_t>(S.last_check.first));
-  w.U32(S.last_check.second);
+  // ((02.09) The N64's: a state on its way to it (a resync's - every console from it, the host too): our checksums from
+  // its frame on are of another run than the one it still plays - none told till it has it.)
+  bool state_coming = S.rules.load_sent_state && p.bulk_out.active && !p.bulk_out.Done() &&
+                      p.bulk_out.kind == BulkKind::State;
+  for (const auto& queued : p.bulk_queue)
+    state_coming = state_coming || (S.rules.load_sent_state && queued.first == BulkKind::State);
+  w.U32(static_cast<uint32_t>(state_coming ? -1 : S.last_check.first));
+  w.U32(state_coming ? 0 : S.last_check.second);
   w.U32(static_cast<uint32_t>(S.frame));
   for (int i = 0; i < count; i++)
   {
@@ -2273,8 +2674,21 @@ void SendWatch(Peer& p)
 
 // The host: a spectator's state - ours at the newest frame whose inputs are final (from the ring, else now), with the
 // battery save and the controller devices -, its inputs from that frame on (SendWatch).
+// ((02.09, the owner: "en n64 y PS1 online falta la opción de entrar a mirar") The N64's (Rules::load_sent_state:
+// every console goes on from a loaded state - Mupen64Plus-Next's retro_serialize runs a frame inside, its load starts
+// the RDP's noted pages again): a resync every player takes, the spectator too (StartResync), WATCH_RESYNC_EVERY s
+// apart at most for each. The PS1's own states in the ring (testers' ps1-fast-states): no other console's to load -
+// back to the newest one at or before that frame, retro_serialize's made there, our frames run again from it (a load
+// of its own leaves the very state retro_unserialize does: the same frames after it, as a rollback's). A frame
+// save_every skips (the PS1's testers' 2) has no state: the newest one before it.
 void SendWatchState(Peer& p)
 {
+  if (S.rules.load_sent_state)
+  {
+    if (Now() - p.watch_state_at >= WATCH_RESYNC_EVERY && StartResync())
+      LogF("netplay: %s watches: the N64's state is a resync every console takes", p.info.nick.c_str());
+    return;  // (else later: a resync under way, or one a moment ago - its wish kept)
+  }
   p.watch_wants = false;
   if (S.rollback_to < S.frame)
     Rollback();
@@ -2282,31 +2696,61 @@ void SendWatchState(Peer& p)
   int32_t at = latest == NO_FRAME ? S.frame : std::max(S.floor, std::min(latest + 1, S.frame));
   const uint8_t* state = nullptr;
   size_t size = 0;
+  std::vector<uint8_t> raw;
+  int again = 0;  // ((02.09) our frames run again from the PS1's own state)
   if (at < S.frame && !S.ring.empty())
   {
-    const Saved& s = S.ring[static_cast<size_t>(at) % S.ring.size()];
-    if (s.frame == at)
+    const int32_t base = S.save_every > 1 || S.fast ? RingAtOrBefore(at) : at;
+    const Saved& s = S.ring[static_cast<size_t>(base == NO_FRAME ? 0 : base) % S.ring.size()];
+    if (base != NO_FRAME && s.frame == base && !s.fast)
     {
+      at = base;
       state = s.data.data();
       size = s.size;
     }
-  }
-  if (!state)
-  {
-    at = S.frame;
-    if (!SerializeTo(&S.scratch, &size))
+    else if (base != NO_FRAME && s.frame == base)
     {
-      LogF("netplay: %s watches: the state couldn't be made", p.info.nick.c_str());
-      return;
+      at = base;
+      if (!LoadRing(at))
+      {
+        // (As Rollback's: never expected - a load of its own refused is a broken one.)
+        LogF("netplay: %s watches: our own state of frame %d couldn't be loaded: resync", p.info.nick.c_str(), at);
+        p.watch_wants = true;
+        OnDesync(at);
+        return;
+      }
+      const bool made = SerializeTo(&S.scratch, &size);
+      if (made)
+        MakeStatePacket(at, S.scratch.data(), size, true, &raw);  // (its battery save of then)
+      RunAgain(at);
+      if (!made)
+      {
+        LogF("netplay: %s watches: the state couldn't be made", p.info.nick.c_str());
+        return;
+      }
+      again = S.frame - at;
     }
-    state = S.scratch.data();
   }
-  std::vector<uint8_t> raw;
-  MakeStatePacket(at, state, size, true, &raw);
+  if (raw.empty())
+  {
+    if (!state)
+    {
+      at = S.frame;
+      if (!SerializeTo(&S.scratch, &size))
+      {
+        LogF("netplay: %s watches: the state couldn't be made", p.info.nick.c_str());
+        return;
+      }
+      state = S.scratch.data();
+    }
+    MakeStatePacket(at, state, size, true, &raw);
+  }
   SendBulk(p, BulkKind::State, raw);
   p.watch_from = at;
   p.acked = at - 1;
-  LogF("netplay: %s watches: the state of frame %d sent (the host at frame %d)", p.info.nick.c_str(), at, S.frame);
+  p.watch_state_at = Now();
+  LogF("netplay: %s watches: the state of frame %d sent (the host at frame %d%s)", p.info.nick.c_str(), at, S.frame,
+       again > 0 ? (", from our own state there: " + std::to_string(again) + " frame(s) run again").c_str() : "");
 }
 
 void OnWatchAck(Peer& p, Reader& r)
@@ -2380,7 +2824,10 @@ void OnWatch(Peer& p, Reader& r)
     WatchCompare(check_frame);
   }
   // (The inputs kept: HISTORY frames from the one to run next - from the first that came, before the state.)
-  const int32_t from = S.match == Match::Running || S.match == Match::Resync ? S.frame : S.watch_base;
+  // ((02.09) Waiting for the state we asked for (Resync): the host sends its inputs from that state's frame on - past
+  // ours, a gap - while it comes (a PS1's or an N64's: seconds over a slow link): taken from there, the state not asked
+  // for again - since 01.05 each gap asked once more, and the next state's inputs went past ours again.)
+  const bool waiting = S.match == Match::Resync;
   for (int i = 0; i < count; i++)
   {
     const int32_t f = first + i;
@@ -2389,11 +2836,12 @@ void OnWatch(Peer& p, Reader& r)
       row[j] = NetProto::ReadInput(r, full);
     if (!r.Ok())
       return;
-    if (S.watch_latest < 0)
+    if (S.watch_latest < 0 || (waiting && f > S.watch_latest + 1))
     {
       S.watch_base = f;
       S.watch_latest = f - 1;
     }
+    const int32_t from = S.match == Match::Running ? S.frame : waiting ? std::max(S.frame, S.watch_base) : S.watch_base;
     if (f != S.watch_latest + 1 || (from >= 0 && f >= from + HISTORY - 8))
       continue;
     for (int j = 0; j < MAX_PORTS; j++)
@@ -2401,7 +2849,7 @@ void OnWatch(Peer& p, Reader& r)
     S.watch_latest = f;
   }
   // (Past a gap - the host no longer has the frames between -: its state again.)
-  if (S.watch_latest >= 0 && first > S.watch_latest + 1)
+  if (!waiting && S.watch_latest >= 0 && first > S.watch_latest + 1)
     WatchAskState("the host's inputs went on without ours");
   uint8_t buf[64];
   Writer w(buf, sizeof(buf));
@@ -2430,6 +2878,9 @@ void WatchTakeState(const std::vector<uint8_t>& raw)
     S.watch_latest = frame - 1;
   }
   S.watch_my_checks.clear();
+  // ((02.09) The host's checksums of this frame and after that came before it: another run's (an N64's resync - every
+  // console from the state loaded, the host too) - none compared.)
+  S.watch_host_checks.erase(S.watch_host_checks.lower_bound(frame), S.watch_host_checks.end());
   S.ring.clear();
   S.rollback_to = NO_FRAME;
   S.watch_running = false;
@@ -2537,7 +2988,13 @@ void WatchRunFrame()
     uint32_t crc = 0;
     size_t size = 0;
     bool ok = true;
-    if (S.rules.check_memory)
+    // ((02.09) The N64's: what the RDP drew copied back into its memory first, as a state of the core's own does on the
+    // players' consoles before their checksum (SaveRing) - Mupen64Plus-Next's memory_crc doesn't wait for it, and a
+    // spectator catching up runs its frames one after another (MK64 on the PC: a frame of ours differed now and then).
+    // A frame the core refuses a state at (rare): no checksum, as the host has none then.)
+    if (S.rules.check_memory && S.rules.load_sent_state && s_fast.save && !FastSave(&S.scratch, &size))
+      ok = false;
+    else if (S.rules.check_memory)
       crc = MemoryCrc();
     else if ((ok = SerializeTo(&S.scratch, &size)))
       crc = static_cast<uint32_t>(crc32(0L, S.scratch.data(), static_cast<uInt>(size)));
@@ -2600,9 +3057,12 @@ void RemoveMember(Peer& p, uint8_t reason, const std::string& why);
 void ApplyVoice();
 
 // The host's room takes a player during its match. ((01.14) A room of 2 too: its match may start with the host alone.)
+// ((02.00) Not a console whose consoles must all go on from a loaded state (Rules::load_sent_state, the N64's): the
+// ones already in the match would run on.)
 bool LateRoom()
 {
-  return S.host && !S.together && !LinkRoom() && S.max_members >= 2 && RulesFor(S.game.console).online;
+  const Rules rules = RulesFor(S.game.console);
+  return S.host && !S.together && !LinkRoom() && S.max_members >= 2 && rules.online && !rules.load_sent_state;
 }
 
 // (01.06) A player whose app doesn't join a match under way (v00.23's: no CAP_LATE, as the server says) is in the room:
@@ -2814,6 +3274,51 @@ void FinishJoin(Peer& p)
   S.join_state_sent = false;
 }
 
+// ((02.09, Frontend's note: a guest of an app before 02.09 offers Play Anyway whatever the version) A version's TV family
+// by its file's name - as Menu.cpp's RegionFamily -: 1 a 60 Hz one (USA, Japan...), 2 a 50 Hz one (Europe and its
+// countries, Australia), 0 not known or both (a "USA, Europe" file).
+int TvFamily(const std::string& version)
+{
+  std::string low;
+  for (const char c : version)
+    low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  static const char* const SIXTY[] = {"usa", "japan", "korea", "canada", "brazil", "asia", "taiwan", "china", "hong kong"};
+  static const char* const FIFTY[] = {"europe", "germany", "france", "spain", "italy", "uk", "united kingdom",
+                                      "australia", "netherlands", "sweden", "scandinavia", "denmark", "norway",
+                                      "finland", "portugal", "greece", "poland", "russia", "belgium", "austria"};
+  bool sixty = false, fifty = false;
+  for (const char* w : SIXTY)
+    sixty = sixty || low.find(w) != std::string::npos;
+  for (const char* w : FIFTY)
+    fifty = fifty || low.find(w) != std::string::npos;
+  return sixty == fifty ? 0 : sixty ? 1 : 2;
+}
+
+// ((02.09)) The host: a guest that plays the room's N64 or PS1 game with another file of it (Play Anyway) of the other
+// TV family than ours - two games, their code and speed (60 frames a second against 50): no match keeps them in step.
+// Neither Start (GetView's can_start) nor a join under way (PumpLate) with it; the room says why (Menu.cpp's
+// RegionClash line), the log too (SayTvClash). A version not known: as ever.
+bool TvClash(const Peer& p)
+{
+  if (S.together || LinkRoom() || p.game != LobbyGame::Different || !p.version_in ||
+      (S.game.console != "n64" && S.game.console != "ps1"))
+    return false;
+  const int ours = TvFamily(S.my_version), theirs = TvFamily(p.version);
+  return ours != 0 && theirs != 0 && ours != theirs;
+}
+
+void SayTvClash(Peer& p)
+{
+  const std::string said = S.host && TvClash(p) ? p.version : std::string();
+  if (said == p.clash_said)
+    return;
+  p.clash_said = said;
+  if (!said.empty())
+    LogF("netplay: %s plays the game with its %s version, of the other TV family than ours (%s): no match with it - "
+         "the N64's and the PS1's 50 and 60 Hz versions never keep in step", p.info.nick.c_str(), p.version.c_str(),
+         S.my_version.c_str());
+}
+
 // The host, each pass: the newcomers - the match's start told once each is accepted and has the game, its options,
 // then (one at a time) its join once its game loaded; one that takes too long is removed.
 void PumpLate(double now)
@@ -2824,7 +3329,7 @@ void PumpLate(double now)
   {
     if (!p.present || p.in_match || !p.late || !p.admitted)
       continue;
-    const bool has_game = p.game == LobbyGame::Same || p.game == LobbyGame::Different;
+    const bool has_game = (p.game == LobbyGame::Same || p.game == LobbyGame::Different) && !TvClash(p);  // ((02.09))
     if (!p.late_started && p.rtt_ms >= 0.0 && has_game)
     {
       p.late_started = true;
@@ -2848,6 +3353,18 @@ void PumpLate(double now)
       RemoveMember(*p, NetProto::QUIT_REMOVED, p->info.nick + " took too long to join the match");
     AbortJoin("too long");
   }
+}
+
+// The ring's states: max_rollback's and the frame's, save_every's ((02.02): + 2 as ever) - ((02.07) and one more for the
+// N64's rollback: a frame whose state was refused goes back to the one before -, each the core's size (s_fast's for it).
+size_t RingStates()
+{
+  return static_cast<size_t>(S.max_rollback) + 1 + static_cast<size_t>(S.save_every) + (S.fast_transient ? 1 : 0);
+}
+
+size_t RingStateSize()
+{
+  return S.fast ? s_fast.size() : S.core ? S.core->serialize_size() : 0;
 }
 
 // The newcomer: its frames from the host's stop - the players and ports it said, every member's inputs from there.
@@ -2887,8 +3404,8 @@ void LateStartFrames()
   S.ring.clear();
   if (S.max_rollback > 0)
   {
-    S.ring.resize(static_cast<size_t>(S.max_rollback) + 2);
-    const size_t size = S.core ? S.core->serialize_size() : 0;
+    S.ring.resize(RingStates());
+    const size_t size = RingStateSize();
     for (Saved& s : S.ring)
       s.data.resize(size);
   }
@@ -3004,8 +3521,8 @@ void StartFrames()
   S.ring.clear();
   if (S.max_rollback > 0)
   {
-    S.ring.resize(static_cast<size_t>(S.max_rollback) + 2);
-    const size_t size = S.core ? S.core->serialize_size() : 0;
+    S.ring.resize(RingStates());
+    const size_t size = RingStateSize();
     for (Saved& s : S.ring)
       s.data.resize(size);
   }
@@ -3052,8 +3569,27 @@ int RollbackReach()
 {
   if (S.max_rollback <= 0 || S.core_ms <= 0.0)
     return S.max_rollback;
-  const int fits = static_cast<int>(2000.0 / std::max(S.fps, 1.0) / S.core_ms) - 1;
-  return std::clamp(fits, std::min(2, S.max_rollback), S.max_rollback);
+  // ((02.02, the testers' build: the PS1's rollback on) Where a load costs more than frames (reach_counts_load: the
+  // PS1's), the two refreshes hold the load too, and the reach goes down to 1 frame on a PS4 that measures slower.)
+  double budget = 2000.0 / std::max(S.fps, 1.0);
+  int least = std::min(2, S.max_rollback);
+  if (S.reach_counts_load)
+  {
+    double load = S.load_ms;
+#ifndef __PS4__
+    if (const char* forced = std::getenv("EMUSUNI_LEAN_LOAD_MS"))  // ((02.04) the PC's tests: a load as the PS4's)
+      load = std::atof(forced);
+#endif
+    budget -= load;
+    // ((02.04) rollback-lean: down to 0 - SmackDown 2's fight of four on the PS4, 18.8 ms a frame with its states, 70%
+    // of its speed: no frame run before its inputs then, so no state saved; the delay covers the trip, ChooseDelay.)
+    least = S.lean ? 0 : std::min(1, S.max_rollback);
+  }
+  // ((02.07) The core's own states (the N64's, the PS1's): each frame run again saves its state too, every save_every-th
+  // (the N64's ~4 ms on the PS4 by the PC's 0.5, the PS1's ~1.8 by 0.27: the cores' guesses) - counted with the frame.)
+  const double frame_ms = S.core_ms + (S.fast ? S.save_ms / std::max(S.save_every, 1) : 0.0);
+  const int fits = static_cast<int>(budget / frame_ms) - 1;
+  return std::clamp(fits, least, S.max_rollback);
 }
 
 // The input delay for the ping: about half the one-way trip played late on both consoles, the rest predicted -
@@ -3065,7 +3601,7 @@ int ChooseDelay(double rtt_ms)
   const double frame_ms = 1000.0 / std::max(S.fps, 1.0);
   const double one_way = rtt_ms > 0.0 ? rtt_ms * 0.5 : 50.0;
   const int trip = static_cast<int>(std::ceil(one_way / frame_ms));
-  if (S.max_rollback == 0)
+  if (S.max_rollback == 0 || (S.lean && RollbackReach() == 0))  // ((02.04) rollback-lean at 0: delay-based)
     return std::clamp(static_cast<int>(std::ceil((one_way + 12.0) / frame_ms)) + 1, 1, 12);
   int delay = std::clamp((trip + 1) / 2, 1, 3);
   delay = std::max(delay, trip - RollbackReach() + 2);
@@ -3084,6 +3620,8 @@ void AdaptDelay()
     return;
   double rtt = -1.0, jitter = 0.0;
   bool waited = false;
+  int earliest = INT32_MAX;  // ((02.07) the worst margin of our inputs at the others, these two seconds)
+  bool margins_known = true;
   for (const Peer& p : S.peers)
   {
     if (!InMatch(p))
@@ -3093,18 +3631,37 @@ void AdaptDelay()
       rtt = std::max(rtt, p.rtt_ms);
       jitter = std::max(jitter, p.jitter_ms);
     }
-    waited = waited || std::min(p.margin_now, p.margin_last) < -RollbackReach();
+    const int margin = std::min(p.margin_now, p.margin_last);
+    waited = waited || margin < -RollbackReach();
+    margins_known = margins_known && margin != INT32_MAX;
+    earliest = std::min(earliest, margin);
   }
   if (rtt <= 0.0)
     return;
-  const int most = S.max_rollback > 0 ? 8 : 12;
+  const int most = S.max_rollback > 0 && RollbackReach() > 0 ? 8 : 12;  // ((02.04) rollback-lean at 0: as delay-based)
   int want = ChooseDelay(rtt + jitter);
   if (waited)
     want = std::max(want, S.delay + 1);
+  // ((02.07) Testers' delay-margins, the PS1's and the N64's: our inputs reached every other console 2 frames or more
+  // before it needed them (its acks against its frame) - the ping's estimate (its slow round trips: a Wi-Fi's moments)
+  // doesn't raise the delay while they come a frame early or more, and 5 seconds in a row of 2 or more lower it a
+  // frame. 02.06's log, SmackDown 2 of three:
+  // delay 8 to 12 while ours reached the others 4 to 7 frames early.)
+  const bool early = S.margins && !waited && margins_known && earliest >= 2;
+  S.early_seconds = early ? S.early_seconds + 1 : 0;
+  if (S.margins && !waited && margins_known && earliest >= 0 && want > S.delay)
+    want = S.delay;  // (in time, no console waited: it stays - the PC's test went 5, 6, 5, 6... at margin 0 without)
+  if (early && S.early_seconds >= 5 && want >= S.delay)
+  {
+    want = S.delay - 1;
+    S.delay_lower = 4;  // (lowered below now: the 5 seconds were this rule's)
+  }
   want = std::clamp(want, 1, most);
   int next = S.delay;
   if (want > S.delay)
   {
+    // ((02.07) A frame a second, also with delay-margins: all the ping's estimate at once - tried on the PC - waited
+    // as much at the start and stayed a frame higher, 6 where one a second stopped at 5 when the waits stopped.)
     next = S.delay + 1;
     S.delay_lower = 0;
   }
@@ -3120,8 +3677,11 @@ void AdaptDelay()
   if (next == S.delay)
     return;
   LogF("netplay: input delay %d -> %d frames (ping %.0f ms, jitter %.0f ms%s)", S.delay, next, rtt, jitter,
-       waited ? "; the other console waited for our inputs" : "");
+       waited                       ? "; the other console waited for our inputs" :
+       early && next < S.delay      ? "; ours reached the others 2 frames early or more for 5 s (delay-margins)" :
+                                      "");
   S.delay = next;
+  S.early_seconds = 0;
   S.stats.delay = next;
   for (Peer& p : S.peers)
     p.margin_now = p.margin_last = INT32_MAX;  // (what the new delay does, measured again)
@@ -3143,6 +3703,21 @@ void LogWindow()
        "%d rollbacks (%d frames again, the deepest %d)",
        seconds, S.frame, w.frames, speed, S.delay, RollbackReach(), w.stalls, w.passes,
        w.passes > 0 ? w.stalls * 100.0 / w.passes : 0.0, w.caught, w.waits, w.rollbacks, w.replayed, w.deepest);
+  // ((02.04, the owner: "trata de mejorar el rollback") This console's own costs: what a rollback of N frames takes
+  // here (a load, N frames again, their states) - the PS4's numbers, not the PC's guesses.)
+  LogF("netplay:   here: a frame %.2f ms (most %.1f); a frame again %.2f ms (most %.1f, %d); a state saved %.2f ms "
+       "(most %.1f, %d), loaded %.2f ms (most %.1f, %d)",
+       w.runs ? w.run_ms / w.runs : 0.0, w.run_most, w.agains ? w.again_ms / w.agains : 0.0, w.again_most, w.agains,
+       w.saves ? w.save_ms / w.saves : 0.0, w.save_most, w.saves, w.loads ? w.load_ms / w.loads : 0.0, w.load_most,
+       w.loads);
+  // ((02.07) The N64's rollback: the core's own count of its states (it starts again after each), the frames that
+  // waited for their inputs (their state refused), the loads tried again after a frame.)
+  if (S.fast)
+  {
+    LogF("netplay:   the core's own states: %s; %d frame(s) waited for their inputs (state refused), %d load(s) again "
+         "after a frame", s_fast.report ? s_fast.report() : "-", S.fast_waits, S.fast_retries);
+    S.fast_waits = S.fast_retries = 0;
+  }
   for (const Peer& p : S.peers)
   {
     if (!InMatch(p))
@@ -3277,6 +3852,8 @@ void OnGo(Reader& r)
   }
   S.delay = std::clamp(delay, 0, 12);
   S.max_rollback = std::clamp(rollback, 0, 12);
+  if (S.ring_never)
+    S.max_rollback = 0;  // ((02.07) the N64 without its own states: never a ring of retro_serialize's - GameLoaded)
   S.rules.check_every = std::max(1, check_every);
   for (int m = 0; m < MAX_MEMBERS; m++)
   {
@@ -3415,6 +3992,16 @@ bool GuestGamesIn()
   return guests > 0;
 }
 
+// ((01.99) Choose Together between versions: a game whose console's match is the same for that version as for ours -
+// its level by the history (NetProto::LevelIn: a room's members aren't told each other's levels).)
+bool SameMatchWith(const std::string& console, const std::string& version)
+{
+  if (version.empty() || version == App::VERSION)
+    return true;
+  const int level = NetProto::LevelIn(console, version);
+  return level > 0 && level == NetProto::NetLevel(console);
+}
+
 // The host: the games every console has (the same file), to the guests - once every list is complete, again when one
 // changes (00.95: a player more or less too).
 void ShareCommon()
@@ -3429,7 +4016,12 @@ void ShareCommon()
   {
     if (!p.present || !p.admitted)
       continue;
-    std::vector<NetProto::LibraryGame> games = p.games;
+    std::vector<NetProto::LibraryGame> games;
+    for (const NetProto::LibraryGame& g : p.games)
+    {
+      if (SameMatchWith(g.console, p.info.app_version))  // ((01.99) a guest of another version: the same match only)
+        games.push_back(g);
+    }
     std::sort(games.begin(), games.end());
     std::vector<NetProto::LibraryGame> both;
     std::set_intersection(common.begin(), common.end(), games.begin(), games.end(), std::back_inserter(both));
@@ -3471,7 +4063,17 @@ void SendGames()
   Peer* host = FindPeer(0);
   if (!host || S.room_key == 0)
     return;
-  SendBulk(*host, BulkKind::Games, GamesBlock(S.my_games));
+  // ((01.99) A host of another version: only the games whose console plays the same match in both.)
+  std::vector<NetProto::LibraryGame> games;
+  for (const NetProto::LibraryGame& g : S.my_games)
+  {
+    if (SameMatchWith(g.console, host->info.app_version))
+      games.push_back(g);
+  }
+  if (games.size() != S.my_games.size())
+    LogF("netplay: the host has EmuSuNi %s: %zu of our %zu games offered (the others' consoles play another match "
+         "there)", host->info.app_version.c_str(), games.size(), S.my_games.size());
+  SendBulk(*host, BulkKind::Games, GamesBlock(games));
   S.games_sent = true;
 }
 
@@ -3518,7 +4120,9 @@ void BackToRoom()
     if (!w.present)
       continue;
     w.watch_started = w.watch_options = w.watch_wants = false;
+    w.watch_layout_said.clear();  // ((02.04) told again in the next match)
     w.watch_from = NO_FRAME;
+    w.watch_state_at = -100.0;  // ((02.09))
     w.acked = -1;
     w.remote_frame = 0;
     w.bulk_out = BulkOut();
@@ -3616,6 +4220,29 @@ void CloseAll(const std::string& why)
   s_status = Status();
 }
 
+// (02.02) A version whose running match goes on when a guest leaves it (PeerGone): 02.02's test builds on, published
+// 00.26 on. An older one goes back to the room then (01.23), so the others must too.
+bool GoesOnVersion(const std::string& version)
+{
+  if (version == App::VERSION)
+    return true;
+  int major = 0, minor = 0;
+  if (std::sscanf(version.c_str(), "%d.%d", &major, &minor) != 2)
+    return false;
+  return major == 0 && minor < 80 ? minor >= 26 : !NetProto::VersionBefore(version, "02.02");
+}
+
+// Every console still in the room but `gone` goes on without it (its version known: GoesOnVersion).
+bool GoesOnWithout(const Peer& gone)
+{
+  for (const Peer& q : S.peers)
+  {
+    if (q.present && &q != &gone && !IsWatcher(q) && !(q.info.caps_known && GoesOnVersion(q.info.app_version)))
+      return false;
+  }
+  return true;
+}
+
 void PeerGone(Peer& p, const std::string& why)
 {
   if (!p.present)
@@ -3638,6 +4265,26 @@ void PeerGone(Peer& p, const std::string& why)
     p = Peer();
     if (S.host && S.join_member == id)
       AbortJoin("it left");
+    return;
+  }
+  // (02.02, the owner: "si uno se sale que el juego no se salga que quede el creador de la sala jugando y el player que
+  // abandonó la partida que desaparezca nomás") A guest out of a running match while the host plays on: the match goes
+  // on without it - its controller neutral from now on (Apply: only the match's members' ports) and, so that every
+  // console goes on from the same frame, the host's state sent again (StartResync; what a console ran meanwhile with
+  // that guest's inputs is undone by it, and the checksums ask again if needed). Only when every console still in the
+  // room does the same (GoesOnWithout: 02.02 on); else, as since 01.23, back to the room. Not a link cable's match (its
+  // two Game Boys are those two players').
+  if (S.phase == Phase::Playing && S.match == Match::Running && !LinkRoom() && p.info.id != 0 && GoesOnWithout(p))
+  {
+    LogF("netplay: %s: the match goes on without it (its controller neutral)", why.c_str());
+    AddNotice(p.info.nick + " left the match: it goes on without them");
+    const int id = p.info.id;
+    if (S.host)
+      ForgetGuestGames(p);
+    p = Peer();
+    S.admitted_mask = static_cast<uint8_t>(S.admitted_mask & ~(1u << id));
+    if (S.host)
+      StartResync();
     return;
   }
   if (S.phase == Phase::Starting || S.phase == Phase::Playing)
@@ -3794,6 +4441,14 @@ void NewOrUpdatePeer(const NetProto::Member& m)
     }
     SendGameVersion();  // ((01.05) ours to it - the host's too)
     SendLobbyState();
+    if (S.host)
+    {
+      // ((02.15) What our app does: its players' Ring the Host.)
+      uint8_t features[4];
+      Writer fw(features, sizeof(features));
+      fw.U32(NetProto::FEATURE_BUZZ);
+      SendControl(p, ControlKind::Features, features, fw.Size());
+    }
     // (01.14) Free entry: in the room at once, without asking the host (one blocked on this PS4 still asks).
     if (S.host && S.free_entry && !p.blocked)
     {
@@ -3844,7 +4499,8 @@ std::string NetConsoleName(const std::string& key)
   static const std::pair<const char*, const char*> NAMES[] = {
       {"nes", "NES"},           {"snes", "SNES"},     {"md", "Mega Drive"},          {"sms", "Master System"},
       {"gg", "Game Gear"},      {"sg1000", "SG-1000"}, {"pce", "PC Engine"},          {"atari2600", "Atari 2600"},
-      {"atari7800", "Atari 7800"}, {"arcade", "Arcade"}, {NetProto::GBLINK, "Game Boy"}, {NetProto::GBALINK, "GBA"}};
+      {"atari7800", "Atari 7800"}, {"arcade", "Arcade"}, {NetProto::GBLINK, "Game Boy"}, {NetProto::GBALINK, "GBA"},
+      {NetProto::TOGETHER, "Choose Together"}, {"ps1", "PlayStation"}, {"n64", "Nintendo 64"}};
   for (const auto& [k, name] : NAMES)
   {
     if (key == k)
@@ -3871,16 +4527,11 @@ std::string RefusalText(NetProto::Refusal reason, const std::string& detail)
     NetProto::ReadVersionDetail(detail, &version, &console);
     if (console.empty() || version.empty())
       return "The room's console has EmuSuNi " + detail + ": both need the same version (update EmuSuNi)";
-    const bool older = RoomIsOlder(version);
-    if (console == NetProto::TOGETHER || console == NetProto::GBLINK || console == NetProto::GBALINK)
-    {
-      const bool together = console == NetProto::TOGETHER;
-      return "The room's console has EmuSuNi " + version + ": " +
-             (together ? "a Choose Together room" : "a link cable room") + " needs the same version in both (" +
-             (older ? "the host needs to update EmuSuNi)" : "update EmuSuNi)");
-    }
-    return "The room's console has EmuSuNi " + version + ", whose " + NetConsoleName(console) +
-           " matches differ from this version's: " + (older ? "the host needs to update EmuSuNi" : "update EmuSuNi");
+    // ((01.99) Refused only when that console's match changed between the two versions (its level): said so.)
+    NetProto::RoomEntry room;
+    room.app_version = version;
+    room.game.console = console;
+    return CantJoinWhy(room);
   }
   case Refusal::TooMany:
     return "Too many tries: wait a minute and try again";
@@ -4089,6 +4740,18 @@ void OnMembers(Reader& r)
             const uint8_t room_flags3 = x.U8();
             if (x.Ok())
               chat_stored = (room_flags3 & NetProto::ROOM_CHAT_STORED) != 0;
+            // ((02.02) Then each member's code for the friends (a server before it: none) - taken only whole.)
+            if (x.Ok() && x.Left() > 0 && x.U8() >= NetProto::EXTRA4_VERSION)
+            {
+              std::vector<std::string> codes;
+              for (size_t i = 0; i < members.size(); i++)
+                codes.push_back(x.Str(NetProto::PLAYER_CODE_SIZE));
+              if (x.Ok())
+              {
+                for (size_t i = 0; i < members.size(); i++)
+                  members[i].friend_code = NetProto::IsPlayerCode(codes[i]) ? codes[i] : std::string();
+              }
+            }
           }
         }
       }
@@ -4211,16 +4874,23 @@ void RoomsDone(int total)
   S.list_late = 0;
   // ((01.06, the owner's 01.05 log said "1 rooms" only) how many of each EmuSuNi version, and how many this one can't
   // play with - the line again when any of it changes.)
-  std::map<std::string, int> versions;
+  // ((01.99, the owner's 01.98: "1 not playable with this version") And their consoles: another version's room plays
+  // when its console's online level is ours (CanJoinVersion: NetLevel, Choose Together's and the link cables' too).)
+  std::map<std::string, int> versions, closed_by;
   int closed = 0;
   for (const RoomView& v : S.rooms)
   {
     versions[v.room.app_version.empty() ? "?" : v.room.app_version]++;
-    closed += CanJoinVersion(v.room) ? 0 : 1;
+    if (CanJoinVersion(v.room))
+      continue;
+    closed++;
+    closed_by[v.room.game.console.empty() ? "?" : v.room.game.console]++;
   }
-  std::string by;
+  std::string by, closed_consoles;
   for (const auto& [version, n] : versions)
     by += (by.empty() ? "" : ", ") + version + " " + std::to_string(n);
+  for (const auto& [console, n] : closed_by)
+    closed_consoles += (closed_consoles.empty() ? "" : ", ") + console + " " + std::to_string(n);
   const std::string logged =
       std::to_string(S.rooms.size()) + "|" + by + "|" + std::to_string(closed) + "|" + std::to_string(kept);
   if (logged == S.rooms_logged)
@@ -4229,7 +4899,9 @@ void RoomsDone(int total)
   LogF("netplay: the %s list: %zu rooms (%d on the server)%s%s%s%s", S.list_old ? "public" : "rooms'", S.rooms.size(),
        total, S.browse_console.empty() ? "" : (" (" + S.browse_console + ")").c_str(),
        by.empty() ? "" : ("; by EmuSuNi version: " + by).c_str(),
-       closed > 0 ? ("; " + std::to_string(closed) + " not playable with this version").c_str() : "",
+       closed > 0 ? ("; " + std::to_string(closed) + " not playable with this version (" + closed_consoles +
+                     ": that console's match changed between the versions, or this app doesn't play it online - "
+                     "testers only, or a modified app's)").c_str() : "",
        kept > 0 ? ("; " + std::to_string(kept) + " of the last list not in this one, kept a moment").c_str() : "");
 }
 
@@ -5059,7 +5731,21 @@ void OnAllRooms(Reader& r)
             e.host_caps = x.U8();
           }
           if (x.Ok())
+          {
             more.swap(levels);
+            // ((02.15) Then each host's player code (a server before it: none) - taken only whole.)
+            if (x.Left() > 0 && x.U8() >= NetProto::EXTRA3_VERSION)
+            {
+              std::vector<NetProto::RoomEntry> codes = more;
+              for (NetProto::RoomEntry& e : codes)
+              {
+                const std::string code = x.Str(NetProto::PLAYER_CODE_SIZE);
+                e.host_code = NetProto::IsPlayerCode(code) ? code : std::string();
+              }
+              if (x.Ok())
+                more.swap(codes);
+            }
+          }
         }
         rooms.swap(more);
       }
@@ -5499,6 +6185,7 @@ void OnControl(Peer& p, Reader& r)
     p.said_game = said;
     p.version = version;
     p.version_in = true;
+    SayTvClash(p);  // ((02.09))
     UpdateStatus();
     return;
   }
@@ -5525,6 +6212,7 @@ void OnControl(Peer& p, Reader& r)
            game == LobbyGame::Asking    ? "has another file of the game, choosing" :
                                           "is looking for the game");
     p.game = game;
+    SayTvClash(p);  // ((02.09))
     if (count > 0)
     {
       std::copy(std::begin(ms), std::end(ms), std::begin(p.relay_ms));
@@ -5895,6 +6583,72 @@ void OnControl(Peer& p, Reader& r)
       LogF("netplay: the host says %s", S.seat_open ? "a player's place is free in the match: we may join it" :
                                                        "no player's place is free in the match any more");
     }
+    return;
+  }
+  case ControlKind::WatchPlayers:
+  {
+    // ((02.04) The host to its spectators: the match's players - their nicknames, countries and ports.)
+    const int count = r.U8();
+    int first[MAX_MEMBERS] = {}, ports[MAX_MEMBERS] = {};
+    std::string nick[MAX_MEMBERS], country[MAX_MEMBERS];
+    for (int i = 0; i < count && i < MAX_MEMBERS; i++)
+    {
+      const int m = r.U8();
+      const int f = r.U8();
+      const int n = r.U8();
+      const std::string name = NetProto::CleanNick(r.Str(NetProto::MAX_NICK));
+      const std::string where = NetProto::CleanCountry(r.Str(NetProto::COUNTRY_SIZE));
+      if (m < MAX_MEMBERS)
+      {
+        first[m] = std::clamp(f, 0, MAX_PORTS - 1);
+        ports[m] = std::clamp(n, 0, MAX_PORTS);
+        nick[m] = name;
+        country[m] = where;
+      }
+    }
+    if (!r.Ok() || !S.watching || p.info.id != 0)
+      return;
+    S.watch_layout = true;
+    for (int m = 0; m < MAX_MEMBERS; m++)
+    {
+      S.watch_first[m] = first[m];
+      S.watch_count[m] = ports[m];
+      S.watch_nick[m] = nick[m];
+      S.watch_country[m] = country[m];
+    }
+    LogF("netplay: watching: the host says the match's %d player(s)", count);
+    return;
+  }
+  case ControlKind::Features:
+  {
+    // ((02.15) The host's app: what it does - Ring the Host.)
+    const uint32_t features = r.U32();
+    if (!r.Ok() || p.info.id != 0 || S.host)
+      return;
+    if (!S.host_features_in || S.host_features != features)
+      LogF("netplay: the host's app %s be rung", (features & NetProto::FEATURE_BUZZ) ? "can" : "can't");
+    S.host_features_in = true;
+    S.host_features = features;
+    return;
+  }
+  case ControlKind::Buzz:
+  {
+    // ((02.15) A player rings us, the host: heard BUZZ_EVERY apart and BUZZ_MOST a room from each - one that rings more
+    // often (an app of its own) isn't heard -, and the match not started.)
+    if (!S.host || S.phase != Phase::Room)
+      return;
+    const double now = Now();
+    if (now - p.buzz_at < NetProto::BUZZ_EVERY - 2.0 || p.buzz_count >= NetProto::BUZZ_MOST || p.blocked)
+    {
+      LogF("netplay: %s rings us again too soon (not heard)", p.info.nick.c_str());
+      return;
+    }
+    p.buzz_at = now;
+    p.buzz_count++;
+    LogF("netplay: %s rings us: it waits in our room (%d of %d)", p.info.nick.c_str(), p.buzz_count,
+         NetProto::BUZZ_MOST);
+    if (S.buzzes.size() < 4)
+      S.buzzes.push_back(p.info.nick);
     return;
   }
   default:
@@ -6630,6 +7384,10 @@ std::vector<PlayerView> Players()
   // (00.92) The waits for each one's inputs: the match's last 5 s. Mine: the worst of what the others say of me.
   const Session::Second last = LastSeconds(5);
   const bool counted = S.match == Match::Running && last.passes > 0;
+  // ((02.04, Gabriel: «¿es posible colocar el número de player a la par del nombre?») Each one's controller ports: in
+  // the match its own; in the room the ones the host's Go will give (the host's players first, then each guest's, by
+  // their players now).
+  int room_next = 0;
   for (int m = 0; m < MAX_MEMBERS; m++)
   {
     PlayerView v;
@@ -6665,12 +7423,30 @@ std::vector<PlayerView> Players()
     else
     {
       const Peer& p = S.peers[m];
+      // ((02.04, Gabriel: «al entrar como en modo espectador ... sigo sin ver los nombres de los jugadores») A spectator:
+      // the server lists it the host alone (emusuni-netd's SendMembers) - until 02.04 its latency bar had the host
+      // alone; the match's other players as the host says them (WatchPlayers), no path of ours to them.
+      if (S.watching && m != 0)
+      {
+        if (!S.watch_layout || S.phase != Phase::Playing || S.watch_count[m] <= 0)
+          continue;
+        v.nick = S.watch_nick[m];
+        v.country = S.watch_country[m];
+        v.no_path = true;
+        v.game = LobbyGame::Same;
+        v.locals = S.watch_count[m];
+        v.first_port = S.watch_first[m];
+        v.ports = S.watch_count[m];
+        out.push_back(v);
+        continue;
+      }
       if (!p.present || (!S.host && !p.admitted))
         continue;  // (00.95: a guest doesn't see one still asking the host to join)
       v.nick = p.info.nick;
       v.region = p.info.region;
       v.country = p.info.country;  // (01.05)
       v.version = p.version;
+      v.friend_code = p.info.friend_code;  // ((02.02) Send Friend Request from the room)
       v.ping_ms = p.rtt_ms < 0.0 ? -1 : static_cast<int>(std::lround(p.rtt_ms));
       v.linked = p.rtt_ms >= 0.0 && Now() - p.last_heard < 3.0;
       v.relay = !p.direct_ok;
@@ -6687,10 +7463,24 @@ std::vector<PlayerView> Players()
       v.waits_pm = counted ? last.waited_for[m] * 1000 / last.passes : 0;
     }
     v.quality = QualityOf(v.ping_ms, v.jitter_ms, v.lost_pm, v.waits_pm);
-    if (S.phase == Phase::Playing && !S.watching)
+    if (S.watching)
+    {
+      if (S.watch_layout && S.phase == Phase::Playing && S.watch_count[m] > 0)
+      {
+        v.first_port = S.watch_first[m];
+        v.ports = S.watch_count[m];
+      }
+    }
+    else if (S.phase == Phase::Playing)
     {
       v.first_port = S.first_port[m];
       v.ports = S.ports[m];
+    }
+    else if (!v.asking)
+    {
+      v.first_port = room_next;
+      v.ports = std::clamp(std::max(v.locals, 1), 0, MAX_PORTS - room_next);
+      room_next += v.ports;
     }
     out.push_back(v);
   }
@@ -6705,6 +7495,7 @@ std::vector<PlayerView> Players()
     v.me = true;
     v.linked = true;
     v.locals = 0;
+    v.spectator = true;  // ((02.04) its row says it watches)
     out.push_back(v);
   }
   return out;
@@ -6808,9 +7599,38 @@ void UpdateStatus()
 }
 
 // (01.05) The host's room may be watched: a light console's game (Rules::watch), not Choose Together or a link cable.
+// ((02.09, the owner: "en n64 y PS1 online falta la opción de entrar a mirar") The N64's and the PS1's too where the
+// testers' switches say so (n64-watch, ps1-watch: on in the testers' build) - outside RulesFor, whose rules are the
+// match's (scripts/netlevels.txt): a spectator changes none of them (the N64's state a resync: SendWatchState).
 bool WatchableRoom()
 {
-  return S.host && !S.together && !LinkRoom() && RulesFor(S.game.console).watch;
+  if (!S.host || S.together || LinkRoom())
+    return false;
+  const std::string& key = S.game.console;
+  const Rules rules = RulesFor(key);
+  return rules.watch || (rules.online && TestersConsole(key) && TestersWatch(key));
+}
+
+// ((02.04) The match's players - member, first port, ports, nickname, country each - as WatchPlayers carries them.)
+std::string WatchLayout()
+{
+  uint8_t payload[1 + MAX_MEMBERS * (3 + 2 + NetProto::MAX_NICK + 2 + NetProto::COUNTRY_SIZE)];
+  Writer w(payload, sizeof(payload));
+  int count = 0;
+  for (int m = 0; m < MAX_MEMBERS; m++)
+    count += (m == S.my_id || InMatch(S.peers[m])) && S.ports[m] > 0 ? 1 : 0;
+  w.U8(static_cast<uint8_t>(count));
+  for (int m = 0; m < MAX_MEMBERS; m++)
+  {
+    if ((m != S.my_id && !InMatch(S.peers[m])) || S.ports[m] <= 0)
+      continue;
+    w.U8(static_cast<uint8_t>(m));
+    w.U8(static_cast<uint8_t>(S.first_port[m]));
+    w.U8(static_cast<uint8_t>(S.ports[m]));
+    w.Str(m == S.my_id ? S.nick : S.peers[m].info.nick, NetProto::MAX_NICK);
+    w.Str(m == S.my_id ? S.my_country : S.peers[m].info.country, NetProto::COUNTRY_SIZE);
+  }
+  return count > 0 && w.Ok() ? std::string(reinterpret_cast<const char*>(payload), w.Size()) : std::string();
 }
 
 // (01.05) The host's spectators: the match's start told each once its path works (StartGame, the core options once
@@ -6839,6 +7659,19 @@ void PumpWatchers(double now)
       p.watch_started = true;
       SendControl(p, ControlKind::StartGame, nullptr, 0);
       LogF("netplay: %s watches: the match's start told", p.info.nick.c_str());
+    }
+    // ((02.04, Gabriel) The match's players and their ports, whenever they change: its latency bar lists them with their
+    // numbers.)
+    if (p.watch_started && S.match == Match::Running)
+    {
+      const std::string layout = WatchLayout();
+      if (!layout.empty() && layout != p.watch_layout_said)
+      {
+        p.watch_layout_said = layout;
+        SendControl(p, ControlKind::WatchPlayers, reinterpret_cast<const uint8_t*>(layout.data()), layout.size());
+        LogF("netplay: %s watches: the match's %d player(s) told", p.info.nick.c_str(),
+             static_cast<int>(static_cast<uint8_t>(layout[0])));
+      }
     }
     if (p.watch_started && !p.watch_options && S.variables_agreed)
     {
@@ -7040,6 +7873,7 @@ void Begin(Want want, const std::string& data_dir)
 #endif
   S.data_dir = data_dir;
   S.config = LoadConfig(data_dir);
+  UseTestOptions(S.config.tests);  // ((02.02) the testers' Test Options for this room's matches)
   S.nick = Nickname(S.config);
   S.region = Region();
   S.lobby_locals = SignedInPlayers();
@@ -7069,6 +7903,302 @@ uint32_t LookUp(const std::string& host)
 {
   std::string error;
   return ResolveNow(host, &error);
+}
+
+// (02.00) What online play's state being loaded now is to the core (Emulator.cpp's GET_SAVESTATE_CONTEXT).
+int SavestateContext()
+{
+  return s_load_context.load();
+}
+
+// (02.00, the owner: "intentemos con ps1 en la siguiente version, pero estará solo para testeadores en la 2.00, al
+// igual que para N64") The consoles online for testers only, and their switch: the file /data/EmuSuNi/online-testers
+// (on the PC EMUSUNI_ONLINE_TESTERS=1), or ((02.00, the owner: "La idea era que en esta versión adentro del pkg puedan
+// venir los archivos para testear") the testers' PKG itself - scripts/build.sh with-online-testers, the define
+// EMUSUNI_ONLINE_TESTERS for this file only (CMakeLists.txt). Without either their rooms are neither made nor joined
+// (RulesFor: not offered; CanJoinVersion), whatever the room's version - the public build's players never play them.
+// Looked at again every few seconds (a tester puts the file by FTP while the app runs; in the testers' PKG it adds
+// ps1-rollback=N).
+#ifdef EMUSUNI_ONLINE_TESTERS
+constexpr bool TESTERS_BUILD = true;
+#else
+constexpr bool TESTERS_BUILD = false;
+#endif
+
+bool TestersConsole(const std::string& key)
+{
+  return key == "ps1" || key == "n64";
+}
+
+std::atomic<int> s_ps1_rollback{0};
+// ((02.02) TestersSaveEvery: s_save_every every console's (the switch's file, the PC's variable; 0 none), else the
+// PS1's s_ps1_save_every (this testers' build's: 2); TestersDarkReplays.)
+std::atomic<int> s_save_every{0}, s_ps1_save_every{1}, s_dark_replays{0};
+std::atomic<int> s_ps1_software{0};  // ((02.02) TestersPs1Software)
+std::atomic<int> s_lean{0};  // ((02.04) TestersLean)
+std::atomic<int> s_margins{0};  // ((02.07) TestersMargins)
+std::atomic<int> s_smooth{0};   // ((02.07) TestersSmooth)
+std::atomic<int> s_n64_rollback{0};  // ((02.07) TestersN64Rollback)
+std::atomic<int> s_ps1_fast{0};      // ((02.07) TestersPs1Fast)
+std::atomic<int> s_n64_watch{0}, s_ps1_watch{0};  // ((02.09) TestersWatch)
+
+bool TestersOnline()
+{
+  static std::atomic<int> on{-1};
+  static std::atomic<int64_t> looked{0};
+  const int64_t now = static_cast<int64_t>(std::time(nullptr));
+  if (s_menu_changed.exchange(0) != 0 || on.load() < 0 || now - looked.load() >= 5)
+  {
+    looked = now;
+    struct stat st;
+    const char* env = std::getenv("EMUSUNI_ONLINE_TESTERS");
+    const bool by_env = env && std::atoi(env) != 0, by_file = stat("/data/EmuSuNi/online-testers", &st) == 0;
+    const int is = by_env || by_file || TESTERS_BUILD ? 1 : 0;
+    // ((02.00) A line "ps1-rollback=N" in that file (1 to 4; on the PC EMUSUNI_PS1_ROLLBACK=N): the PS1's matches this
+    // console hosts roll back up to N frames - a test on the PS4 (RulesFor); none: delay-based.)
+    // ((02.02) And "rollback-save-every=K" (2 to 4: a state every K frames) and "rollback-dark=1" (the frames a rollback
+    // runs again undrawn) - every console's, for testers (GameLoaded); on the PC EMUSUNI_ROLLBACK_SAVE_EVERY,
+    // EMUSUNI_ROLLBACK_DARK.)
+    // ((02.02, the owner: "quiero que en el pkg de testeadores venga todo tal cual como vamos a probar, la idea es que
+    // prueben todo. así que deja todo activado") This testers' build: all on from the factory (Online Settings' Test
+    // Options may change them); a public one: all off. The switch's file and the PC's variables over both.)
+    int rollback = 0, save_every = 0, ps1_every = 1, dark = 0, software = 0;  // (save_every: every console's; 0 none)
+    int lean = TESTERS_BUILD ? 1 : 0;  // ((02.04) "rollback-lean": the testers' build's, on)
+    int margins = TESTERS_BUILD ? 1 : 0;  // ((02.07) "delay-margins": the testers' build's, on)
+    int smooth = TESTERS_BUILD ? 1 : 0;   // ((02.07) "rollback-smooth": the testers' build's, on)
+    int n64 = 0;  // ((02.07) "n64-rollback=N": the N64's, 0 to 4 frames - the testers' build's, Test Options' (2)
+    int ps1_fast = TESTERS_BUILD ? 1 : 0;  // ((02.07) "ps1-fast-states": the testers' build's, on
+    // ((02.09) "n64-watch", "ps1-watch": their rooms may be watched - the testers' build's, on)
+    int n64_watch = TESTERS_BUILD ? 1 : 0, ps1_watch = TESTERS_BUILD ? 1 : 0;
+    if (TESTERS_BUILD)
+    {
+      n64 = s_menu_n64_rollback;
+      rollback = s_menu_ps1_rollback;
+      ps1_every = s_menu_save_every;
+      dark = s_menu_dark;
+      software = s_menu_software;
+    }
+    if (const char* forced = std::getenv("EMUSUNI_PS1_ROLLBACK"))
+      rollback = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_ROLLBACK_SAVE_EVERY"))
+      save_every = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_ROLLBACK_DARK"))
+      dark = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_ROLLBACK_LEAN"))
+      lean = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_DELAY_MARGINS"))
+      margins = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_ROLLBACK_SMOOTH"))
+      smooth = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_N64_ROLLBACK"))
+      n64 = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_PS1_FAST_STATES"))
+      ps1_fast = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_N64_WATCH"))
+      n64_watch = std::atoi(forced);
+    if (const char* forced = std::getenv("EMUSUNI_PS1_WATCH"))
+      ps1_watch = std::atoi(forced);
+    if (is && by_file)
+    {
+      if (FILE* file = std::fopen("/data/EmuSuNi/online-testers", "rb"))
+      {
+        char text[512] = {};
+        if (std::fread(text, 1, sizeof(text) - 1, file) > 0)
+        {
+          if (const char* at = std::strstr(text, "ps1-rollback="))
+            rollback = std::atoi(at + 13);
+          if (const char* at = std::strstr(text, "rollback-save-every="))
+            save_every = std::atoi(at + 20);
+          if (const char* at = std::strstr(text, "rollback-dark="))
+            dark = std::atoi(at + 14);
+          if (const char* at = std::strstr(text, "ps1-software="))
+            software = std::atoi(at + 13);
+          if (const char* at = std::strstr(text, "rollback-lean="))
+            lean = std::atoi(at + 14);
+          if (const char* at = std::strstr(text, "delay-margins="))
+            margins = std::atoi(at + 14);
+          if (const char* at = std::strstr(text, "rollback-smooth="))
+            smooth = std::atoi(at + 16);
+          if (const char* at = std::strstr(text, "n64-rollback="))
+            n64 = std::atoi(at + 13);
+          if (const char* at = std::strstr(text, "ps1-fast-states="))
+            ps1_fast = std::atoi(at + 16);
+          if (const char* at = std::strstr(text, "n64-watch="))
+            n64_watch = std::atoi(at + 10);
+          if (const char* at = std::strstr(text, "ps1-watch="))
+            ps1_watch = std::atoi(at + 10);
+        }
+        std::fclose(file);
+      }
+    }
+    rollback = std::clamp(rollback, 0, 4);
+    save_every = is ? std::clamp(save_every, 0, 4) : 0;
+    ps1_every = is ? std::clamp(save_every > 0 ? save_every : ps1_every, 1, 4) : 1;
+    dark = is && dark != 0 ? 1 : 0;
+    software = is && software != 0 ? 1 : 0;
+    lean = is && lean != 0 ? 1 : 0;
+    margins = is && margins != 0 ? 1 : 0;
+    smooth = is && smooth != 0 ? 1 : 0;
+    n64 = is ? std::clamp(n64, 0, 4) : 0;
+    ps1_fast = is && ps1_fast != 0 ? 1 : 0;
+    n64_watch = is && n64_watch != 0 ? 1 : 0;
+    ps1_watch = is && ps1_watch != 0 ? 1 : 0;
+    const int was = s_ps1_rollback.exchange(rollback), was_software = s_ps1_software.exchange(software);
+    const int was_n64 = s_n64_rollback.exchange(n64), was_ps1_fast = s_ps1_fast.exchange(ps1_fast);
+    const int was_n64_watch = s_n64_watch.exchange(n64_watch), was_ps1_watch = s_ps1_watch.exchange(ps1_watch);
+    const int was_every = s_save_every.exchange(save_every), was_ps1_every = s_ps1_save_every.exchange(ps1_every),
+              was_dark = s_dark_replays.exchange(dark), was_lean = s_lean.exchange(lean),
+              was_margins = s_margins.exchange(margins), was_smooth = s_smooth.exchange(smooth);
+    if (is && (was_every != save_every || was_ps1_every != ps1_every || was_dark != dark || was_software != software ||
+               was != rollback || was_lean != lean || was_margins != margins || was_smooth != smooth ||
+               was_n64 != n64 || was_ps1_fast != ps1_fast || was_n64_watch != n64_watch ||
+               was_ps1_watch != ps1_watch || on.load() != is))
+      LogF("netplay: testers' options (%s): the PS1's rollback %d frame(s)%s, its software renderer %s; a rollback's "
+           "frames run again %s; a state every %d frame(s) on the PS1, %d on the others; rollback-lean %s; "
+           "delay-margins %s; rollback-smooth %s; the N64's rollback %d frame(s)%s; the PS1's own states %s; "
+           "spectators in the N64's rooms %s, in the PS1's %s",
+           TESTERS_BUILD ? (by_file ? "this testers' build: all on from the factory, Test Options and "
+                                      "/data/EmuSuNi/online-testers over them" :
+                                      "this testers' build: all on from the factory, Online Settings' Test Options may "
+                                      "change them") :
+                           "a public build: all off unless /data/EmuSuNi/online-testers or this PC's EMUSUNI_* say",
+           rollback, rollback > 0 ? "" : " (delay-based)", software ? "on" : "off",
+           dark ? "undrawn where the match stays the same" : "drawn", ps1_every, save_every > 0 ? save_every : 1,
+           lean ? "on (the PS1: no state for a frame run with every input in; its reach down to 0 - delay-based - "
+                  "where a rollback doesn't fit)" : "off",
+           margins ? "on (the PS1's and the N64's input delay by how early our inputs reach the others)" : "off",
+           smooth ? "on (the PS1's frames run again unheard too; the PS1's and the N64's time sync a frame at a time)" :
+                    "off",
+           n64, n64 > 0 ? " (n64-rollback: the core's own states)" : " (delay-based)",
+           ps1_fast ? "on (ps1-fast-states: its rollback's states the core's own, its software renderer's)" : "off",
+           n64_watch ? "yes (n64-watch)" : "no", ps1_watch ? "yes (ps1-watch)" : "no");
+    if (on.exchange(is) != is || was != rollback)
+      LogF("netplay: PS1 and N64 online %s%s",
+           !is       ? "off (testers only: /data/EmuSuNi/online-testers)" :
+           by_env    ? "on for testers (EMUSUNI_ONLINE_TESTERS)" :
+           by_file   ? (TESTERS_BUILD ? "on for testers (this testers' build, with-online-testers; and "
+                                        "/data/EmuSuNi/online-testers)" :
+                                        "on for testers (/data/EmuSuNi/online-testers)") :
+                       "on for testers (this testers' build, with-online-testers)",
+           is && rollback > 0 ? (": the PS1's matches hosted here roll back up to " + std::to_string(rollback) +
+                                 " frames (ps1-rollback)").c_str() : "");
+  }
+  return on.load() == 1;
+}
+
+// (02.00) The PS1's rollback for testers to try: "ps1-rollback=N" in the switch's file (TestersOnline); 0 delay-based.
+int TestersPs1Rollback()
+{
+  return TestersOnline() ? s_ps1_rollback.load() : 0;
+}
+
+// (02.02) Testers' rollback, every console's: a state every K frames ("rollback-save-every=K"; 1 as ever) and the frames
+// run again undrawn ("rollback-dark=1") - TestersOnline reads them from the switch's file.
+int TestersSaveEvery(const std::string& key)
+{
+  if (!TestersOnline())
+    return 1;
+  const int every = s_save_every.load();  // (the switch's file's: every console's)
+  return every > 0 ? every : key == "ps1" ? s_ps1_save_every.load() : 1;
+}
+
+bool TestersDarkReplays()
+{
+  return TestersOnline() && s_dark_replays.load() != 0;
+}
+
+// ((02.04, the owner: "trata de mejorar el rollback, ¿se podrá?") Testers' rollback-lean ("rollback-lean=1"; on in
+// the testers' build): the PS1's states only for the frames a rollback can go back to, its reach down to 0.
+bool TestersLean()
+{
+  return TestersOnline() && s_lean.load() != 0;
+}
+
+// ((02.07, the owner: "mejoraste el rollback? porfavor hacelo para ps1 y n64") Testers' delay-margins
+// ("delay-margins=1"; on in the testers' build): the PS1's and the N64's input delay by the margins measured.
+bool TestersMargins()
+{
+  return TestersOnline() && s_margins.load() != 0;
+}
+
+// ((02.07, the owner's "Sí, súmalas") Testers' rollback-smooth ("rollback-smooth=1"; on in the testers' build).
+bool TestersSmooth()
+{
+  return TestersOnline() && s_smooth.load() != 0;
+}
+
+// ((02.07, the owner's "Si" to the N64's rollback) Testers' n64-rollback ("n64-rollback=N", Test Options' N64 Rollback;
+// 2 in the testers' build): the N64's matches this console hosts roll back up to N frames with the core's own states;
+// 0 delay-based.
+int TestersN64Rollback()
+{
+  return TestersOnline() ? s_n64_rollback.load() : 0;
+}
+
+bool N64RollbackOn()
+{
+  return TestersN64Rollback() > 0;
+}
+
+// ((02.07, the owner: "pasarla ya") Testers' ps1-fast-states ("ps1-fast-states=1"; on in the testers' build): the PS1's
+// rollback with the core's own states (GameLoaded).
+bool TestersPs1Fast()
+{
+  return TestersOnline() && s_ps1_fast.load() != 0;
+}
+
+// ((02.09, the owner: "en n64 y PS1 online falta la opción de entrar a mirar") Testers' n64-watch, ps1-watch
+// ("n64-watch=1", "ps1-watch=1"; on in the testers' build): the N64's and the PS1's rooms this console hosts may be
+// watched (WatchableRoom).
+bool TestersWatch(const std::string& key)
+{
+  return TestersOnline() && (key == "n64" ? s_n64_watch.load() : key == "ps1" ? s_ps1_watch.load() : 0) != 0;
+}
+
+bool TestersPs1Software()
+{
+  return TestersOnline() && s_ps1_software.load() != 0;
+}
+
+bool TestersBuild()
+{
+  return TESTERS_BUILD;
+}
+
+TestOptions GetTestOptions(const std::string& data_dir)
+{
+  const TestOptions o = LoadConfig(data_dir).tests;
+  UseTestOptions(o);
+  return o;
+}
+
+void SetTestOptions(const std::string& data_dir, const TestOptions& o)
+{
+  SaveConfigKey(data_dir, "test_ps1_rollback", std::to_string(o.ps1_rollback));
+  SaveConfigKey(data_dir, "test_ps1_software", o.ps1_software ? "on" : "off");
+  SaveConfigKey(data_dir, "test_dark", o.dark ? "on" : "off");
+  SaveConfigKey(data_dir, "test_save_every", std::to_string(o.save_every));
+  SaveConfigKey(data_dir, "test_n64_rollback", std::to_string(o.n64_rollback));
+  UseTestOptions(o);
+  LogF("netplay: Test Options: the PS1's rollback %d, its software renderer %s, the frames run again %s, a state every "
+       "%d frame(s); the N64's rollback %d", o.ps1_rollback, o.ps1_software ? "on" : "off", o.dark ? "undrawn" : "drawn",
+       o.save_every, o.n64_rollback);
+}
+
+// (02.02) Whether a console's frames may be run again undrawn: the same inputs from the same state give the same state
+// without drawing (local/herramientas/prueba-netplay's nptool measure and local/trabajo-ps1n64/medir's np-measure:
+// "without drawing SAME", 24-11) - or the same memory where its checksum is the memory's (Rules::check_memory: the
+// Arcade). Not the SNES: Snes9x undrawn leaves its memory the same but not its whole state, which its checksum is.
+bool DarkReplaySafe(const std::string& key)
+{
+  return key == "nes" || key == "md" || key == "sms" || key == "gg" || key == "sg1000" || key == "pce" ||
+         key == "arcade" || key == "atari2600" || key == "atari7800" || key == NetProto::GBALINK || key == "ps1";
+}
+
+// (02.00) Whether this app plays a console's rooms: RulesFor's, Choose Together's (its chosen game's console's then).
+bool PlaysOnline(const std::string& console)
+{
+  return console == NetProto::TOGETHER || RulesFor(console).online;
 }
 
 Rules RulesFor(const std::string& key)
@@ -7144,6 +8274,52 @@ Rules RulesFor(const std::string& key)
     r.full_input = true;  // (a wheel, a paddle or a dial: FinalBurn Neo reads the sticks)
     r.check_memory = true;  // (a board's state may hold bytes that differ from one save to the next: Robby Roto's)
   }
+  else if (key == "ps1" || key == "n64")
+  {
+    // (02.00, for testers: TestersOnline) Delay-based, as note 05 planned: each frame waits for the others' inputs - a
+    // state saved costs little but one loaded doesn't (local/trabajo-ps1n64/medir: np-measure, 300 frames after 1800
+    // of random players, the PC):
+    //  - PS1, SwanStation with the app's options (Crash Bash, OpenBIOS): a frame 1.45-1.57 ms (p50 0.72-0.82), its
+    //    state (11 MiB) saved 0.96 ms with the software renderer, 3.8 with Vulkan's (lavapipe: the VRAM read back),
+    //    loaded 11.7-12.8 ms (the recompiler's code thrown away) - one frame back and the frame ~17 ms on the PC, 60-120
+    //    on the PS4. The same inputs from the same state: the same state, loaded or run on, drawn or not.
+    //  - N64, Mupen64Plus-Next with ParaLLEl-RDP (Mario Kart 64): a frame 3.3 ms on lavapipe, its state (16 MiB) saved
+    //    8.9 ms and loaded 9.5 - no rollback fits. The same inputs: the same memory (RDRAM and the cartridge's save),
+    //    loaded or run on, drawn or not; its whole state not (bytes of its own that differ): the memory compared.
+    // Both: the sticks too (the N64's stick, the DualShock's), the memory's checksum (the N64's 8 MiB every 3 seconds:
+    // ~6 ms on the PS4). The PS1's BIOS is the built-in OpenBIOS in a match (Emulator.cpp: the same on both consoles,
+    // nothing of Sony's sent), the N64's RDP synchronous (its pictures in the memory at the same moment on both).
+    // ((02.00, the owner: "que dices con este juego tester el rollback para ps1? Street Fighter Alpha 3 (USA).chd") The
+    // PS1 again, a fight of Street Fighter Alpha 3 and Crash Bash with its LibCrypt .sbi, SwanStation told that a
+    // rollback's state is this very instance's (Emulator.cpp: GET_SAVESTATE_CONTEXT - it keeps its recompiler's code):
+    // a frame 0.53-0.78 ms, saved 0.88 ms (3.2-3.8 with Vulkan's VRAM read back on lavapipe), loaded 2.1-3.1 ms (12
+    // without it); one frame back and the frame 5.7-6.1 ms on the PC (10-12 with Vulkan) - 21-43 ms on the PS4 by the
+    // usual 3.5-7 times, more than a refresh (16.7 ms); the same states loaded or run on, drawn or not, reloaded every
+    // frame. So delay-based still; "ps1-rollback=N" in the testers' file tries N frames on the PS4 (the host's number
+    // is the match's; its re-run frames undrawn: the same states).)
+    // ((02.07, the owner's "Si" to the N64's rollback) The N64 too, with the core's own states (scripts/build-n64-core.sh:
+    // between two frames, ~8.4 MiB; on the PC saved 0.5 ms and loaded 0.7, the core's guess for the PS4 4 and 5 ms) and
+    // the option emusuni-rdp-sync - the RDP's dither noise from the N64's Count, the pages it draws noted: the memory the
+    // same after a rollback (7 games with wrong inputs, GoldenEye's TLB, the cached interpreter), the checksum without
+    // those pages (their hidden coverage bits live on the GPU). "n64-rollback=N" (Test Options' N64 Rollback): the host's
+    // number and its option are the match's (GameLoaded: fast). Its re-run frames drawn - the RDP writes the memory.
+    // The checksum every 3 s as before (its memory_crc ~4 ms on the PS4); a resync's state m64p's, as ever.)
+    if (!TestersOnline())
+      return r;  // (not offered: the testers' switch is off)
+    r.max_rollback = key == "ps1" ? TestersPs1Rollback() : TestersN64Rollback();
+    r.replay_video = key != "ps1";
+    r.full_input = true;
+    r.check_memory = true;
+    if (key == "n64")
+    {
+      // ((02.00, the owner's test games: "smash bros 64 y mario kart 64") Super Smash Bros. (Europe) with four random
+      // players went otherwise run on from a state than loaded from it (np-measure: the memory differed after 600
+      // frames; Mario Kart 64's four players the same): the host loads the state it sends - every console from a
+      // loaded state, which loaded twice gives the same memory. Four players: the room's Players, 2 to 4.
+      r.check_every = 180;
+      r.load_sent_state = true;
+    }
+  }
   else
     return r;  // (not offered)
   r.online = true;
@@ -7169,12 +8345,62 @@ bool FileCrc(const std::string& path, uint32_t* crc, uint64_t* size)
 
 bool CanJoinVersion(const NetProto::RoomEntry& room)
 {
-  if (room.app_version.empty() || room.app_version == App::VERSION)
-    return true;
-  const std::string& console = room.game.console;
-  if (console == NetProto::TOGETHER || console == NetProto::GBLINK || console == NetProto::GBALINK)
+  // ((02.00) Never a console this app doesn't play online: the PS1's and the N64's without the testers' switch, one
+  // no version plays - a modified app's room, 23-11's "Gab" -, whatever its version.)
+  if (!PlaysOnline(room.game.console))
     return false;
-  return room.level > 0 && room.level == NetProto::NetLevel(console);
+  // ((01.99, the owner's rule: a newer version always joins an older one's room) Its console's level, and only it -
+  // Choose Together's and the link cables' too: NetProto::CanJoinRoom.)
+  return NetProto::CanJoinRoom(room.app_version, room.game.console, room.level, App::VERSION);
+}
+
+// (02.00) Why a room of a console this app doesn't play online can't be joined: for testers (the PS1's, the N64's), a
+// newer version's console (update), or a modified app's (none of its version plays it: ConsoleAfter, or no version).
+// Empty: a console this app plays, of a version that does too.
+std::string NotOnlineWhy(const NetProto::RoomEntry& room, bool* modified)
+{
+  const std::string& console = room.game.console;
+  *modified = false;
+  if (!NetProto::ConsoleAfter(console, room.app_version))
+  {
+    if (PlaysOnline(console))
+      return std::string();
+    if (TestersConsole(console))
+      return NetConsoleName(console) + " online play is only for testers in this version";
+    if (NetProto::VersionBefore(App::VERSION, room.app_version))
+      return "This room uses EmuSuNi " + room.app_version + ", which plays " + NetConsoleName(console) +
+             " online: update EmuSuNi";
+  }
+  *modified = true;
+  return "EmuSuNi " + (room.app_version.empty() ? std::string("?") : room.app_version) + " doesn't play " +
+         NetConsoleName(console) + " online: this room comes from a modified app";
+}
+
+std::string CantJoinWhy(const NetProto::RoomEntry& room)
+{
+  bool modified = false;
+  const std::string not_online = NotOnlineWhy(room, &modified);
+  if (!not_online.empty())
+    return not_online;
+  if (RoomIsOlder(room.app_version))
+    return "This room uses EmuSuNi " + room.app_version + " and " + NetConsoleName(room.game.console) +
+           " online play changed since: its host needs to update, or play another game";
+  return "This room uses EmuSuNi " + room.app_version + ", whose " + NetConsoleName(room.game.console) +
+         " matches differ from this version's: update EmuSuNi";
+}
+
+// (02.00) The list row's short line of a room that can't be joined (Menu.cpp): who updates, for testers only, or a
+// modified app's.
+std::string CantJoinShort(const NetProto::RoomEntry& room)
+{
+  bool modified = false;
+  const std::string not_online = NotOnlineWhy(room, &modified);
+  if (modified)
+    return "From a modified EmuSuNi";
+  if (!not_online.empty() && TestersConsole(room.game.console))
+    return "Testers only";
+  return RoomIsOlder(room.app_version) ? "EmuSuNi " + room.app_version + ": its host needs to update" :
+                                         "Needs EmuSuNi " + room.app_version;
 }
 
 bool RoomIsOlder(const std::string& room_version)
@@ -7449,6 +8675,8 @@ View GetView()
     // accepted - one still asking waits for the host's answer.)
     ready = ready && p.admitted && p.rtt_ms >= 0.0 && Now() - p.last_heard < 3.0 &&
             (S.together || p.game == LobbyGame::Same || p.game == LobbyGame::Different);
+    // ((02.09) Not with an N64's or a PS1's version of the other TV family, played anyway: TvClash.)
+    ready = ready && !TvClash(p);
     // (00.95) A Game Boy link cable room: the guest's game for Game Boy 2 here too, and its battery save in.
     if (LinkRoom())
     {
@@ -7479,6 +8707,11 @@ View GetView()
   v.asking_seconds = ask.seconds_left;
   v.asking_serial = ask.serial;
   v.waiting_host = !S.host && S.phase == Phase::Room && !S.admitted;
+  // ((02.15) Ring the Host: a player of a room, its match not started.)
+  v.buzz_offered = !S.host && !S.watching && S.phase == Phase::Room && S.peers[0].present;
+  v.buzz_host_can = S.host_features_in && (S.host_features & NetProto::FEATURE_BUZZ) != 0;
+  v.buzz_left = std::max(0, NetProto::BUZZ_MOST - S.buzz_sent);
+  v.buzz_wait = std::max(0, static_cast<int>(std::ceil(NetProto::BUZZ_EVERY - (Now() - S.buzz_last))));
   if (v.waiting_host)
     v.waiting_seconds = std::max(0, static_cast<int>(std::ceil(AskSeconds() - (Now() - S.waiting_since))));
   v.max_players = S.max_members;
@@ -7789,6 +9022,40 @@ void Refuse(int member)
   RemoveMember(*p, NetProto::QUIT_REFUSED, PeerName(*p) + " was not accepted");
 }
 
+BuzzResult Buzz(int* wait)
+{
+  if (wait)
+    *wait = 0;
+  if (S.host || S.watching || S.phase != Phase::Room || !S.peers[0].present)
+    return BuzzResult::NotNow;
+  if (!S.host_features_in || !(S.host_features & NetProto::FEATURE_BUZZ))
+    return BuzzResult::HostCant;
+  if (S.buzz_sent >= NetProto::BUZZ_MOST)
+    return BuzzResult::NoMore;
+  const double since = Now() - S.buzz_last;
+  if (since < NetProto::BUZZ_EVERY)
+  {
+    if (wait)
+      *wait = static_cast<int>(std::ceil(NetProto::BUZZ_EVERY - since));
+    return BuzzResult::TooSoon;
+  }
+  S.buzz_last = Now();
+  S.buzz_sent++;
+  const uint8_t none[1] = {0};
+  SendControl(S.peers[0], ControlKind::Buzz, none, 0);
+  LogF("netplay: we ring the host (%d of %d)", S.buzz_sent, NetProto::BUZZ_MOST);
+  return BuzzResult::Sent;
+}
+
+bool TakeBuzz(std::string* nick)
+{
+  if (S.buzzes.empty())
+    return false;
+  *nick = S.buzzes.front();
+  S.buzzes.pop_front();
+  return true;
+}
+
 JoinRequest GetJoinRequest()
 {
   JoinRequest r;
@@ -7886,8 +9153,27 @@ bool IsHost()
   return S.host;
 }
 
+void SetFastStates(const FastStates& fast)
+{
+  s_fast = fast;
+}
+
 const CoreApi* WrapCore(const CoreApi* core)
 {
+  // ((02.07) Mupen64Plus-Next's own rollback states (a PC test's core: SetFastStates after this).)
+  s_fast = FastStates();
+#ifdef EMUSUNI_N64
+  if (core == &::Cores::MUPEN64PLUS)
+    s_fast = {mupen64plus_retro_emusuni_state_size, mupen64plus_retro_emusuni_state_save,
+              mupen64plus_retro_emusuni_state_load, mupen64plus_retro_emusuni_memory_crc,
+              mupen64plus_retro_emusuni_state_report};
+#endif
+#ifdef EMUSUNI_PS1
+  if (core == &::Cores::SWANSTATION)
+    s_fast = {swanstation_retro_emusuni_state_size, swanstation_retro_emusuni_state_save,
+              swanstation_retro_emusuni_state_load, swanstation_retro_emusuni_memory_crc,
+              swanstation_retro_emusuni_state_report};
+#endif
   S.core = core;
   s_elo.tried = false;  // ((01.91) the ELO ranking: the game looked at again, at the match's first frame)
   s_elo.detector.Stop();
@@ -7984,8 +9270,87 @@ void GameLoaded(const std::string& console_key, double fps, ApplyInputs apply)
   const std::string link = LinkConsole();
   S.rules = RulesFor(link.empty() ? console_key : link);
   S.max_rollback = S.config.rollback >= 0 ? S.config.rollback : S.rules.max_rollback;
+  // ((02.07, the owner's "Si" to the N64's rollback) The N64: rollback with the core's own states where the host's core
+  // option emusuni-rdp-sync says so (Emulator.cpp's BuildN64Variables: N64RollbackOn; agreed, every console's) - its
+  // checksum then without the RDP's pages, on every console alike. Without it, delay-based: Mupen64Plus-Next's
+  // retro_serialize runs a frame inside, never a ring of them (a guest's max_rollback too: OnGo).
+  {
+    const std::string key = link.empty() ? console_key : link;
+    const auto sync = S.variables.find("mupen64plus-emusuni-rdp-sync");
+    S.fast = key == "n64" && s_fast.size && s_fast.save && s_fast.load && s_fast.memory_crc && S.variables_agreed &&
+             sync != S.variables.end() && sync->second == "True";
+    S.ring_never = key == "n64" && !S.fast;
+    if (S.ring_never)
+      S.max_rollback = 0;
+    S.save_ms = 0.0;
+    S.fast_waits = S.fast_retries = 0;
+    if (S.fast)
+      LogF("netplay: testers' n64-rollback: the core's own states (%zu KiB), the checksum without the RDP's pages; "
+           "rollback up to %d frames (the host's number is the match's)", s_fast.size() >> 10, S.max_rollback);
+    S.fast_transient = S.fast_crc = S.fast;  // (the N64's: its refusals pass, its own checksum)
+    // ((02.07, the owner: "pasarla ya") The PS1's own states (testers' ps1-fast-states): its ring's alone - a load of its
+    // own leaves the very state retro_unserialize does (scripts/build-ps1-core.sh: SmackDown 2, Crash Bash, SFA3,
+    // Tekken 3 rolled back with wrong inputs, their sums those of a run without), so nothing is agreed: each console its
+    // own, the checksum as ever (an older version's room plays the same match). Its software renderer's only: refused
+    // with Vulkan's - retro_serialize's then (SaveRing).
+    if (key == "ps1" && s_fast.size && s_fast.save && s_fast.load && TestersPs1Fast())
+    {
+      S.fast = true;
+      LogF("netplay: testers' ps1-fast-states: the rollback's states the core's own (%zu KiB; retro_serialize's if it "
+           "refuses them - its Vulkan renderer)", s_fast.size() >> 10);
+    }
+  }
+  // ((02.02, the owner: "quisiera ver si la técnica del rollback que harás para ps1 y n64 se puede ocupar tbn para las
+  // consolas que actualmente tenemos rollback") Testers (the switch's file): a state every few frames
+  // (rollback-save-every=K - never with a reload every frame, K a divisor of its checksums' every), the frames run again
+  // undrawn (rollback-dark=1 - where the same inputs give the same state without drawing: DarkReplaySafe). Each
+  // console's own: nothing of it is sent - the match's frames are the same.)
+  S.save_every = 1;
+  const int every = TestersSaveEvery(link.empty() ? console_key : link);
+  if (every > 1 && S.max_rollback > 0 && !S.rules.reload_each_frame && S.rules.check_every % every == 0)
+    S.save_every = every;
+  const bool dark = TestersDarkReplays() && DarkReplaySafe(link.empty() ? console_key : link);
+  if (dark)
+    S.rules.replay_video = false;
+  if (S.save_every > 1 || dark)
+    LogF("netplay: testers' rollback: a state every %d frame(s)%s", S.save_every,
+         dark ? ", the frames run again undrawn" : "");
   S.fps = fps > 1.0 ? fps : 60.0;
   S.core_ms = 0.0;  // (00.92: this game's core measured anew - RollbackReach)
+  S.load_ms = 0.0;  // ((02.02) and its load, counted where it costs: the PS1's)
+  S.reach_counts_load = (link.empty() ? console_key : link) == "ps1" || S.fast;  // ((02.07) the N64's rollback too)
+#ifndef __PS4__
+  if (std::getenv("EMUSUNI_LEAN_TEST"))  // ((02.04) the PC's tests: nptool's consoles as the PS1 here)
+    S.reach_counts_load = true;
+#endif
+  // (A guest's max_rollback is the host's, as the match starts: lean whatever it is here - only rollback uses it.)
+  S.lean = S.reach_counts_load && !S.rules.reload_each_frame && TestersLean();
+  S.last_predicted = S.save_now = false;
+  {
+    const std::string key = link.empty() ? console_key : link;
+    S.margins = (key == "ps1" || key == "n64") && TestersMargins();
+#ifndef __PS4__
+    if (std::getenv("EMUSUNI_MARGINS_TEST"))  // ((02.07) the PC's tests: nptool's consoles as the PS1 here)
+      S.margins = TestersMargins();
+#endif
+    S.early_seconds = 0;
+    if (S.margins)
+      LogLine("netplay: testers' delay-margins: the input delay by how early our inputs reach the other consoles");
+    // (SwanStation, its audio off: it still runs its SPU - the reverb writes its RAM - and only keeps the samples: the
+    // same state. The N64 rolls back none.)
+    S.smooth_sync = (key == "ps1" || key == "n64") && TestersSmooth();
+#ifndef __PS4__
+    if (std::getenv("EMUSUNI_SMOOTH_TEST"))  // ((02.07) the PC's tests: nptool's consoles as the PS1 here)
+      S.smooth_sync = TestersSmooth();
+#endif
+    S.quiet_replays = key == "ps1" && S.smooth_sync && !S.rules.replay_video;
+    if (S.smooth_sync)
+      LogF("netplay: testers' rollback-smooth: the time sync a frame at a time%s",
+           S.quiet_replays ? ", a rollback's frames run again unheard" : "");
+  }
+  if (S.lean)
+    LogLine("netplay: testers' rollback-lean: no state for a frame run with every input in; the reach down to 0 "
+            "(delay-based, this console alone) where a rollback doesn't fit");
   S.apply = apply;
   S.devices_locked = true;  // (the devices the game started with are the match's)
   if (!S.host)
@@ -7997,11 +9362,14 @@ void GameLoaded(const std::string& console_key, double fps, ApplyInputs apply)
     return;
   }
   size_t size = 0;
+  const double save_start = Now();
   if (!SerializeTo(&S.scratch, &size))
   {
     EndMatch("This game's state can't be saved: it can't be played online");
     return;
   }
+  // ((02.04) What a state costs on this console - the N64's too, which saves none in a match.)
+  LogF("netplay: the match's first state: %zu KiB, saved here in %.1f ms", size >> 10, (Now() - save_start) * 1000.0);
   std::vector<uint8_t> raw;
   MakeStatePacket(0, S.scratch.data(), size, true, &raw);
   for (Peer& p : S.peers)
@@ -8009,6 +9377,7 @@ void GameLoaded(const std::string& console_key, double fps, ApplyInputs apply)
     if (InMatch(p))
       SendBulk(p, BulkKind::State, raw);
   }
+  LoadSent(S.scratch.data(), size);  // ((02.00) Rules::load_sent_state: the guests load it, so does the host)
   S.match = Match::Sync;
 }
 
@@ -8087,13 +9456,15 @@ int FramesThisPass(int frames)
     S.second.waits++;
     return 0;
   }
-  if (any && S.frame - S.last_sync_frame >= 60)
+  // ((02.07) rollback-smooth: a frame at a time every 20 frames - 02.06's log, SmackDown 2's fight: 15 to 30 passes
+  // for the time sync every 10 s, up to 4 in a row.)
+  if (any && S.frame - S.last_sync_frame >= (S.smooth_sync ? 20 : 60))
   {
     S.last_sync_frame = S.frame;
     const double wait = (my_adv - their_adv) * 0.5;
     if (wait >= 1.0)
     {
-      S.skip_passes = std::min(static_cast<int>(std::lround(wait)), 4) - 1;
+      S.skip_passes = S.smooth_sync ? 0 : std::min(static_cast<int>(std::lround(wait)), 4) - 1;
       S.stats.waits++;
       S.second.waits++;
       return 0;
@@ -8110,7 +9481,12 @@ int FramesThisPass(int frames)
   // most - instead of a whole refresh: its frame runs now, not a pass later (each of those is a frame the match lost).
   if (frames > 0 && can <= 0 && latest != NO_FRAME && s_fd >= 0)
   {
-    const double until = Now() + std::clamp(10.0 - 1.5 * S.core_ms, 0.0, 6.0) / 1000.0;
+    // ((02.07) delay-margins: also what the refresh leaves after the core, less 4 ms for the drawing - an N64 at
+    // 9 ms a frame waited 0 ms, the whole pass lost to an input a moment late.)
+    double wait_ms = 10.0 - 1.5 * S.core_ms;
+    if (S.margins)
+      wait_ms = std::max(wait_ms, 1000.0 / std::max(S.fps, 1.0) - S.core_ms - 4.0);
+    const double until = Now() + std::clamp(wait_ms, 0.0, 6.0) / 1000.0;
     for (double left = until - Now(); can <= 0 && left > 0.0; left = until - Now())
     {
       pollfd pfd;
@@ -8164,7 +9540,6 @@ void RunFrame()
   }
   if (S.match != Match::Running)
     return;
-  S.second.frames++;
   for (int m = 0; m < MAX_MEMBERS; m++)
   {
     if (m != S.my_id && InMatch(S.peers[m]))
@@ -8175,7 +9550,26 @@ void RunFrame()
   if (S.rollback_to < S.frame)
     Rollback();
   if (S.max_rollback > 0)
-    SaveRing(S.frame);
+  {
+    // ((02.04) rollback-lean: a frame run with every input in is never rolled back to - its state not saved, but for
+    // the floor's and the checks' (DoChecks reads their ring). The first frame run before its inputs is saved
+    // whatever save_every says: a rollback's newest state at or before its frame, never one from long ago.)
+    const bool predicted = !S.lean || RemoteLatest() < S.frame;
+    S.save_now = S.lean && predicted && !S.last_predicted;
+    bool saved = true;
+    if (predicted || S.frame == S.floor || S.frame % std::max(S.rules.check_every, 1) == 0)
+      saved = SaveRing(S.frame);
+    S.save_now = false;
+    // ((02.07) The N64's rollback: a frame run before its inputs whose state was refused would leave a rollback none to
+    // go back to - it waits for them (rare; the next pass tries again, the core's state as it was).)
+    if (!saved && S.fast_transient && RemoteLatest() < S.frame)
+    {
+      S.fast_waits++;
+      return;
+    }
+    S.last_predicted = predicted;
+  }
+  S.second.frames++;
   DoChecks();
   Reload(S.frame);
   Apply(S.frame);
@@ -8193,6 +9587,11 @@ bool Replaying()
 bool SkipVideo()
 {
   return S.replaying && !S.rules.replay_video;
+}
+
+bool SkipAudio()
+{
+  return S.replaying && S.quiet_replays;  // ((02.07) rollback-smooth)
 }
 
 bool Waiting()
@@ -8613,6 +10012,19 @@ void WantTopPlayers(int days)
   if (s_players.wanted != days)
     s_players.tries = 0;
   s_players.wanted = days;
+}
+
+std::string ChatKeyHex(const std::string& data_dir)
+{
+  LoadWorld(data_dir);
+  std::string hex;
+  for (size_t i = 0; i < NetProto::WORLD_KEY_SIZE; i++)
+  {
+    char two[4];
+    std::snprintf(two, sizeof(two), "%02x", s_world.key[i]);
+    hex += two;
+  }
+  return hex;
 }
 
 bool Ranked(const std::string& data_dir)

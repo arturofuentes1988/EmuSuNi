@@ -1,0 +1,109 @@
+PLANTILLA DEL TEMA RUEDA (EmuSuNi) - medidas en píxeles, pantalla de 1920 x 1080
+(English below)
+================================================================================
+
+Se consigue en la PS4: Ajustes -> Apariencia -> Imágenes de la Rueda por consola -> Guardar la plantilla en el USB.
+Queda en el pendrive, en EmuSuNi-Apariencia/rueda/plantilla/.
+
+Archivos
+--------
+- plantilla-rueda.png           La rueda vertical (la disposición de siempre). Transparente salvo el marco de la
+                                pantalla. El hueco de dentro también es transparente: ahí sale el video, las
+                                diapositivas o la carátula del juego.
+- plantilla-rueda-guia.png      La misma, con lo que queda encima del fondo marcado en semitransparente.
+- plantilla-rueda-carrusel.png  y su -guia.png: lo mismo para la disposición «Carrusel» (Apariencia ->
+                                Disposición de la rueda). La pantalla está en otro sitio: un fondo hecho con una
+                                no encaja con la otra.
+
+Cómo usarla
+-----------
+Pon la plantilla como capa de arriba en tu programa de dibujo, dibuja tu fondo debajo y quita la plantilla al
+exportar. Exporta en 1920 x 1080 (JPG o PNG). EmuSuNi dibuja él mismo el marco y lo que sale en la pantalla, así
+que el recuadro puede quedar vacío o con cualquier cosa: se tapa.
+
+Pantalla (rueda vertical)
+-------------------------
+- Hueco del video: x 820 a 1850, y 140 a 600 (1030 x 460), esquinas redondeadas de radio 18.
+- Marco que dibuja EmuSuNi: una banda de 12 px por fuera del hueco (x 808 a 1862, y 128 a 612; esquinas de
+  radio 30 por fuera), del color de acento y semitransparente, con una línea clara de 2 px en el borde del hueco.
+
+Pantalla (carrusel)
+-------------------
+- Hueco del video: x 60 a 820, y 236 a 664 (760 x 428), esquinas de radio 18; el mismo marco de 12 px por fuera.
+
+Lo que queda encima del fondo (rueda vertical)
+----------------------------------------------
+- Barra de arriba (logo de EmuSuNi, pestañas, reloj): y 0 a 120, todo el ancho.
+- Icono de la consola y contador: x 60 a 800, y 128 a 240.
+- Rueda de logos: x 0 a 640, y 218 a 968. Esa zona se oscurece un poco para que se lean los logos.
+- Ficha del juego (nombre, datos, descripción, botones): x 820 a 1850, y 614 a 950.
+- Leyenda de botones: y 972 a 1080, todo el ancho.
+- Libre del todo: la franja entre la rueda y la pantalla (x 640 a 808) y los bordes. Con un fondo propio no se
+  dibuja la caja 3D del juego, así que esa franja queda para tu dibujo.
+
+Lo que queda encima del fondo (carrusel)
+----------------------------------------
+- Barra de arriba: y 0 a 120. Icono y contador: x 60 a 1860, y 128 a 228.
+- Ficha del juego: x 860 a 1860, y 236 a 570.
+- Carrusel de logos: y 672 a 968, todo el ancho (oscurecido abajo).
+- Leyenda de botones: y 972 a 1080.
+
+Dónde poner tus imágenes (pendrive)
+-----------------------------------
+En la carpeta EmuSuNi-Apariencia del pendrive, Ajustes -> Apariencia -> Importar desde USB:
+- EmuSuNi-Apariencia/rueda/<consola>/<lo que quieras>.png o .jpg   -> imágenes de esa consola; se elige una en
+  Apariencia -> Imágenes de la Rueda por consola.
+- EmuSuNi-Apariencia/rueda/<consola>/juegos/<nombre del juego>.png o .jpg -> la de un juego, que manda sobre la de
+  su consola. Se emparejan como las carátulas (el nombre del archivo del juego sin su extensión). Solo se copian las
+  de los juegos que tienes.
+<consola> es la clave de la consola, la misma de las carpetas de iconos: nes, snes, n64, gb, gbc, gba, ps1, psp,
+nds, 3ds, dc, md, sms, gg, saturn, pce, arcade, naomi, atomiswave, psvita, gamecube, openbor, atari2600...
+
+Dos clases de imagen, EmuSuNi las distingue solo:
+- Un fondo entero: 16:9 y de 1280 px de ancho o más (lo normal: 1920 x 1080, hecho con esta plantilla).
+- Un personaje: cualquier otra, mejor PNG con transparencia (como el Pac-Man). Va entre la rueda y la pantalla,
+  apoyado abajo, detrás de los logos, de 760 px de alto como mucho.
+
+Fondo con hueco transparente (el fondo hace de marco)
+-----------------------------------------------------
+Si tu fondo entero es un PNG con una zona transparente grande, EmuSuNi la usa de marco: pone la pantalla del juego
+(y la ficha, si cabe) dentro de esa zona y dibuja tu fondo por encima. Lo que no es transparente pasa por delante
+(por ejemplo el brazo de un personaje que entra en el hueco). La barra de arriba, la rueda de logos y la leyenda
+siguen encima de todo. Vale para las dos disposiciones (rueda vertical y carrusel).
+- Cuenta como hueco la zona transparente más grande (casi del todo transparente: menos del 10 % de opacidad) si
+  mide al menos una quinta parte del ancho y del alto de la imagen y es casi un rectángulo (esquinas redondeadas o
+  algún adorno que entre por los lados valen).
+- Pantalla y ficha dentro: el hueco ha de medir unos 680 x 660 px o más. La pantalla va arriba, con 20 px de
+  margen, y la ficha debajo, en la parte limpia del hueco: si un adorno entra por un lado a la altura de la ficha,
+  la ficha se aparta de él (y si no le queda sitio, va en su sitio de siempre). En un hueco estrecho los botones de
+  la ficha se quedan solo con su icono para caber.
+- Con un hueco más pequeño, la pantalla llena el hueco y la ficha va en su sitio de siempre.
+- Sin transparencia (JPG, o PNG sin hueco): todo como antes.
+- Un fondo hecho con esta plantilla y exportado en PNG con el hueco de la pantalla transparente sigue sirviendo: el
+  hueco es el de la pantalla (1030 x 460), la pantalla lo llena y la ficha va debajo, en su sitio.
+
+
+WHEEL THEME TEMPLATE (EmuSuNi) - sizes in pixels, a 1920 x 1080 screen
+=====================================================================
+
+Get it on the PS4: Settings -> Appearance -> Wheel Pictures per Console -> Save the Template to USB. It goes to the USB
+drive's EmuSuNi-Apariencia/rueda/plantilla/.
+
+- plantilla-rueda.png: the Wheel (the usual layout). See-through except the screen's frame; the hole inside is
+  see-through too: the game's video, slides or cover show there. plantilla-rueda-guia.png: the same with what goes over
+  your background marked. The -carrusel ones: the same for Wheel Layout: Carousel (its screen is elsewhere).
+- Put the template as the top layer, draw your background under it, hide the template and export 1920 x 1080 (JPG or
+  PNG). EmuSuNi draws the frame and the screen itself.
+- Screen (Wheel): x 820 to 1850, y 140 to 600 (1030 x 460), corners of radius 18; EmuSuNi's frame: a 12 px band
+  outside it. Screen (Carousel): x 60 to 820, y 236 to 664 (760 x 428).
+- Over your background (Wheel): the top bar (y 0-120), the icon and counter (x 60-800, y 128-240), the logo wheel
+  (x 0-640, y 218-968, a little darkened), the game's card (x 820-1850, y 614-950), the buttons (y 972-1080).
+- On a USB drive, EmuSuNi-Apariencia/rueda/<console>/ (a console's pictures) and .../juegos/<game name>.png|jpg (a
+  game's, matched as covers are), then Settings -> Appearance -> Import From USB. 16:9 and 1280 wide or more: a whole
+  background; anything else: a character standing between the wheel and the screen.
+- A see-through hole: a whole background in PNG whose biggest see-through part (under 10% opacity) is at least a
+  fifth of its width and height and roughly a box is used as a frame. The game's screen goes in the hole, and the card
+  under it when the hole is about 680 x 660 or bigger (in its clear part, away from adornments coming in from the
+  sides); your picture is drawn over them (what is not see-through passes in front); the top bar, the wheel and the
+  buttons stay on top. A smaller hole: the screen fills it, the card in its usual place. No see-through part: as
+  before. A background made with this template, its screen's hole left see-through, still works: the screen fills it.

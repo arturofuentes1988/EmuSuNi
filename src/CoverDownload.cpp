@@ -45,8 +45,14 @@ struct Kind
   const char* label;   // for the log
 };
 constexpr Kind KINDS[] = {{"Named_Boxarts", ".libretro-thumbnails.txt", "box"},
-                          {"Named_Titles", ".libretro-titles.txt", "title screen"}};
-constexpr int KIND_COUNT = 2;
+                          {"Named_Titles", ".libretro-titles.txt", "title screen"},
+                          // ((02.01) the Showcase style's pictures of the games, one at a time: PictureNames and
+                          // DownloadPicture with kind 2, never Download()'s covers)
+                          {"Named_Snaps", ".libretro-snaps.txt", "screenshot"},
+                          // ((02.10) Game Pictures' logos, src/GamePictures.h: kind 3, one at a time as kind 2)
+                          {"Named_Logos", ".libretro-logos.txt", "logo"}};
+constexpr int KIND_COUNT = 2;  // (the kinds a cover is: the box, else the title screen)
+constexpr int ALL_KINDS = 4;
 
 // A console's folder of a kind of pictures (Systems.h: thumbnails).
 std::string FolderUrl(const Kind& kind, const System& system)
@@ -200,7 +206,7 @@ std::vector<std::string> Names(const Kind& kind, const System& system, const std
                                const std::string& ca_file, std::string* error, Net::Session* session)
 {
   // One at a time per list (Download and Find Cover's thread): the second reads the list kept.
-  static std::mutex mutexes[SYSTEM_COUNT][KIND_COUNT];
+  static std::mutex mutexes[SYSTEM_COUNT][ALL_KINDS];
   std::lock_guard lock(mutexes[static_cast<int>(system.id)][&kind - KINDS]);
   const std::string cache = covers_dir + "/" + system.prefix + kind.cache;
   const int64_t age = std::time(nullptr) - Saves::Modified(cache);
@@ -242,17 +248,39 @@ std::vector<std::string> Names(const Kind& kind, const System& system, const std
   Net::Request request;
   request.ca_file = ca_file;
   request.headers = {"Accept: application/vnd.github+json"};
+  // ((02.10) The project's top folders asked for once a session per console: each kind's list - the boxes, the title
+  // screens, the screenshots, the logos - costs one question more then, not two. GitHub answers 60 an hour without an
+  // account: with thumbnails.libretro.com down (28-11-2026, empty) every list is asked for there.)
+  static std::mutex roots_mutex;
+  static std::map<std::string, std::string> roots;
   std::string root;
+  {
+    std::lock_guard roots_lock(roots_mutex);
+    if (const auto it = roots.find(system.thumbnails_repo); it != roots.end())
+      root = it->second;
+  }
+  long github_status = 0;
   for (const char* branch : {"master", "main"})
   {
-    request.url = std::string("https://api.github.com/repos/") + system.thumbnails_repo + "/git/trees/" + branch;
-    if (Net::GetText(request, &root, 1 << 20, error, session) == 200)
+    if (!root.empty())
       break;
+    request.url = std::string("https://api.github.com/repos/") + system.thumbnails_repo + "/git/trees/" + branch;
+    github_status = Net::GetText(request, &root, 1 << 20, error, session);
+    if (github_status == 200)
+    {
+      std::lock_guard roots_lock(roots_mutex);
+      roots[system.thumbnails_repo] = root;
+      break;
+    }
     root.clear();
+    if (github_status == 403 || github_status == 429)
+      break;  // (its limit: "main" would be refused as well)
   }
   if (root.empty())
   {
-    if (error->empty())
+    if (github_status == 403 || github_status == 429)
+      *error = "GitHub's limit of questions was reached: try again in an hour";
+    else if (error->empty())
       *error = "GitHub didn't answer";
     return {};
   }
@@ -271,9 +299,11 @@ std::vector<std::string> Names(const Kind& kind, const System& system, const std
   }
   std::string listing;
   request.url = std::string("https://api.github.com/repos/") + system.thumbnails_repo + "/git/trees/" + sha;
-  if (Net::GetText(request, &listing, 16 << 20, error, session) != 200)
+  if (const long status = Net::GetText(request, &listing, 16 << 20, error, session); status != 200)
   {
-    if (error->empty())
+    if (status == 403 || status == 429)
+      *error = "GitHub's limit of questions was reached: try again in an hour";  // (02.10)
+    else if (error->empty())
       *error = "the list of pictures couldn't be read";
     return {};
   }
@@ -1297,6 +1327,9 @@ const char* LaunchBoxPlatform(SystemId system)
 #ifdef EMUSUNI_VITA
   case SystemId::VITA: return "Sony Playstation Vita";
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  case SystemId::GAMECUBE: return "Nintendo GameCube";  // (02.11)
+#endif
   default: return "";
   }
 }
@@ -2053,7 +2086,7 @@ Result Download(const std::vector<Library::Game>& games, const std::string& cove
   return result;
 }
 
-std::vector<std::string> PictureNames(SystemId system, bool title_screens, const std::string& covers_dir,
+std::vector<std::string> PictureNames(SystemId system, int kind, const std::string& covers_dir,
                                       const std::string& ca_file, std::string* error)
 {
 #ifdef EMUSUNI_OPENBOR
@@ -2065,7 +2098,7 @@ std::vector<std::string> PictureNames(SystemId system, bool title_screens, const
 #endif
   Net::Session session;
   MakeDirs(covers_dir + "/" + GetSystem(system).prefix);
-  return Names(KINDS[title_screens ? 1 : 0], GetSystem(system), covers_dir, ca_file, error, &session);
+  return Names(KINDS[std::clamp(kind, 0, ALL_KINDS - 1)], GetSystem(system), covers_dir, ca_file, error, &session);
 }
 
 std::vector<std::string> Search(const std::vector<std::string>& names, const std::string& text, size_t max)
@@ -2120,7 +2153,7 @@ std::vector<std::string> Search(const std::vector<std::string>& names, const std
   return best;
 }
 
-bool DownloadPicture(SystemId system, bool title_screen, const std::string& name, const std::string& path,
+bool DownloadPicture(SystemId system, int kind_index, const std::string& name, const std::string& path,
                      uint32_t max_w, uint32_t max_h, const std::string& ca_file, std::string* error)
 {
   const System& console = GetSystem(system);
@@ -2131,7 +2164,7 @@ bool DownloadPicture(SystemId system, bool title_screen, const std::string& name
     return false;
   }
 #endif
-  const Kind& kind = KINDS[title_screen ? 1 : 0];
+  const Kind& kind = KINDS[std::clamp(kind_index, 0, ALL_KINDS - 1)];
   auto is_png = [](const std::string& data) { return data.size() > 8 && data.compare(1, 3, "PNG") == 0; };
   Net::Session session;
   Net::Request request;

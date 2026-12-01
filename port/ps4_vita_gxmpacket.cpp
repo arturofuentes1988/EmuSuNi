@@ -1,5 +1,5 @@
 // EmuSuNi's PS Vita port (19-11, the Vita specialist's; step 2 of the GPU library's draw path): the switch "gxmpacket"
-// (50 of the port's table, ps4_vita_sys.h; OFF) - the bytes of the packets that carry a draw's commands to the renderer
+// (50 of the port's table, ps4_vita_sys.h; ON since 00.26) - the bytes of the packets that carry a draw's commands to the renderer
 // (the kernel's side: scripts/build-vita-core.sh, renderer.cpp's EmusuniPacket, scene.cpp's handler of the packet).
 //
 // Why: a draw of an immediate context was 8-15 commands (its uniform buffers, its programs after a precomputed draw,
@@ -101,7 +101,7 @@ extern "C" void* emusuni_vita_packet_open(const void* ctx, size_t bytes) {
     if (s_said.exchange(1, std::memory_order_relaxed) == 0) {
         emusuni_vita_log("vita: gxmpacket: a draw's commands to the renderer as one packet (the same records, in the same "
                          "order), its highest index found in the renderer, the frees given back every 64 commands and at "
-                         "each list's end: on (the file vita-gxmpacket-on)");
+                         "each list's end: on (the file vita-gxmpacket-off turns it off)");
     }
     Ring* const r = RingOf(ctx);
     if (r == nullptr) {

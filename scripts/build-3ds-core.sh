@@ -325,6 +325,15 @@
 #     1,000,000 lines a pass; a patch line (E) no longer reads past its code's end.
 #     A game's save that can't be made (its folder refused: Super Mario 3D Land on "Saving..." for good, Lei's
 #     report) is said once: a line in the log with its path, and the app's toast.
+#   - 01.97: a game's process is destroyed at its end even when a thread of it sleeps in a service call (a file
+#     read's delay): Thread::Stop() lets the thread's wakeup callback go, which held the call's context and through
+#     its mapped buffers the process (24 of 582 games kept their process, its 4 GiB fastmem range and page table).
+#   - 02.02: the game's load as far as it has got, for the app's loading screen: emusuni_3ds_loading(&done,
+#     &total) says 1 while a texture pack's pictures are read (N of M PNG), 2 while a mod's files are walked (N),
+#     0 else; atomics, any thread (common/emusuni_loading.h). Exported with the frame handover's functions.
+#     The pack's list and PNG headers and the mods' walk are done in retro_load_game, before the renderer, where
+#     the app's loading screen still draws (FindCustomTextures takes what was read); a pack.json that isn't what
+#     Azahar expects (no "options", wrong types, not JSON) is left at its defaults instead of stopping the start.
 #   - $HOME unset (the PS4): /data/EmuSuNi instead of a failed assertion (the libretro save
 #     directory is where the core's files really go).
 #   - Built as a static library, at -O2 with the profile scripts/3ds-core.profdata.xz (PGO, below),
@@ -24640,6 +24649,544 @@ patch('src/citra_libretro/citra_libretro.cpp',
       "    EmuSuNi::AppCheats::Forget(Core::System::GetInstance().CheatEngine()); // (01.26) the app's cheats out\n",
       "    EmuSuNi::AppCheats::Forget(Core::System::GetInstance().CheatEngine()); // (01.26) the app's cheats out\n"
       "    EmuSuNi::SaveFolder::Reset(); // (01.78) the next game's save said again\n")
+
+# --- 01.97: a game's process is destroyed at its end even when one of its threads sleeps in a service call (the memory
+# audit, 2026-11-23: 24 of 582 3DS games on the PS4 never logged "Cleaning up process" at their end; their 4 GiB fastmem
+# range, the process with its page table on the heap and its kernel objects stayed for the app's run, the next game's
+# range somewhere else). A service call that sleeps its thread (a file read's emulated delay: file::read, fs_user::open;
+# RunAsync's work) gives the thread a wakeup callback holding the call's context, and the context holds the thread and
+# the call's mapped buffers, each holding the process: a cycle of shared pointers. Woken, the thread lets it go; a game
+# that ends meanwhile (the owner's quick exits) stopped its threads at the kernel's end without it, so the cycle - and
+# the process - outlived the kernel. Thread::Stop() now lets the callback go (a dead thread never wakes); the kernel's
+# end also says if the game's process still outlived it.
+patch('src/core/hle/kernel/thread.cpp', r'''
+#ifdef ENABLE_GDBSTUB
+    GDBStub::OnThreadExit(thread_id);
+#endif
+}
+''', r'''
+#ifdef ENABLE_GDBSTUB
+    GDBStub::OnThreadExit(thread_id);
+#endif
+
+    // EmuSuNi (01.97): its wakeup callback let go too - a dead thread never wakes. A thread stopped while it slept in a
+    // service call (a file read's delay) kept it: the callback holds the call's context, the context holds this thread
+    // and the call's mapped buffers, each holding the process - a cycle that outlived the kernel at the game's end, and
+    // with it the process (its 4 GiB fastmem range, its page table). Last: this thread is still in its manager's list.
+    wakeup_callback = nullptr;
+}
+''')
+patch('src/core/core.cpp', r'''
+#ifdef EMUSUNI_PORT
+    emusuni_step("the kernel");
+#endif
+    kernel.reset();
+''', r'''
+#ifdef EMUSUNI_PORT
+    emusuni_step("the kernel");
+    // (01.97) The game's process, to tell if the kernel's end let it go (a cycle of references kept it in 24 of 582
+    // games before: its memory stayed for the app's run).
+    std::weak_ptr<Kernel::Process> emusuni_process;
+    if (kernel)
+        emusuni_process = kernel->GetCurrentProcess();
+#endif
+    kernel.reset();
+#ifdef EMUSUNI_PORT
+    if (const auto emusuni_left = emusuni_process.lock()) {
+        LOG_WARNING(Core,
+                    "EmuSuNi: the game's process {} outlived the kernel ({} other references): its memory stays until "
+                    "the app ends (01.97)",
+                    emusuni_left->process_id, emusuni_left.use_count() - 1);
+    }
+#endif
+''')
+
+# --- 02.02: the game's load, as far as it has got, for the app's loading screen (Frontend's ask, the owner's: a bar for
+# a big texture pack or mod). emusuni_3ds_loading(&done, &total), any thread, no lock (common/emusuni_loading.h's
+# atomics): 0 nothing being done; 1 a texture pack's pictures being read (done of total PNG files; total 0 while its
+# folder is still listed) - FindCustomTextures reads every PNG's header at the game's load, one read a file, seconds
+# for thousands on a USB drive; 2 a mod's files being walked (done; total 0, not known) - LayeredFS's relocations.
+# 0 at each load's start and end (do_load_game, a rescued load too). src/Emulator.cpp defines it weakly (0).
+addfile('src/common/emusuni_loading.h', r'''// EmuSuNi (02.02, scripts/build-3ds-core.sh).
+// The game's load as the app's loading screen shows it (emusuni_3ds_loading in citra_libretro/citra_libretro.cpp):
+// what it is doing now and how far. 1: a texture pack's PNG pictures read, done of total (total 0 while its folder
+// is still listed); 2: a mod's files walked, done (total 0: not known); 0: nothing. Written on the emulation thread,
+// read on the app's, ~30 times a second: atomics only.
+#pragma once
+
+#include <atomic>
+
+namespace EmuSuNi::Loading {
+
+inline std::atomic<int> phase{0};
+inline std::atomic<int> done{0};
+inline std::atomic<int> total{0};
+
+inline void Clear() {
+    phase.store(0, std::memory_order_relaxed);
+    done.store(0, std::memory_order_relaxed);
+    total.store(0, std::memory_order_relaxed);
+}
+
+// `what` begins (1 or 2), `of` items (0: not known yet); its count from 0.
+inline void Begin(int what, int of) {
+    done.store(0, std::memory_order_relaxed);
+    total.store(of, std::memory_order_relaxed);
+    phase.store(what, std::memory_order_relaxed);
+}
+
+// One more item done.
+inline void Step() {
+    done.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace EmuSuNi::Loading
+''')
+patch('src/citra_libretro/citra_libretro.cpp',
+      '#include "core/file_sys/emusuni_save_folder.h" // (01.78)\n',
+      '#include "core/file_sys/emusuni_save_folder.h" // (01.78)\n'
+      '#include "common/emusuni_loading.h" // (02.02)\n')
+patch('src/citra_libretro/citra_libretro.cpp', r'''
+#ifdef EMUSUNI_PORT
+static bool emusuni_load_game();
+''', r'''
+#ifdef EMUSUNI_PORT
+// EmuSuNi (02.02): the game's load as far as it has got, for the app's loading screen (common/emusuni_loading.h):
+// 0 nothing being done, 1 a texture pack's pictures read (*done of *total; *total 0 while its folder is listed), 2 a
+// mod's files walked (*done; *total 0). Any thread, no lock.
+extern "C" int emusuni_3ds_loading(int* done, int* total) {
+    const int phase = EmuSuNi::Loading::phase.load(std::memory_order_relaxed);
+    if (done != nullptr)
+        *done = phase != 0 ? EmuSuNi::Loading::done.load(std::memory_order_relaxed) : 0;
+    if (total != nullptr)
+        *total = phase != 0 ? EmuSuNi::Loading::total.load(std::memory_order_relaxed) : 0;
+    return phase;
+}
+
+static bool emusuni_load_game();
+''')
+patch('src/citra_libretro/citra_libretro.cpp', r'''
+    if (setjmp(rescue.env) != 0) {
+        EmuSuNi::Stall::End();
+        LOG_CRITICAL(Frontend, "EmuSuNi: loading the game stopped on a C++ exception ({})",
+''', r'''
+    if (setjmp(rescue.env) != 0) {
+        EmuSuNi::Stall::End();
+        EmuSuNi::Loading::Clear(); // (02.02) the load's progress: nothing being done
+        LOG_CRITICAL(Frontend, "EmuSuNi: loading the game stopped on a C++ exception ({})",
+''')
+patch('src/citra_libretro/citra_libretro.cpp', r'''
+    EmuSuNi::Stall::Begin("the game's load");
+    const bool loaded = emusuni_load_game();
+    EmuSuNi::Stall::End();
+''', r'''
+    EmuSuNi::Loading::Clear(); // (02.02) the load's progress from nothing, and nothing again at its end
+    EmuSuNi::Stall::Begin("the game's load");
+    const bool loaded = emusuni_load_game();
+    EmuSuNi::Stall::End();
+    EmuSuNi::Loading::Clear();
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp',
+      '#include "video_core/custom_textures/emusuni_custom_textures.h" // (01.42) 3ds-custom-textures\n',
+      '#include "video_core/custom_textures/emusuni_custom_textures.h" // (01.42) 3ds-custom-textures\n'
+      '#include "common/emusuni_loading.h" // (02.02) the load\'s progress\n#include <algorithm> // (02.02)\n')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
+    const auto textures = GetTextures(title_id);
+''', r'''
+    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
+    ::EmuSuNi::Loading::Begin(1, 0); // EmuSuNi (02.02): the pack's folder being listed (its count not known yet)
+    const auto textures = GetTextures(title_id);
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    custom_textures.reserve(textures.size());
+    for (const FileUtil::FSTEntry& file : textures) {
+        if (file.isDirectory) {
+            continue;
+        }
+''', r'''
+    // EmuSuNi (02.02): the pack's PNG pictures counted, then each one read counted, for the app's loading screen.
+    const auto emusuni_png = [](const FileUtil::FSTEntry& file) {
+        const std::string& name = file.virtualName;
+        if (file.isDirectory || name.size() < 4)
+            return false;
+        std::string end = name.substr(name.size() - 4);
+        for (char& c : end)
+            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        return end == ".png";
+    };
+    ::EmuSuNi::Loading::Begin(1, static_cast<int>(std::count_if(textures.begin(), textures.end(), emusuni_png)));
+    custom_textures.reserve(textures.size());
+    for (const FileUtil::FSTEntry& file : textures) {
+        if (file.isDirectory) {
+            continue;
+        }
+        if (emusuni_png(file)) {
+            ::EmuSuNi::Loading::Step();
+        }
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    textures_loaded = true;
+#ifdef EMUSUNI_PORT
+    LOG_INFO(Render,
+             "EmuSuNi: 3ds-custom-textures (01.42, a test)''', r'''
+    textures_loaded = true;
+    ::EmuSuNi::Loading::Clear(); // EmuSuNi (02.02): the pack read
+#ifdef EMUSUNI_PORT
+    LOG_INFO(Render,
+             "EmuSuNi: 3ds-custom-textures (01.42, a test)''')
+patch('src/core/file_sys/layered_fs.cpp',
+      '#include "core/file_sys/patch.h"\n',
+      '#include "core/file_sys/patch.h"\n#include "common/emusuni_loading.h" // EmuSuNi (02.02) the load\'s progress\n')
+patch('src/core/file_sys/layered_fs.cpp', r'''
+void LayeredFS::LoadRelocations() {
+    if (!FileUtil::Exists(patch_path)) {
+        return;
+    }
+''', r'''
+void LayeredFS::LoadRelocations() {
+    if (!FileUtil::Exists(patch_path)) {
+        return;
+    }
+    ::EmuSuNi::Loading::Begin(2, 0); // EmuSuNi (02.02): the mod's files walked, for the app's loading screen
+''')
+patch('src/core/file_sys/layered_fs.cpp', r'''
+                          const std::string& virtual_name) {
+            auto* parent = directory_path_map.at(directory.substr(patch_path.size() - 1));
+''', r'''
+                          const std::string& virtual_name) {
+            ::EmuSuNi::Loading::Step(); // EmuSuNi (02.02)
+            auto* parent = directory_path_map.at(directory.substr(patch_path.size() - 1));
+''')
+patch('src/core/file_sys/layered_fs.cpp', r'''
+    FileUtil::ForeachDirectoryEntry(nullptr, patch_path, callback);
+}
+
+void LayeredFS::LoadExtRelocations() {
+''', r'''
+    FileUtil::ForeachDirectoryEntry(nullptr, patch_path, callback);
+    ::EmuSuNi::Loading::Clear(); // EmuSuNi (02.02): the mod walked
+}
+
+void LayeredFS::LoadExtRelocations() {
+''')
+
+# --- 02.02 (2): the texture pack and the mods walked in retro_load_game, where the app's loading screen still draws
+# (Frontend: from context_reset on it holds one still picture - never drawing while the core may use the GPU). The
+# game's load itself stays in context_reset (the renderer first); before it, retro_load_game now lists the game's pack
+# and reads its PNG headers - kept, and FindCustomTextures takes them instead of reading them again - and walks its
+# mods' folders (LayeredFS walks them again in context_reset, from the system's caches then); emusuni_3ds_loading
+# reports both (common/emusuni_prescan.h). Files only, no GPU.
+# And a pack.json that isn't what Azahar expects (no "options", a value of another type, not JSON at all, a texture
+# key that isn't hexadecimal) no longer stops the game's start: upstream's json access threw (an exception the PS4
+# never catches: the load's rescue said "Azahar could not start the game") or std::stoull did; now what is missing or
+# wrong is left at its default, said in the log.
+addfile('src/common/emusuni_prescan.h', r'''// EmuSuNi (02.02, scripts/build-3ds-core.sh).
+// A game's texture pack and mods walked in retro_load_game, before the renderer (context_reset, where the game really
+// loads): there the app's loading screen still draws, and emusuni_3ds_loading reports the walk (common/
+// emusuni_loading.h). The pack's list and its PNG headers' sizes are kept for FindCustomTextures, which takes them
+// instead of reading them again; the mods' folders are only walked (LayeredFS walks them again in context_reset, its
+// metadata in the system's caches then). Files only, no GPU; on the emulation thread, retro_load_game then
+// context_reset.
+#pragma once
+
+#include <array>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include <fmt/format.h>
+#include "common/common_paths.h"
+#include "common/common_types.h"
+#include "common/emusuni_loading.h"
+#include "common/file_util.h"
+#include "common/logging/log.h"
+#ifdef EMUSUNI_PORT
+#include "common/emusuni_extras.h"
+#include "common/emusuni_mods.h"
+#endif
+
+namespace EmuSuNi::Prescan {
+
+struct Pack {
+    u64 title = 0;
+    bool ready = false;
+    std::vector<FileUtil::FSTEntry> files;                         // as CustomTexManager::GetTextures lists them
+    std::unordered_map<std::string, std::pair<u32, u32>> sizes;    // a PNG's path: its header's size (0 x 0: none)
+};
+inline Pack pack;
+
+// A PNG's size from its header (its 24 first bytes).
+inline bool PngSize(const std::string& path, u32& width, u32& height) {
+    FileUtil::IOFile file{path, "rb"};
+    std::array<u8, 24> head{};
+    if (!file.IsOpen() || file.ReadBytes(head.data(), head.size()) != head.size()) {
+        return false;
+    }
+    static constexpr std::array<u8, 8> signature{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (std::memcmp(head.data(), signature.data(), 8) != 0 || std::memcmp(head.data() + 12, "IHDR", 4) != 0) {
+        return false;
+    }
+    width = (u32{head[16]} << 24) | (u32{head[17]} << 16) | (u32{head[18]} << 8) | head[19];
+    height = (u32{head[20]} << 24) | (u32{head[21]} << 16) | (u32{head[22]} << 8) | head[23];
+    return true;
+}
+
+inline bool IsPng(const FileUtil::FSTEntry& file) {
+    const std::string& name = file.virtualName;
+    if (file.isDirectory || name.size() < 4)
+        return false;
+    std::string end = name.substr(name.size() - 4);
+    for (char& c : end)
+        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    return end == ".png";
+}
+
+// The pack of `title` listed and its PNG headers read (phase 1: N of M), kept for FindCustomTextures.
+inline void ListPack(u64 title) {
+    pack = Pack{};
+    const std::string path =
+        fmt::format("{}textures/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir), title);
+    if (!FileUtil::Exists(path)) {
+        return; // (FindCustomTextures makes the folder, as before)
+    }
+    Loading::Begin(1, 0);
+    FileUtil::FSTEntry dir;
+    FileUtil::ScanDirectoryTree(path, dir, 64);
+    FileUtil::GetAllFilesFromNestedEntries(dir, pack.files);
+    int pngs = 0;
+    for (const FileUtil::FSTEntry& file : pack.files)
+        pngs += IsPng(file) ? 1 : 0;
+    Loading::Begin(1, pngs);
+    for (const FileUtil::FSTEntry& file : pack.files) {
+        if (!IsPng(file))
+            continue;
+        u32 width = 0;
+        u32 height = 0;
+        PngSize(file.physicalName, width, height);
+        pack.sizes[file.physicalName] = {width, height};
+        Loading::Step();
+    }
+    pack.title = title;
+    pack.ready = true;
+    LOG_INFO(Render, "EmuSuNi: the texture pack listed before the renderer: {} files, {} PNG headers read (02.02)",
+             pack.files.size(), pngs);
+    Loading::Clear();
+}
+
+// A folder walked as LayeredFS walks a mod's (each entry: a directory's own walk, a file's size), phase 2.
+inline void Walk(const std::string& folder) {
+    if (!FileUtil::Exists(folder))
+        return;
+    const FileUtil::DirectoryEntryCallable callback = [&callback](u64*, const std::string& directory,
+                                                                  const std::string& name) {
+        Loading::Step();
+        if (FileUtil::IsDirectory(directory + name + DIR_SEP)) {
+            return FileUtil::ForeachDirectoryEntry(nullptr, directory + name + DIR_SEP, callback);
+        }
+        FileUtil::GetSize(directory + name);
+        return true;
+    };
+    FileUtil::ForeachDirectoryEntry(nullptr, folder, callback);
+}
+
+// The mods of `title` walked (its load/mods/<title ID>/ and the app's folders of single mods, 01.47).
+inline void WalkMods(u64 title) {
+#ifdef EMUSUNI_PORT
+    if (EmuSuNi::ModsOff())
+        return;
+#endif
+    std::vector<std::string> folders{
+        fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir), title)};
+#ifdef EMUSUNI_PORT
+    for (const std::string& folder : EmuSuNi::Extras::FoldersFor(title))
+        folders.push_back(folder);
+#endif
+    bool any = false;
+    for (const std::string& folder : folders)
+        any = any || FileUtil::Exists(folder + "romfs/") || FileUtil::Exists(folder + "romfs_ext/");
+    if (!any)
+        return;
+    Loading::Begin(2, 0);
+    for (const std::string& folder : folders) {
+        Walk(folder + "romfs/");
+        Walk(folder + "romfs_ext/");
+    }
+    LOG_INFO(Service_FS, "EmuSuNi: the mods walked before the renderer: {} entries (02.02)",
+             Loading::done.load(std::memory_order_relaxed));
+    Loading::Clear();
+}
+
+// retro_load_game: the pack (custom textures on) and the mods of the game whose program ID is `title`.
+inline void Run(u64 title, bool textures) {
+    if (title == 0)
+        return;
+    if (textures)
+        ListPack(title);
+    WalkMods(title);
+}
+
+// FindCustomTextures: the pack listed for `title` (moved out; false: none, list it as before).
+inline bool TakeList(u64 title, std::vector<FileUtil::FSTEntry>& files) {
+    if (!pack.ready || pack.title != title)
+        return false;
+    files = std::move(pack.files);
+    pack.files.clear();
+    return true;
+}
+
+// A PNG's size as its header said in retro_load_game (false: not read then, or no size: read it now).
+inline bool Kept(const std::string& path, u32& width, u32& height) {
+    if (!pack.ready)
+        return false;
+    const auto it = pack.sizes.find(path);
+    if (it == pack.sizes.end() || (it->second.first == 0 && it->second.second == 0))
+        return false;
+    width = it->second.first;
+    height = it->second.second;
+    return true;
+}
+
+// FindCustomTextures' end: what was kept let go.
+inline void Forget() {
+    pack = Pack{};
+}
+
+} // namespace EmuSuNi::Prescan
+''')
+patch('src/citra_libretro/citra_libretro.cpp',
+      '#include "common/emusuni_loading.h" // (02.02)\n',
+      '#include "common/emusuni_loading.h" // (02.02)\n#include "common/emusuni_prescan.h" // (02.02)\n')
+patch('src/citra_libretro/citra_libretro.cpp', r'''
+        loader->ReadProgramId(emusuni_title);
+        EmuSuNi::JitSetTitle(emusuni_title);
+#endif
+''', r'''
+        loader->ReadProgramId(emusuni_title);
+        EmuSuNi::JitSetTitle(emusuni_title);
+        // (02.02) Its texture pack listed and its mods walked here, before the renderer (the game loads in
+        // context_reset): the app's loading screen still draws now (emusuni_3ds_loading). Files only.
+        EmuSuNi::Prescan::Run(emusuni_title, Settings::values.custom_textures.GetValue());
+#endif
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp',
+      '#include "common/emusuni_loading.h" // (02.02) the load\'s progress\n',
+      '#include "common/emusuni_loading.h" // (02.02) the load\'s progress\n'
+      '#include "common/emusuni_prescan.h" // (02.02) the pack listed in retro_load_game\n')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    ::EmuSuNi::Loading::Begin(1, 0); // EmuSuNi (02.02): the pack's folder being listed (its count not known yet)
+    const auto textures = GetTextures(title_id);
+''', r'''
+    ::EmuSuNi::Loading::Begin(1, 0); // EmuSuNi (02.02): the pack's folder being listed (its count not known yet)
+    // EmuSuNi (02.02): the list made in retro_load_game, if any (common/emusuni_prescan.h); else listed now.
+    std::vector<FileUtil::FSTEntry> textures;
+    if (!::EmuSuNi::Prescan::TakeList(title_id, textures)) {
+        textures = GetTextures(title_id);
+    }
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp',
+      'EmuSuNiPngSize(texture->path, emusuni_w, emusuni_h) &&',
+      '(::EmuSuNi::Prescan::Kept(file.physicalName, emusuni_w, emusuni_h) ||\n'
+      '         EmuSuNiPngSize(texture->path, emusuni_w, emusuni_h)) &&')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    ::EmuSuNi::Loading::Clear(); // EmuSuNi (02.02): the pack read
+''', r'''
+    ::EmuSuNi::Loading::Clear(); // EmuSuNi (02.02): the pack read
+    ::EmuSuNi::Prescan::Forget();
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+    nlohmann::json json = nlohmann::json::parse(config, nullptr, false, true);
+
+    const auto& options = json["options"];
+    skip_mipmap = options["skip_mipmap"].get<bool>();
+    flip_png_files = options["flip_png_files"].get<bool>();
+    use_new_hash = options["use_new_hash"].get<bool>();
+
+    if (options_only) {
+        return true;
+    }
+
+    const auto& textures = json["textures"];
+    for (const auto& material : textures.items()) {
+        std::size_t idx{};
+        const u64 hash = std::stoull(material.key(), &idx, 16);
+        if (!idx) {
+            LOG_ERROR(Render, "Key {} is invalid, skipping", material.key());
+            continue;
+        }
+''', r'''
+    nlohmann::json json = nlohmann::json::parse(config, nullptr, false, true);
+
+    // EmuSuNi (02.02): a pack.json that isn't what is expected - not JSON, no "options", a value of another type, a
+    // key that isn't hexadecimal - left at the defaults, said in the log: upstream's access threw (on the PS4 an
+    // exception ends the game's load, "Azahar could not start the game").
+    if (!json.is_object()) {
+        LOG_WARNING(Render, "EmuSuNi: {} isn't a JSON object: the pack's defaults (02.02)", config_path);
+        return false;
+    }
+    const auto emusuni_options = json.find("options");
+    if (emusuni_options == json.end() || !emusuni_options->is_object()) {
+        LOG_WARNING(Render, "EmuSuNi: {} has no \"options\": the pack's defaults (02.02)", config_path);
+        return false;
+    }
+    const auto emusuni_flag = [&](const char* name, bool& value) {
+        const auto it = emusuni_options->find(name);
+        if (it != emusuni_options->end() && it->is_boolean()) {
+            value = it->get<bool>();
+        } else {
+            LOG_WARNING(Render, "EmuSuNi: {}'s options.{} isn't true or false: {} (02.02)", config_path, name,
+                        value);
+        }
+    };
+    emusuni_flag("skip_mipmap", skip_mipmap);
+    emusuni_flag("flip_png_files", flip_png_files);
+    emusuni_flag("use_new_hash", use_new_hash);
+
+    if (options_only) {
+        return true;
+    }
+
+    const auto emusuni_textures = json.find("textures");
+    if (emusuni_textures == json.end() || !emusuni_textures->is_object()) {
+        return true; // (none mapped by name: each file's name says its texture)
+    }
+    for (const auto& material : emusuni_textures->items()) {
+        const std::string& emusuni_key = material.key();
+        // (its digits as std::stoull read them: an optional 0x, then at most 16)
+        const std::size_t emusuni_from =
+            emusuni_key.size() > 2 && emusuni_key[0] == '0' && (emusuni_key[1] == 'x' || emusuni_key[1] == 'X') ? 2 : 0;
+        std::size_t idx = emusuni_from;
+        u64 hash = 0;
+        for (; idx < emusuni_key.size() && idx < emusuni_from + 16; idx++) {
+            const char c = emusuni_key[idx];
+            const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                              : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (digit < 0)
+                break;
+            hash = (hash << 4) | static_cast<u64>(digit);
+        }
+        if (idx == emusuni_from) {
+            LOG_ERROR(Render, "Key {} is invalid, skipping", material.key());
+            continue;
+        }
+''')
+patch('src/video_core/custom_textures/custom_tex_manager.cpp', r'''
+        } else if (value.is_array()) {
+            const auto files = value.get<std::vector<std::string>>();
+            for (const std::string& file : files) {
+                parse(file);
+            }
+        } else {
+''', r'''
+        } else if (value.is_array()) {
+            for (const auto& emusuni_file : value) { // EmuSuNi (02.02): its names only (no get<vector>: it throws)
+                if (emusuni_file.is_string()) {
+                    parse(emusuni_file.get<std::string>());
+                }
+            }
+        } else {
+''')
 # --- The performance specialist's JIT improvements (scripts/3ds-jit-patches.py, their own file), after every patch
 # above: the same patch() and addfile(), on the files as patched so far; no file, nothing. The sections of this
 # script go above this block, so that theirs always come last.
@@ -24794,6 +25341,9 @@ HANDOVER_GLOBALS="emusuni_3ds_image_serial emusuni_3ds_wait_image emusuni_3ds_im
 # (01.16) And how long the picture has been black since the game's start (video_core/renderer_vulkan/
 # renderer_vulkan.cpp, 3ds-black-watch), for the app's reset by itself.
 HANDOVER_GLOBALS="$HANDOVER_GLOBALS emusuni_3ds_black_ms"
+# (02.02) And the game's load as far as it has got, for the app's loading screen: emusuni_3ds_loading
+# (citra_libretro/citra_libretro.cpp; src/Emulator.cpp defines it weakly).
+HANDOVER_GLOBALS="$HANDOVER_GLOBALS emusuni_3ds_loading"
 # (01.09) And the CIA installer's five, for the app's menus (citra_libretro/emusuni_cia.h; src/ThreeDsCia.cpp
 # declares them, weakly defined there until this object brings them); (01.47) and what the core does of the
 # app's switches for a game's extras, emusuni_3ds_extras_caps (weak in the app too).

@@ -111,4 +111,9 @@ extern const CoreApi VITA3K;
 // with-mugen). Its Go runtime starts before its first game (src/MugenGo.h).
 extern const CoreApi IKEMEN;
 #endif
+#ifdef EMUSUNI_GAMECUBE
+// The Nintendo GameCube (experimental): Dolphin, libretro/dolphin's core (scripts/build-gamecube-core.sh; builds with
+// EMUSUNI_GAMECUBE, with-gamecube).
+extern const CoreApi DOLPHIN;
+#endif
 }  // namespace Cores

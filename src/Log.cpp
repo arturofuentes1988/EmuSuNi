@@ -28,6 +28,20 @@ extern "C" __attribute__((weak)) int ps4rt_thread_counts(char* text, size_t size
 extern "C" __attribute__((weak)) int ps4rt_thread_defaults(size_t* stack, size_t* guard);
 extern "C" __attribute__((weak)) unsigned ps4rt_threads_made(void);
 extern "C" __attribute__((weak)) void ps4_trace_sync(void);  // port/ps4_crashlog.cpp
+// (01.97) port/ps4_runtime.cpp: the heap's overflow given back at a game's end; heap-trace (who holds what a game
+// left in the heap).
+extern "C" __attribute__((weak)) int ps4rt_heap_overflow_release(char* text, size_t size);
+extern "C" __attribute__((weak)) int ps4rt_heap_trace_game(size_t min_bytes);
+extern "C" __attribute__((weak)) void ps4rt_heap_trace_report(int settled, void (*line)(const char*));
+#ifdef __ORBIS__
+// (01.97) The direct memory (the GPU's pool: Mesa's buffers, the 3DS's and the PS Vita's RAM, the heap's overflow) -
+// names of our own, as ThreeDsTextures.cpp's (OpenOrbis' libkernel.h declares the first with plain numbers for its
+// pointers) - and Mesa's count of its buffers (its PS4 winsys, ac_ps4_drm.c).
+extern "C" int32_t emusuni_log_direct_available(off_t start, off_t end, size_t align, off_t* phys, size_t* size)
+    __asm__("sceKernelAvailableDirectMemorySize");
+extern "C" size_t emusuni_log_direct_size(void) __asm__("sceKernelGetDirectMemorySize");
+extern "C" void ac_ps4_get_stats(uint64_t* submitted, uint64_t* completed, uint64_t* bo_bytes, uint64_t* bo_count);
+#endif
 
 namespace
 {
@@ -67,6 +81,91 @@ size_t ReadFlexible()
     }
   }
   return flexible;
+}
+
+// (01.97) The direct memory free now - all of it, its largest piece and how many pieces it is in (a block can only
+// be taken from one piece: the 3DS's RAM is 256 MiB in one, the heap's overflow 512) - and the GPU's buffers Mesa
+// holds. The system only tells the largest free piece of a range: the range is split around each answer. `more`: over
+// 64 pieces, the rest not counted. Not known off the PS4 (the PC's tests).
+struct DirectMemory
+{
+  bool known = false;
+  size_t free = 0, largest = 0;
+  int pieces = 0;
+  bool more = false;
+  uint64_t gpu = 0, gpu_buffers = 0;
+};
+
+DirectMemory ReadDirect()
+{
+  DirectMemory direct;
+#ifdef __ORBIS__
+  struct Range
+  {
+    off_t from, to;
+  };
+  Range todo[40];
+  int count = 0, asked = 0;
+  todo[count++] = {0, static_cast<off_t>(emusuni_log_direct_size())};
+  while (count > 0)
+  {
+    const Range range = todo[--count];
+    if (range.to <= range.from)
+      continue;
+    if (asked++ >= 160 || direct.pieces >= 64)
+    {
+      direct.more = true;
+      break;
+    }
+    off_t at = 0;
+    size_t size = 0;
+    if (emusuni_log_direct_available(range.from, range.to, 16384, &at, &size) != 0 || size == 0)
+      continue;
+    // (Kept inside the range asked about, whatever the answer.)
+    const off_t from = std::max(at, range.from), to = std::min(at + static_cast<off_t>(size), range.to);
+    if (to <= from)
+      continue;
+    direct.known = true;
+    direct.free += static_cast<size_t>(to - from);
+    direct.largest = std::max(direct.largest, static_cast<size_t>(to - from));
+    direct.pieces++;
+    if (count + 2 > static_cast<int>(sizeof(todo) / sizeof(todo[0])))
+    {
+      direct.more = true;
+      continue;
+    }
+    todo[count++] = {range.from, from};
+    todo[count++] = {to, range.to};
+  }
+  uint64_t submitted = 0, completed = 0;
+  ac_ps4_get_stats(&submitted, &completed, &direct.gpu, &direct.gpu_buffers);
+#endif
+  return direct;
+}
+
+// A game's start, for LogMemorySession's "the game left" line.
+std::atomic<size_t> s_session_heap{0}, s_session_direct{0}, s_session_direct_largest{0};
+std::atomic<uint64_t> s_session_gpu{0};
+
+// (01.97) heap-trace's switch: the file /data/EmuSuNi/heap-trace. No file: 0 (off). Empty: blocks of 4 KiB or more;
+// a number in it (256 or more): blocks of that many bytes or more.
+size_t HeapTraceMin()
+{
+  const char* const path = "/data/EmuSuNi/heap-trace";
+  struct stat st;
+  if (stat(path, &st) != 0)
+    return 0;
+  size_t bytes = 4096;
+  if (FILE* file = std::fopen(path, "rb"))
+  {
+    char text[32] = {};
+    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+    std::fclose(file);
+    const long value = got > 0 ? std::atol(text) : 0;
+    if (value >= 256)
+      bytes = static_cast<size_t>(value);
+  }
+  return bytes;
 }
 }  // namespace
 
@@ -138,8 +237,17 @@ void LogMemory(const char* where)
     if (ps4rt_thread_counts(counts, sizeof(counts)) > 0)
       snprintf(threads, sizeof(threads), "; %s", counts);
   }
-  LogF("memory (%s): internal %zu KiB free, flexible %zu MiB free (%zu KiB)%s%s", where, internal / 1024,
-       flexible / MIB, flexible / 1024, heap, threads);
+  // ((01.97) The direct memory free - all of it and its largest piece - and the GPU's buffers: whether a game gave
+  // back what it took of them, which the flexible memory and the heap don't tell.)
+  char direct_text[160] = "";
+  const DirectMemory direct = ReadDirect();
+  if (direct.known)
+    snprintf(direct_text, sizeof(direct_text),
+             "; direct memory %zu MiB free in %d%s pieces (the largest %zu); GPU buffers %llu MiB (%llu)",
+             direct.free / MIB, direct.pieces, direct.more ? "+" : "", direct.largest / MIB,
+             static_cast<unsigned long long>(direct.gpu / MIB), static_cast<unsigned long long>(direct.gpu_buffers));
+  LogF("memory (%s): internal %zu KiB free, flexible %zu MiB free (%zu KiB)%s%s%s", where, internal / 1024,
+       flexible / MIB, flexible / 1024, heap, direct_text, threads);
 }
 
 void LogThreadDefaults()
@@ -183,6 +291,27 @@ void MemorySessionStart()
   s_session_before = flexible;
   s_session_low = flexible;
   s_session_threads = ps4rt_threads_made ? ps4rt_threads_made() : 0;
+  // ((01.97) The heap, the direct memory and the GPU's buffers before the game: LogMemorySession's "the game left".)
+  size_t in_use = 0, most = 0, size = 0;
+  if (ps4rt_heap_usage)
+    ps4rt_heap_usage(&in_use, &most, &size);
+  s_session_heap = in_use;
+  const DirectMemory direct = ReadDirect();
+  s_session_direct = direct.free;
+  s_session_direct_largest = direct.largest;
+  s_session_gpu = direct.gpu;
+  // ((01.97) heap-trace, with the file /data/EmuSuNi/heap-trace: what of the game before is held still, now that its
+  // late frees are done; then this game's blocks noted from here on.)
+  if (ps4rt_heap_trace_report)
+    ps4rt_heap_trace_report(1, emusuni_log_line);
+  if (ps4rt_heap_trace_game)
+  {
+    const size_t trace = HeapTraceMin();
+    if (ps4rt_heap_trace_game(trace))
+      LogF("heap-trace: on for this game (the file /data/EmuSuNi/heap-trace): the heap's blocks of %zu bytes or more "
+           "noted with the code that asked for them",
+           trace);
+  }
   s_session = true;
 }
 
@@ -199,6 +328,41 @@ void LogMemorySession()
     snprintf(threads, sizeof(threads), "; %u threads started", ps4rt_threads_made() - s_session_threads.load());
   LogF("memory: the game took %zu MiB of flexible memory (%zu MiB free before it, %zu at the lowest, %zu now)%s",
        before > low ? before - low : 0, before, low, now / MIB, threads);
+  // (01.97) The heap's overflow - 512 MiB of direct memory, made when a heavy game filled the main heap - goes back
+  // to the system when the game left nothing in it (port/ps4_runtime.cpp); until 01.96 it stayed until the app
+  // closed. The file /data/EmuSuNi/heap-release-off leaves it as it was.
+  if (ps4rt_heap_overflow_release)
+  {
+    struct stat keep;
+    char text[160] = "";
+    if (stat("/data/EmuSuNi/heap-release-off", &keep) == 0)
+      LogLine("memory: the heap's overflow: left as it is (the file /data/EmuSuNi/heap-release-off)");
+    else if (ps4rt_heap_overflow_release(text, sizeof(text)) != 0)
+      LogF("memory: the heap's overflow: %s", text);
+  }
+  // (01.97) What the game left: the heap's use, the direct memory free and the GPU's buffers against the readings
+  // of its start (the menu's covers are forgotten while a game runs: a few MiB less of the heap and of the GPU's
+  // buffers here than in the menu).
+  size_t in_use = 0, most = 0, size = 0;
+  if (ps4rt_heap_usage)
+    ps4rt_heap_usage(&in_use, &most, &size);
+  const DirectMemory direct = ReadDirect();
+  const auto mib = [](size_t bytes) { return static_cast<long long>(bytes / MIB); };
+  char direct_text[224] = "";
+  if (direct.known)
+    snprintf(direct_text, sizeof(direct_text),
+             "; direct memory %+lld MiB free (%lld before it, %lld now; its largest piece %lld, now %lld); GPU buffers "
+             "%+lld MiB (%lld before it, %lld now)",
+             mib(direct.free) - mib(s_session_direct.load()), mib(s_session_direct.load()), mib(direct.free),
+             mib(s_session_direct_largest.load()), mib(direct.largest),
+             mib(static_cast<size_t>(direct.gpu)) - mib(static_cast<size_t>(s_session_gpu.load())),
+             mib(static_cast<size_t>(s_session_gpu.load())), mib(static_cast<size_t>(direct.gpu)));
+  if (ps4rt_heap_usage || direct.known)
+    LogF("memory: the game left: heap %+lld MiB in use (%lld before it, %lld now)%s",
+         mib(in_use) - mib(s_session_heap.load()), mib(s_session_heap.load()), mib(in_use), direct_text);
+  // (01.97) heap-trace: who holds what the game was given and didn't free.
+  if (ps4rt_heap_trace_report)
+    ps4rt_heap_trace_report(0, emusuni_log_line);
 }
 
 std::string ReadTextFile(const std::string& path)

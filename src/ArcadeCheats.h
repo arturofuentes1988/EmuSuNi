@@ -14,6 +14,12 @@
 // The cheat files of github.com/finalburnneo/FBNeo-cheats: the game's own, downloaded when the player asks
 // (CheatDownload's RunArcade) as <set>.ini.new, put in place here before the game's next start (the core reads its
 // cheats at the start: a file changed under a running game would number them differently).
+// ((02.04, Lei with the 00.25: «guardar los trucos de Arcade en el USB») A FinalBurn Neo .ini of the player's own the
+// same (Import Cheats: src/Cheats.h). Kept where the player's data is (KeptDir): with Keep My Data on the USB Drive the
+// drive's system/fbneo/cheats - until 02.04 the PS4's whenever the drive's system folder had no Arcade BIOS
+// (Portable::SystemDir) -, copied into the core's folder at the start when it isn't the same (Begin); the files of the
+// PS4's folder still read by the core as before. One downloaded or imported while the game runs comes back in the game
+// at once: it starts again from its state (src/Emulator.cpp, NewFile).
 
 #pragma once
 
@@ -26,6 +32,7 @@
 #include <vector>
 
 #include "Log.h"
+#include "Portable.h"
 
 namespace ArcadeCheats
 {
@@ -57,6 +64,14 @@ inline Data& Get()
   return data;
 }
 inline constexpr const char* PREFIX = "fbneo-cheat-";
+
+// The set's name as the core's driver has it: in lower case.
+inline std::string SetName(std::string set)
+{
+  std::transform(set.begin(), set.end(), set.begin(),
+                 [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
+  return set;
+}
 
 // "0 - Disabled" -> 0; not of that form: -1.
 inline int ValueIndex(const std::string& value)
@@ -96,9 +111,26 @@ inline void Save(Data& d)
 }
 }  // namespace detail
 
-// Before the game loads: its choices read (none online), a cheat file downloaded for it put in place
-// (cheats_dir/<set>.ini.new -> <set>.ini).
-inline void Begin(const std::string& choices_path, bool online, const std::string& cheats_dir, const std::string& set)
+// ((02.04) Where the cheat files are kept: the USB drive's with portable data (with the player's data), else the
+// core's own folder (core_dir: system/fbneo/cheats as Portable::SystemDir gives it).)
+inline std::string KeptDir(const std::string& core_dir)
+{
+  const std::string folder = Portable::Active() ? Portable::DataFolder() : std::string();
+  return folder.empty() ? core_dir : folder + "/system/fbneo/cheats";
+}
+
+// ((02.04) A cheat file for the game downloaded or imported, not in place yet (it is as the game starts).)
+inline bool NewFile(const std::string& kept_dir, const std::string& core_dir, const std::string& set)
+{
+  const std::string name = detail::SetName(set);
+  return !name.empty() && (FileExists(kept_dir + "/" + name + ".ini.new") || FileExists(core_dir + "/" + name + ".ini.new"));
+}
+
+// Before the game loads: its choices read (none online), a cheat file downloaded or imported for it put in place
+// (cheats_dir/<set>.ini.new -> <set>.ini; (02.04) the one before kept as <set>.ini.bak), and ((02.04) kept apart from
+// the core's folder - core_dir: the USB drive's - the game's files copied into the core's when they differ).
+inline void Begin(const std::string& choices_path, bool online, const std::string& cheats_dir, const std::string& set,
+                  const std::string& core_dir = {})
 {
   detail::Data& d = detail::Get();
   std::lock_guard lock(d.mutex);
@@ -110,16 +142,38 @@ inline void Begin(const std::string& choices_path, bool online, const std::strin
   d.given = 0;
   if (!set.empty())
   {
-    // (The set's name as the core's driver has it: in lower case.)
-    std::string name = set;
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
-    const std::string file = cheats_dir + "/" + name + ".ini";
-    if (FileExists(file + ".new"))
+    const std::string name = detail::SetName(set);
+    for (const std::string& dir : {cheats_dir, core_dir})
     {
-      std::remove(file.c_str());
+      const std::string file = dir + "/" + name + ".ini";
+      if (dir.empty() || !FileExists(file + ".new"))
+        continue;
+      if (FileExists(file))
+      {
+        std::remove((file + ".bak").c_str());
+        std::rename(file.c_str(), (file + ".bak").c_str());
+      }
       const bool moved = std::rename((file + ".new").c_str(), file.c_str()) == 0;
-      LogF("arcade: cheats: the downloaded %s.ini %s", name.c_str(), moved ? "put in place" : "couldn't be put in place");
+      LogF("arcade: cheats: the new %s.ini %s (%s)", name.c_str(), moved ? "put in place" : "couldn't be put in place",
+           dir.c_str());
+    }
+    if (!core_dir.empty() && core_dir != cheats_dir)
+    {
+      for (const char* ext : {".ini", ".dat"})
+      {
+        const std::string from = cheats_dir + "/" + name + ext, to = core_dir + "/" + name + ext;
+        const std::string text = FileExists(from) ? ReadTextFile(from) : std::string();
+        if (text.empty() || text == ReadTextFile(to))
+          continue;
+        MakeDirs(core_dir);
+        if (FileExists(to))  // (the PS4's own one kept as .bak)
+        {
+          std::remove((to + ".bak").c_str());
+          std::rename(to.c_str(), (to + ".bak").c_str());
+        }
+        LogF("arcade: cheats: %s%s from the USB drive %s", name.c_str(), ext,
+             WriteTextFile(to, text) ? "copied into the core's folder" : "couldn't be copied into the core's folder");
+      }
     }
   }
   if (online)

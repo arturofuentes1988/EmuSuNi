@@ -140,7 +140,7 @@ enum
    * instruction's block again with a call in its place for good - every later use of that instruction, a
    * copy routine's store say, then costs a call. */
   EMUSUNI_VITA_KEEPFASTMEM,
-  /* "nativelib" and "fastcalls" (17-11): the firmware library's long routines (memcpy, memmove, memset, strlen)
+  /* "nativelib" and "fastcalls" (17-11), ON since 00.26 (OFF before, until the console had run them): the firmware library's long routines (memcpy, memmove, memset, strlen)
    * done by the PS4 itself, and the system's simplest calls answered without leaving the recompiler -
    * port/ps4_vita_native.cpp says how, and how one of them is left out by its name. */
   EMUSUNI_VITA_NATIVELIB,
@@ -253,11 +253,11 @@ enum
    * passes for untouched, a waiting thread is lost and the game's loading never ends. OFF, they are one
    * instruction of the PS4's like the 8, 16 and 32-bit ones. Nothing without "fastatomics". */
   EMUSUNI_VITA_MONITOR64,
-  /* "lwfast" (after 01.73, the performance specialist's; port/ps4_vita_lwfast.cpp), OFF: a lightweight mutex's
+  /* "lwfast" (after 01.73, the performance specialist's; port/ps4_vita_lwfast.cpp), ON since 00.26 (OFF before, until the console had run it): a lightweight mutex's
    * lock, try and unlock are answered inside the recompiler's call for them when nothing has to wait - the
    * same calls on the emulator's mutex as the ordinary way makes, without the stop and the start of the
    * recompiled code around them (Street Fighter X Tekken's job threads make 1.1 million of them every 10 s in
-   * a fight). A lock that would wait goes the ordinary way. OFF until the console has tried it. */
+   * a fight). A lock that would wait goes the ordinary way. OFF is the ordinary way for every lock. */
   EMUSUNI_VITA_LWFAST,
   /* "queuelimits" (after 01.74), ON (OFF for MotorStorm RC, PCSC00014): the queue of images waiting to be shown
    * is as long as the game asks for (16 at most), and a hand-over waits for room in it before it marks its
@@ -283,20 +283,20 @@ enum
   /* "intclamp", ON: a number made an integer of 8 or 16 bits is first held inside what the type can hold; out of
    * it the conversion is whatever the GPU does. OFF, as upstream. */
   EMUSUNI_VITA_INTCLAMP,
-  /* "fastgxm" (after 01.76), OFF: the graphics library's setters (27 of them: a number for a shader, a state of
+  /* "fastgxm" (after 01.76), ON since 00.26 (OFF before, until the console had run it): the graphics library's setters (27 of them: a number for a shader, a state of
    * the next draw, a texture's filter - port/ps4_vita_native.cpp has the list) are answered inside the
    * recompiler's call for them, as the "fastcalls" are, without the stop and the start of the recompiled code
    * around each (1.1 microseconds on the PS4). For God of War's "Render" thread: 3.1 million calls every 10 s
-   * on the console, two in three of them these on the bench. OFF until the console has tried it (the file
-   * vita-fastgxm-on). */
+   * on the console, two in three of them these on the bench. The file vita-fastgxm-off turns it
+   * off. */
   EMUSUNI_VITA_FASTGXM,
-  /* "ngsresample" (after 01.76, the performance specialist's; port/ps4_vita_ngsresample.cpp), OFF: the voices of
+  /* "ngsresample" (after 01.76, the performance specialist's; port/ps4_vita_ngsresample.cpp), ON since 00.26 (OFF before, until the console had run it): the voices of
    * a game's sound that are not at 48 kHz go through a resampler of the port's own - 16 products a sample, its
    * tables made once, a voice going on from where it was when its pitch changes - instead of FFmpeg's, which
    * Vita3K makes anew (a table of 32 thousand coefficients) at every change of a voice's pitch: an engine's
    * sound, every update. MotorStorm RC's "NGSynth Update Thread" was 79-88% of a core on the console for that.
-   * The sound is not the same to the last bit (a little less of the highest notes): OFF until it was heard on
-   * the console (the file vita-ngsresample-on). */
+   * The sound is not the same to the last bit (a little less of the highest notes); heard on the console
+   * before 00.26. The file vita-ngsresample-off turns it off. */
   EMUSUNI_VITA_NGSRESAMPLE,
   /* "res2x" (after 01.76): the picture is made at twice the PS Vita's size each way (1920x1088) whatever the
    * frontend's option for it says - Vita3K's own "internal resolution multiplier". More work for the GPU only:
@@ -308,12 +308,12 @@ enum
    * LittleBigPlanet then closes its socket and waits for ever at "Connecting to LittleBigPlanet PS Vita Online".
    * With it that game goes on to its introduction (the bench); nothing leaves or reaches the console either way. */
   EMUSUNI_VITA_NETBIND,
-  /* "fastids" (after 01.76, the performance specialist's; port/ps4_vita_fastids.cpp), OFF: the two calls a
+  /* "fastids" (after 01.76, the performance specialist's; port/ps4_vita_fastids.cpp), ON since 00.26 (OFF before, until the console had run it): the two calls a
    * thread makes to know itself - its id, the address of its own block of data (TLS) - are answered at once
    * from what the recompiler has of the thread, where "fastcalls" still went through Vita3K's own answer (a
    * lock and a look in a map each time). On a PS Vita they are no calls of the system at all. Uncharted's main
-   * thread makes 2.4 million of them every 10 s on the console (01.75): about a tenth of that thread. OFF until
-   * the console has tried it (the file vita-fastids-on). */
+   * thread makes 2.4 million of them every 10 s on the console (01.75): about a tenth of that thread. The file
+   * vita-fastids-off turns it off. */
   EMUSUNI_VITA_FASTIDS,
   /* "msgauto" (01.78), OFF: the system's message dialog answers itself. A PS Vita draws the message over the
    * game and waits for a button; this core draws no dialog, so a game that opens one waits for ever. OFF until
@@ -363,7 +363,8 @@ enum
    * vita-movpclr-on). */
   EMUSUNI_VITA_MOVPCLR,
   /* The five below (after 01.80) are the performance specialist's delivery for 01.82 (its note
-   * vita-0182-rendimiento.md), all OFF until the console has tried each; the first three are read once a start
+   * vita-0182-rendimiento.md): "nzcvword", "vfp64", "gamefn" and "gxmring" ON since 00.26 (OFF before, until the
+   * console had run them), "gxmringcount" OFF; the first three are read once a start
    * of the app. "nzcvword": the recompiler writes the guest's N, Z (and C) flags as the whole flags word, not one
    * byte of it, so that the condition read right after (which reads the word) is not held up by the store
    * (Uncharted's hot blocks: the flags from 25-29% of their samples to 11-12% on the bench). */
@@ -379,9 +380,9 @@ enum
    * for the threads that make and free them (on the bench sceGxmDrawPrecomputed -15% in the main thread). */
   EMUSUNI_VITA_GXMRING,
   /* "gxmringcount": the commands as ever, counted - the log's "vita: gxmring:" line says how many came with new
-   * (the game's ring used up): to try on the console before "gxmring". */
+   * (the game's ring used up): only with "gxmring" OFF (its file vita-gxmring-off too). */
   EMUSUNI_VITA_GXMRINGCOUNT,
-  /* "gxmpacket" (port/ps4_vita_gxmpacket.cpp; after 01.82, the Vita specialist's): a draw's commands to the renderer
+  /* "gxmpacket" (port/ps4_vita_gxmpacket.cpp; after 01.82, the Vita specialist's), ON since 00.26 (OFF before, until the console had run it): a draw's commands to the renderer
    * (uniform buffers, programs, textures, vertex streams, the draw) as the same records, in the same order, in one
    * packet of a ring of the emulator's own - one command a draw, not 8-15; the draw's highest index found in the
    * renderer, not by a pass over all its indices in the game's thread; and the commands' frees given back every 64
@@ -414,12 +415,12 @@ enum
    * port/ps4_vita_stubcall.cpp's kMoreGxm - answered inside the recompiler: in Street Fighter X Tekken's fight
    * ~100 thousand calls every 10 s on the bench went to the thread's loop for three of them. */
   EMUSUNI_VITA_STUBGXM,
-  /* "sixcores" (20-11, for 01.84), OFF: every thread of the core's - the game's, the renderer's, the pipeline
+  /* "sixcores" (20-11, for 01.84), ON since 00.26 (OFF before, until the console had run it): every thread of the core's - the game's, the renderer's, the pipeline
    * compilers' - on the PS4's cores 0-5 (0x3f), never the seventh, which the system shares; each sets it itself as it
    * starts (port/ps4_vita_place.cpp; "vitaplace" keeps to those six too). HENkaku-PS4 starts all its threads so; ours
    * floated on all seven (the log's "cores 0x7f"), Uncharted's main thread and renderer each near a whole core. */
   EMUSUNI_VITA_SIXCORES,
-  /* "texbatch" (20-11, for 01.84), OFF: a texture the cache checks by hashing its bytes is hashed once a command list,
+  /* "texbatch" (20-11, for 01.84), ON since 00.26 (OFF before, until the console had run it): a texture the cache checks by hashing its bytes is hashed once a command list,
    * not again at each later bind of it in the same list (the list's draws read the textures as they are when the
    * renderer gets to it). HENkaku-PS4 hashes so ("once a batch": God of War II hashed 11,800 times a second). Not
    * with "texsync" ON, which asks for a look at every draw. The line "vita: renderer:" says the textures hashed. */
@@ -429,22 +430,26 @@ enum
    * they are). HENkaku-PS4 copies "only the vertex range the draw uses". Instanced streams, the ordered
    * (primitive by primitive) path and memory mapping as before. The line "vita: renderer:" says the vertex bytes
    * copied and those below the lowest vertex (near 0 with the switch). */
+  /* (01.99) ON for Gravity Rush (its serials and demos), OFF for the rest: it copied its streams from vertex 0 though
+   * it draws from far above - up to 32 GB every 10 s on the console, 93% of it below the draws' lowest vertices, ~100
+   * MB a picture: the 64 MiB vertex ring went round within one picture (01.98: its scenery in huge stretched polygons
+   * for seconds; the owner's console fine with it, 01.98). A file turns it ON or OFF for any game. */
   EMUSUNI_VITA_VERTEXRANGE,
-  /* "texviewport" (20-11, for 01.84), OFF: the app makes the Vulkan device itself (Granite, which enables every
+  /* "texviewport" (20-11, for 01.84), ON since 00.26 (OFF before, until the console had run it): the app makes the Vulkan device itself (Granite, which enables every
    * feature the GPU offers), so the core took none of the optional ones - with no "standard layout" of uniform buffers,
    * no texture viewports, and every part of a painted surface a texture reads was copied for it. With the switch the
    * standard layout is taken when the GPU offers it, and texture viewports with it: such a part is sampled in place.
    * Uncharted's first chapter on the bench: 12 surface copies a picture, 70% of them parts of the surface being drawn
    * on; HENkaku-PS4, which makes its own device, 2. Read when the renderer starts (the app's start of the core). */
   EMUSUNI_VITA_TEXVIEWPORT,
-  /* "submitthread" (20-11, for 01.85), OFF: the core's submissions to the GPU made on a thread of their own, in their
+  /* "submitthread" (20-11, for 01.85), ON since 00.26 (OFF before, until the console had run it): the core's submissions to the GPU made on a thread of their own, in their
    * order; the renderer only queues them. The PS4's GPU driver (DolphinPS4's RADV winsys) makes two kernel calls for
    * each on the thread that submits, sceGnmSubmitCommandBuffers (~0.4 ms) and sceGnmSubmitDone, here under the
    * frontend's queue lock: 01.84's Uncharted waited 0.58 ms a submission, 14 a picture. HENkaku-PS4 (Crema's winsys
    * since its 1.08) makes them on a thread: 45 us. What waits for the GPU first waits for the submissions it needs.
    * Read when the renderer starts. */
   EMUSUNI_VITA_SUBMITTHREAD,
-  /* "presentnowait" (20-11, for 01.85), OFF: each picture's copy for the frontend no longer waited for on the CPU
+  /* "presentnowait" (20-11, for 01.85), ON since 00.26 (OFF before, until the console had run it): each picture's copy for the frontend no longer waited for on the CPU
    * right after it is submitted - the renderer waited there for the GPU to finish the whole picture -, but at the next
    * copy; a barrier keeps the game's later drawing into the surface after the copy's read of it. HENkaku-PS4 hands its
    * picture to a flip the GPU does. The line "vita: renderer:" says the renderer's wait for the copies. */
@@ -457,6 +462,56 @@ enum
    * 01.85), and back down after a loading screen. With it the slot's earlier watch on the range is dropped as the new
    * one comes - nothing that would act is lost. The line "vita: memory watch:" says the watches. */
   EMUSUNI_VITA_SURFACEWATCH,
+  /* "safemem" (23-11, for 00.26), ON: a fix. A game's load of its safe memory (sceAppUtilLoadSafeMemory) before the
+   * file exists reads a PS Vita's fresh safe memory - zeros, all of what it asked for - and the file is made of
+   * zeros. Vita3K wrote the game's buffer into the new file instead and answered 0: Astro Aqua Kitty ended itself at
+   * its title (01.94), and at its next start read that buffer's 0xcc fill back and ended again. A file that is
+   * there already is read as before (a bad one from an earlier version stays bad: delete it). OFF is Vita3K's way;
+   * the file vita-safemem-off. The log's line "vita: safemem:" says when it acts. */
+  EMUSUNI_VITA_SAFEMEM,
+  /* "saexact" (23-11, for 00.26), ON: a fix. Without memory mapping (the PS4 has none) a shader's uniform blocks are
+   * preloaded into its registers from the draw's copy by whole groups of 4 floats: a block of 6 or 18 floats wrote 2
+   * more past its end - the next bytes of the copy ring - over a block preloaded before it. Gravity Rush's streets:
+   * the colour scale of its lighting shaders overwritten so, walls and ground green, red, purple at each picture,
+   * black where those bytes were 0 (01.94; the PC bench the same, right with memory mapping, whose copy is exact).
+   * With the switch each block's floats are copied exactly. A shader it changes gets a name of its own in the shader
+   * cache ("-sa1"), so it is made again once. OFF is Vita3K's way; the file vita-saexact-off. */
+  EMUSUNI_VITA_SAEXACT,
+  /* "ringwait" (23-11, for 01.99), OFF: a test. Without memory mapping (the PS4 has none) each draw's vertices,
+   * indices and uniforms are copied into four rings of 64 MiB, and a full ring starts again at its beginning without
+   * looking whether the GPU has read what was there: a game that copies more than a ring in the frames in flight
+   * gets its draws' data written over before they are drawn. With the switch, before a ring writes over a part of its
+   * lap before, the submission that read it is waited for. It can't help where a ring goes round within one
+   * submission (nothing to wait for yet): on the PC bench, Gravity Rush with a 16 MiB vertex ring kept its stretched
+   * polygons with it as without it (2048 waits, no better picture) - "vertexrange" is what mends that game. OFF
+   * because no picture was seen mended by it; the log's line "vita: ringwait:" counts the waits; the file
+   * vita-ringwait-on. */
+  EMUSUNI_VITA_RINGWAIT,
+  /* "skinmax" (23-11, for 01.99), ON: a fix. FIFA 15's players in long spikes (01.97, the console and the PC bench):
+   * its skinned shaders declare their bone palette as "Joint[180]" - 60 bones of 3 rows - and read it at their U8
+   * bone numbers, which go past that; the Vita reads the game's memory there, Vita3K copied each draw's buffer only
+   * to the declared size (zeros past it: those vertices thrown far away). With the switch a uniform named "Joint"
+   * makes its buffer 256 bones of 3 rows (3072 floats; the copy bounded by its memory region and the draw's other
+   * buffers), as upstream does for Uncharted's g_mSkinTransforms; such a shader gets a name ("-sk1") and a key of
+   * its own in the shader cache, so it is made again once. OFF is Vita3K's way; the file vita-skinmax-off. */
+  EMUSUNI_VITA_SKINMAX,
+  /* "typedalign" (26-11, after 02.08), ON: a fix. MotorStorm RC on the owner's PS4 (02.08): the ground's textures
+   * smeared in streaks, plants as loose sticks and spikes - never on the PC bench. The PS4's GPU, as Sony's system
+   * sets it up, reads a typed vertex load (any format but 32-bit floats) wrong at an offset its alignment doesn't
+   * divide (4 for a load of 4 bytes or more, 2 for one of 2 or 3); RADV leaves them so on its GFX7, for Linux sets
+   * the GPU to "unaligned" (the 3DS core's 00.95/01.03 fix: Super Smash Bros.' fighters spiky on the PS4 only).
+   * With the switch such a stream is laid out anew as "vertexrelay" does (each attribute at a multiple of 4 bytes;
+   * that switch must be ON); the log's "vita: gpu: a vertex layout has numbers..." lines name them. OFF is as
+   * before; the file vita-typedalign-off. */
+  EMUSUNI_VITA_TYPEDALIGN,
+  /* "relayfast" (28-11, after 02.09), ON: a fix. MotorStorm RC on the owner's PS4 with 02.09: the streaks mended by
+   * "typedalign", but 8-11 pictures a second instead of 22-28 - the renderer full, ~40,000 draws each 10 s at 208-288
+   * us of "indices and vertices", 4.9 GB of vertices copied, 95% of it below the draw's lowest vertex. "typedalign"
+   * lays out nearly all of that game's streams anew, and that copy went attribute by attribute, a call to memcpy
+   * for each vertex's few bytes (a quarter of a plain copy's speed). With the switch a draw with a stream laid out
+   * anew is copied from its lowest vertex as with "vertexrange", and the laying out goes vertex by vertex, each
+   * attribute one small copy of a known size (the same bytes). OFF is 02.09's way; the file vita-relayfast-off. */
+  EMUSUNI_VITA_RELAYFAST,
   /* (The Vita's motion, 01.88, is no switch: the console's setting PS Vita Motion Sensor, vita_motion, which the app
    * reads - src/Emulator.cpp MotionVita - offering the core the DualShock 4's sensors with it. 0188a's "motion", 63,
    * read a file: gone before any version had it.) */

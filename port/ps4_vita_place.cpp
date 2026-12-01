@@ -302,7 +302,7 @@ extern "C" void emusuni_vita_place_tick(int id, const char* name, unsigned long 
     }
 }
 
-// (20-11, the Vita specialist's, for 01.84) The switch "sixcores" (56, OFF; port/ps4_vita_sys.h): each of the core's
+// (20-11, the Vita specialist's, for 01.84) The switch "sixcores" (56, ON since 00.26; port/ps4_vita_sys.h): each of the core's
 // threads, as it starts, keeps to the PS4's cores 0-5 (0x3f) - who: 0 a guest thread (thread.cpp's top run_loop),
 // 1 the renderer's (libretro's render thread), 2 a pipeline compiler (pipeline_cache.cpp's compiler_thread).
 // Why: HENkaku-PS4 starts every thread of its own on those six (its runtime's pthread_create: "the app's cores"); ours
@@ -328,6 +328,6 @@ extern "C" void emusuni_vita_sixcores_here(int who) {
     const int at = who >= 0 && who < 3 ? who : 0;
     if (s_started[at].fetch_add(1, std::memory_order_relaxed) == 0) {
         emusuni_vita_log("vita: sixcores: %s on the PS4's cores 0-5 (0x3f) as they start, never the seventh (the file "
-                         "vita-sixcores-on)", kWho[at]);
+                         "vita-sixcores-off turns it off)", kWho[at]);
     }
 }

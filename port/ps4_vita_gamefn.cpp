@@ -10,8 +10,8 @@
 //   key is 0x9945DA05. It reads the guest's memory only and gives 0 or 1 in r0, as the game's code does (r1-r3 and the
 //   flags left as they were: the ARM calling convention lets a callee change them, and the callers don't look).
 //
-// Switch: "gamefn" of the port's table (ps4_vita_sys.h; 47, OFF): the empty file /data/EmuSuNi/vita-gamefn-on (the PC:
-// EMUSUNI_VITA_GAMEFN=1), read
+// Switch: "gamefn" of the port's table (ps4_vita_sys.h; 47, ON since 00.26): the empty file /data/EmuSuNi/vita-gamefn-off
+// turns it off, vita-gamefn-on on (the PC: EMUSUNI_VITA_GAMEFN=0 or =1), read
 // once, when the first block is translated; a line "vita: gamefn: ..." in the log says which, and each function found.
 
 #include <atomic>
@@ -102,7 +102,7 @@ bool On() {
         int none = 0;
         if (s_state.compare_exchange_strong(none, yes ? 2 : 1)) {
             emusuni_vita_log("vita: gamefn: a game's own hot functions done natively (Uncharted's tree search): %s",
-                             yes ? "on (the file vita-gamefn-on; read once)" : "off (the file vita-gamefn-on makes it on; read once)");
+                             yes ? "on (the file vita-gamefn-off turns it off; read once)" : "off (the file vita-gamefn-on turns it on; read once)");
         }
         state = s_state.load(std::memory_order_acquire);
     }

@@ -481,7 +481,8 @@ void* HashThread(void*)
     }
     // The file as it is (on this thread: a USB drive's thousands of files aren't the menu's wait); one known by its
     // size and time isn't read again.
-    if (!FileState(job.path, &job.size, &job.mtime))
+    // ((02.02, Biblioteca grande) the library read's size and date when the menu gave them; else the drive's)
+    if (job.mtime == 0 && !FileState(job.path, &job.size, &job.mtime))
     {
       std::lock_guard lock(s_mutex);
       s_known.erase(job.path);
@@ -645,6 +646,8 @@ void Start(const std::string& data_dir, const std::vector<File>& files)
     Job job;
     job.path = file.path;
     job.console = file.console;
+    job.size = file.size;  // ((02.02) the library read's, when known: the drive isn't asked again)
+    job.mtime = file.time;
     s_jobs.push_back(job);
   }
   LogF("netplay: the library: %d files that play online, looked at on a thread", s_total);

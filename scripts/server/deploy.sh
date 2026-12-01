@@ -5,11 +5,18 @@
 #
 #   sudo bash scripts/server/deploy.sh main [port] [region]         the main server: rooms, the public list, a relay
 #   sudo bash scripts/server/deploy.sh relay <name> <region> [port] a relay-only server in another region
-#   sudo bash scripts/server/deploy.sh update                       rebuilt from the repository and restarted
+#   sudo bash scripts/server/deploy.sh update                       the new build installed and restarted
 #
-# Port: 7777 (UDP) by default. It installs g++ if needed, builds /opt/emusuni-netd/emusuni-netd, makes the system user
-# emusuni-netd, /etc/emusuni-netd/{secret,env,relays.txt} and the systemd unit emusuni-netd.service (started at boot,
-# restarted if it stops), and opens the port in the VM's own firewall.
+# Port: 7777 (UDP) by default. It installs /opt/emusuni-netd/emusuni-netd, makes the system user emusuni-netd,
+# /etc/emusuni-netd/{secret,env,relays.txt} and the systemd unit emusuni-netd.service (started at boot, restarted if it
+# stops), and opens the port in the VM's own firewall.
+#
+# (02.15) The server is never compiled here: build it on the PC with scripts/server/build-netd.sh (WSL or Linux; a
+# statically linked x86-64 program that runs on the VM's older Linux) and copy the repository's files with it, e.g.
+#   tar czf netd.tgz build/server/emusuni-netd server src/NetplayProtocol.h scripts/server
+# A 1 GB VM ran out of memory compiling it (g++ -O2 takes ~530 MB) and stopped answering, SSH and the game included.
+# This script checks that build/server/emusuni-netd runs on this machine before it replaces anything, and keeps the
+# one it replaces as /opt/emusuni-netd/emusuni-netd.previous (to go back: copy it over and restart emusuni-netd).
 #
 # The servers' shared secret (/etc/emusuni-netd/secret) signs the relay tickets: every relay server needs the main
 # server's file (copy it over before "deploy.sh relay", e.g. with scp; keep it private - it isn't in the app). A relay
@@ -74,22 +81,38 @@ if [ "$(id -u)" != 0 ]; then
   exit 1
 fi
 
-# ---- The compiler, and SQLite (the statistics' store: the distribution's libsqlite3, kept up to date by it) ----
-if ! command -v g++ > /dev/null || [ ! -f /usr/include/sqlite3.h ]; then
+# ---- The server: built on the PC (build-netd.sh, SQLite inside it), never compiled here (see the top) ----
+NETD_BIN="$REPO/build/server/emusuni-netd"
+if [ ! -f "$NETD_BIN" ]; then
+  echo "$NETD_BIN is missing - nothing changed. Build it on the PC (bash scripts/server/build-netd.sh) and copy it"
+  echo "with the rest (tar czf netd.tgz build/server/emusuni-netd server src/NetplayProtocol.h scripts/server)."
+  exit 1
+fi
+# The sqlite3 tool only for the owner's backups of stats.db (sqlite3 stats.db ".backup ..."): netd doesn't need it.
+if ! command -v sqlite3 > /dev/null; then
   if command -v apt-get > /dev/null; then
-    apt-get update -q && apt-get install -y -q g++ libsqlite3-dev sqlite3
+    apt-get install -y -q sqlite3 || true
   elif command -v dnf > /dev/null; then
-    dnf install -y -q gcc-c++ sqlite-devel sqlite
+    dnf install -y -q sqlite || true
   else
-    yum install -y -q gcc-c++ sqlite-devel sqlite
+    yum install -y -q sqlite || true
   fi
 fi
-
-# ---- The server ----
 install -d -m 755 /opt/emusuni-netd
-g++ -std=c++17 -O2 -Wall -o /opt/emusuni-netd/emusuni-netd.new "$REPO/server/emusuni-netd.cpp" -lsqlite3
+install -m 755 "$NETD_BIN" /opt/emusuni-netd/emusuni-netd.new
+# Does it run here? An unknown option of its "report" command prints the usage and exits 2; a program this machine
+# can't run (another architecture, a newer glibc than this Linux's when not linked statically) exits otherwise.
+NETD_RC=0
+/opt/emusuni-netd/emusuni-netd.new report --check-only-that-it-runs > /dev/null 2>&1 || NETD_RC=$?
+if [ "$NETD_RC" != 2 ]; then
+  echo "the new emusuni-netd doesn't run on this machine (exit $NETD_RC) - nothing changed:"
+  /opt/emusuni-netd/emusuni-netd.new report --check-only-that-it-runs 2>&1 | head -3 || true
+  rm -f /opt/emusuni-netd/emusuni-netd.new
+  exit 1
+fi
+[ -f /opt/emusuni-netd/emusuni-netd ] && cp -p /opt/emusuni-netd/emusuni-netd /opt/emusuni-netd/emusuni-netd.previous
 mv -f /opt/emusuni-netd/emusuni-netd.new /opt/emusuni-netd/emusuni-netd
-echo "built /opt/emusuni-netd/emusuni-netd"
+echo "installed /opt/emusuni-netd/emusuni-netd ($(sha256sum /opt/emusuni-netd/emusuni-netd | cut -c1-16)...)"
 # The statistics' helpers (the main server's timers run them; a relay never does).
 for SCRIPT in update-geoip.sh record-downloads.sh update-titles.sh publish-stats.sh; do
   install -m 755 "$HERE/$SCRIPT" "/opt/emusuni-netd/$SCRIPT"

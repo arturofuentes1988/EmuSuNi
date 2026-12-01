@@ -1,0 +1,32 @@
+# Online play's promise (scripts/preflight.py, check 6): each console's level and what made its match
+# when it was recorded - its build script's sha256, its source checkout's commit, RulesFor's sha256
+# (12 characters; - none, ? not there). A change with its level kept is an error at the next build.
+# Recorded again only with: preflight.py --netlevels-record <console|all> "why"
+# 2026-11-23 all: 01.99: as v00.25 (Choose Together: as v00.24 and v00.25) - their cores, build scripts and RulesFor unchanged since (git diff 4324efc)
+# 2026-11-23 all: 02.00: PS1 and N64 online for testers (level 1, delay-based); RulesFor gained their branch - the other consoles' rules, cores and scripts as recorded before
+# 2026-11-23 all: 02.00: PS1 and N64 online for testers (level 1, delay-based); RulesFor gained their branch - the other consoles' rules, cores and scripts as recorded before
+# 2026-11-23 all: 02.00: PS1's rollback for testers to try (ps1-rollback=N in the testers' file; delay-based without it) - RulesFor's PS1 branch only; the other consoles' rules, cores and scripts as recorded before
+# 2026-11-23 all: 02.00: the N64's matches go on from a loaded state on every console (Rules::load_sent_state, no late player) - RulesFor's N64 branch only; the other consoles' rules, cores and scripts as recorded before
+# 2026-11-24 n64: 02.02: the core's deinit of a game that never ran (no emulation started then: 02.01's crash) - its match unchanged
+# 2026-11-24 n64: 02.02: level 2 - a match starts after one frame on every console (Emulator.cpp), the core's end of a game that never ran (build-n64-core.sh)
+# 2026-11-24 ps1: 02.02: the core's load of a state of this very instance (a rollback's) keeps the disc in its drive - the same frames after it (np-measure); its match unchanged
+# 2026-11-25 n64: 02.07: the core's rollback states (retro_emusuni_state_*, memory_crc) and its option emusuni-rdp-sync, off unless set - nothing calls them and the app sets no option yet: its match unchanged (PC: SM64, OoT, RDRAM and pictures the same as the 02.06 core's)
+# 2026-11-25 all: 02.07: n64 level 3 - its rollback for testers (n64-rollback: the core's own states, its option emusuni-rdp-sync, the checksum without the RDP's pages); RulesFor's N64 branch only - the other consoles' rules, cores and scripts as recorded before
+# 2026-11-25 all: 02.07: RulesFor's N64 comment's version corrected to 02.07 (the next version) - no rule changed
+# 2026-11-25 ps1: 02.07: the core's own rollback states (retro_emusuni_state_*, retro_emusuni_memory_crc: nothing of them runs unless the app calls them) and StateWrapper's arrays of numbers in one copy - retro_serialize's bytes the same as before (fmtcheck: SFA3, Tekken 3, frame 900, byte for byte); the match unchanged
+# 2026-11-25 ps1: 02.07: the same, a compiler warning fixed (a lambda capture): the object byte for byte the same
+nes 1 - ac0d00a7fc01 8fd4ab181cf3
+snes 1 - 1bcc369e89f0 8fd4ab181cf3
+md 1 903a58fd2e27 aa74d79634cd 8fd4ab181cf3
+sms 1 903a58fd2e27 aa74d79634cd 8fd4ab181cf3
+gg 1 903a58fd2e27 aa74d79634cd 8fd4ab181cf3
+sg1000 1 903a58fd2e27 aa74d79634cd 8fd4ab181cf3
+pce 1 9365905fb38e 4eee99c451f8 8fd4ab181cf3
+atari2600 2 97821e9e7ca2 514efcfea121 8fd4ab181cf3
+atari7800 1 97821e9e7ca2 8a88014287c7 8fd4ab181cf3
+arcade 1 3043566e9535 2dbbac7623fb 8fd4ab181cf3
+gblink 2 854bf77c81f3 ? 8fd4ab181cf3
+gbalink 1 73cd0ab85eb2 7a12d6d4b9ac 8fd4ab181cf3
+* 1 - - 8fd4ab181cf3
+ps1 1 e930658cf26e e436e9b85374 8fd4ab181cf3
+n64 3 aec7e92bccb7 12edd2c74a51 8fd4ab181cf3

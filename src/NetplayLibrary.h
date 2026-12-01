@@ -26,6 +26,11 @@ struct File
   std::string console;  // its console's key ("snes")
   std::string path;
   std::string stem;     // its file's name without the extension (the No-Intro name; an arcade set's)
+  // ((02.02, Biblioteca grande) its size and date as the library's read found them (Library::Game's file_size,
+  // file_time): the thread compares its copy with them instead of asking the drive - every Start (three a start of the
+  // app with a big library) looked at every file again; time 0: not known, the drive asked
+  uint64_t size = 0;
+  int64_t time = 0;
 };
 // (A file's CRC32 and size below: its content's - ContentId.)
 // The files' hashing (those not in the copy yet, or changed), on its thread; called again with the library as it is

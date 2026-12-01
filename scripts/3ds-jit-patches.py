@@ -3930,10 +3930,19 @@ patch('src/core/arm/dynarmic/arm_dynarmic.cpp', r'''
             site.literal[0] = body;
             site.literal[1] = NR::BranchTarget(body + 4 * 137, *bl);
         }
+        // (00.26) A place made before is kept only if it is this one in every field: also the callbacks (host) and its
+        // ticks. The places outlive a game (the list is the process's): the same game started again in one run of the
+        // app (00.25, Super Mario 3D Land: twice in two logs) got its JIT's state and page table at the same
+        // addresses, matched its first game's places and kept their host - that game's callbacks, freed. The plain
+        // pages (the page table's pointers) still worked; the first access that had to go through the callbacks (a page
+        // the GPU caches: Yaz0's output there) read Azahar's memory through freed memory and closed the app.
         const NR::Site* kept = nullptr;
         for (const NR::Site& s : emusuni_native_sites) {
             if (s.kind == site.kind && s.pc == site.pc && s.literal[0] == site.literal[0] &&
-                s.literal[1] == site.literal[1] && s.state == site.state && s.raw == site.raw) {
+                s.literal[1] == site.literal[1] && s.state == site.state && s.raw == site.raw &&
+                s.host == site.host && s.table == site.table &&
+                std::memcmp(s.ticks, site.ticks, sizeof(s.ticks)) == 0 &&
+                std::memcmp(s.entry_ticks, site.entry_ticks, sizeof(s.entry_ticks)) == 0) {
                 kept = &s;
             }
         }

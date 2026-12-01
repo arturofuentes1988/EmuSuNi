@@ -460,6 +460,34 @@ const std::vector<Setting> SETTINGS = {
        "(without .pak), or bezels/openbor.png for every game."}},
      "console", true, "A frame over the sides of the TV, see-through where the game goes.", FOR_OPENBOR},
 #endif
+    // ((02.04, the owner: "agregar marco a las consolas que faltan") The PS Vita's and the GameCube's: drawings of our
+    // own (scripts/make-bezels.py: psvita-console.png, a 16:9 window as the PSP's; gamecube-console.png, a 4:3 one, and
+    // its -169 for a game shown wide), generic, in the console's colour - no logos, no real console's or pad's design -,
+    // the shared frames, the player's own, off. No Per Game: no The Bezel Project bezels for them here.
+#ifdef EMUSUNI_VITA
+    {"psvita_bezel", "Bezel", "Video",
+     {{"off", "Off", "The picture alone, on black."},
+      {"console", "PS Vita", "A handheld of our own in deep blue around the wide screen: the D-pad, two sticks, four "
+                             "buttons."},
+      EMUSUNI_SHARED_FRAMES,
+      {"custom", "Your Own",
+       "Your own 1920x1080 PNG, see-through where the game goes: /data/EmuSuNi/bezels/psvita/ with the game's name, or "
+       "bezels/psvita.png for every game."}},
+     "console", true,
+     "A frame around the picture, see-through where the game goes. The PS Vita's picture is as wide as the TV: in a "
+     "frame it is made smaller (about 83%).",
+     FOR_VITA},
+#endif
+#ifdef EMUSUNI_GAMECUBE
+    {"gamecube_bezel", "Bezel", "Video",
+     {{"off", "Off", "The picture alone, on black."},
+      {"console", "GameCube", "Indigo with a silver rim: the D-pad, two sticks, four buttons."},
+      EMUSUNI_SHARED_FRAMES,
+      {"custom", "Your Own",
+       "Your own 1920x1080 PNG, see-through where the game goes: /data/EmuSuNi/bezels/gamecube/ with the game's name, "
+       "or bezels/gamecube.png for every game."}},
+     "console", true, "A frame over the sides of the TV, see-through where the game goes.", FOR_GAMECUBE},
+#endif
     {"overscan", "Crop Overscan", "Video",
      {{"enabled", "On", "224 lines: the empty lines at the top and bottom are hidden."},
       {"disabled", "Off", "Every line (some games show a black stripe or glitches at the edges)."},
@@ -569,6 +597,16 @@ const std::vector<Setting> SETTINGS = {
       {"4", "4x MSAA", "Much smoother 3D edges (more GPU time)."},
       {"8", "8x MSAA", "The smoothest edges (the most GPU time)."}},
      "4", true, "Smooths the jagged edges of the 3D (multisampling, on the GPU).", FOR_PS1},
+    // (01.95, the owner: "agregar cargar texturas para ps1") A game's HD textures: SwanStation's replacement of what
+    // the game writes to its video memory whole (src/Ps1Textures.h; its folders: the game's Information). A game's own
+    // setting, Off unless turned on, named as the 3DS's (its Texture Pack row: one name on every console).
+    {"ps1_hd_textures", "Texture Pack", "Graphics",
+     {{"off", "Off", "The game's own pictures."},
+      {"on", "On", "A pack's pictures instead: PS1 Resolution 2x or more shows them sharp. Anti-Aliasing is off "
+       "meanwhile."}},
+     "off", false,
+     "Pictures of a pack for the backgrounds, title screens and menus (vram-write-*.png files, as DuckStation made "
+     "them), not for the 3D models. Where they go: the game's Information.", FOR_PS1, true},
     {"psp_anisotropy", "PSP Texture Sharpness", "Graphics",
      {{"0", "Off", "Floors and walls blur into the distance, as on the PSP."},
       {"4", "4x", "Sharper textures far away."},
@@ -582,6 +620,17 @@ const std::vector<Setting> SETTINGS = {
       {"4xBRZ", "4xBRZ", "Textures redrawn four times as big: smoother, for 2D art."},
       {"MMPX", "MMPX", "Textures redrawn keeping the pixel art's style."}},
      "off", true, "Redraws the games' textures bigger on the GPU (it changes how the art looks).", FOR_PSP},
+    // (01.95, the owner: "agregar cargar texturas para ps1 y psp") A game's HD textures: a texture pack made for PPSSPP
+    // (Emulator.cpp EnoughMemory, scripts/build-psp-core.sh). A game's own setting, Off unless turned on.
+    {"psp_texture_pack", "Texture Pack", "Graphics",
+     {{"off", "Off", "The games' own textures."},
+      {"on", "On",
+       "On: the game draws them instead of its own textures, from its next start. It takes more memory: if the game runs "
+       "slow or closes, turn it off."}},
+     "off", false,
+     "A texture pack made for PPSSPP (textures.ini and its pictures, or textures.zip), in a folder named as the game's "
+     "file or its disc ID (ULUS10391...). Where it goes: the game's Information. Pictures over 2048 a side are left out.",
+     FOR_PSP, true},
     {"psp_antialiasing", "PSP Anti-Aliasing", "Graphics",
      {{"1", "Off", "The 3D's edges as they are drawn."},
       {"2", "2x MSAA", "Smoother 3D edges."},
@@ -1248,7 +1297,9 @@ const std::vector<Setting> SETTINGS = {
     {"console_icons", "Console Icons", "System",
      {{"console", "Console", "Each console drawn as it is (the handhelds too)."},
       {"controller", "Controller", "Each console's controller (a handheld: itself)."},
-      {"none", "No Icon", "No drawing: the console's name in the XMB, nothing by the Library's title."}},
+      {"none", "No Icon", "No drawing: the console's name in the XMB, nothing by the Library's title."},
+      // ((02.01) Appearance -> Icons: the player's own pictures, imported from a USB drive's EmuSuNi-Apariencia/iconos)
+      {"own", "My Icons", "Your pictures (iconos/<console>.png); EmuSuNi's drawing for a console without one."}},
      "console", true, "What the menu draws for each console: in the XMB's row and by the Library's title.", 0},
     {"icon_size", "Icon Size", "System",
      {{"small", "Small Icons"},
@@ -1266,6 +1317,169 @@ const std::vector<Setting> SETTINGS = {
     {"covers_launchbox", "LaunchBox Covers", "System",
      {{"on", "On"}, {"off", "Off"}},
      "on", true, "When libretro has none: a search per game", 0},
+    // ((02.01) Settings -> Appearance -> Covers -> Game Screenshots: a box, on unless turned off. The Showcase style
+    // gets a game's screenshot from libretro as it is looked at, when it has no save state's picture: src/Menu.cpp.)
+    {"covers_snaps", "Game Screenshots", "System",
+     {{"on", "On"}, {"off", "Off"}},
+     "on", true, "Showcase: a picture of each game, libretro's", 0},
+    // ((02.01, the owner: «que se pueda personalizar los fondos, las caratulas las transiciones, los iconos, las
+    // letras..etc.») Settings -> Appearance's options of the look, the menu's own as Menu Size (not in the settings
+    // lists; Reset Appearance puts them back): src/Menu.cpp and src/MenuShowcase.h read them as they draw.
+    {"look_cover_shape", "Cover Shape", "System",
+     {{"box", "3D Box", "Showcase and Collection: the cover on a box, its spine in the console's colour."},
+      {"flat", "Flat", "The cover alone, as a picture."}},
+     "box", true, "How the covers are drawn in the Showcase and Collection styles.", 0},
+    // ((02.10, the owner: «Selector de imagen») What each game shows in the four styles' lists (src/GamePictures.h); each
+    // console's own: look_game_image_per ("nes:cart,ps1:box", Game Pictures per Console).
+    {"look_game_image", "Game Pictures", "System",
+     {{"box", "Box", "The cover, as always."},
+      {"logo", "Logo", "The game's logo: libretro's or LaunchBox's."},
+      {"banner", "Banner", "A wide banner, an arcade game's marquee: LaunchBox's."},
+      {"cart", "Cartridge or Disc", "The cartridge, or a CD game's disc: LaunchBox's."}},
+     "box", true,
+     "What each game shows in the lists of the four styles. A game without that picture shows its box; the pictures are "
+     "downloaded as the games are shown.",
+     0},
+    // ((02.10, the owner: «Diapositivas y descripción») The chosen game's, in the four styles (Menu.cpp UpdateSlides).
+    {"look_slideshow", "Game Slideshow", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The game chosen a moment: its title screen and screenshots, one after another by its cover (Library: above it; "
+     "Showcase: in its panel). They're downloaded as it is chosen.",
+     0},
+    {"look_description", "Game Description", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The game chosen a moment: LaunchBox's description of it, beside its cover, in the menu's language - translated "
+     "on this PS4 by MyMemory, free; in English without the internet or once the day's free translations are used. "
+     "Triangle -> Full Description shows all of it.",
+     0},
+    // ((02.12, the owner: «por defecto sin sonido; una opción en Apariencia permite oírlo con la música del menú bajada»)
+    // The Wheel theme's game videos (src/GameVideos.h): silent, or heard with the menu's music lowered meanwhile.
+    {"look_video_sound", "Game Video Sound", "System", {{"on", "On"}, {"off", "Off"}}, "off", true,
+     "The Wheel theme's game videos heard, the menu's music lowered meanwhile. Off: they play silent.", 0},
+    {"look_reflection", "Reflection on the Floor", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The covers' reflection under them (Library and Showcase).", 0},
+    {"look_rounded", "Rounded Corners", "System", {{"on", "On"}, {"off", "Off"}}, "off", true,
+     "The covers' corners rounded (Library and Showcase).", 0},
+    {"look_focus", "Mark of the Chosen One", "System",
+     {{"style", "The Style's Own", "Library and Showcase: a halo; Collection: the four dots."},
+      {"halo", "Halo", "A light around the cover chosen."},
+      {"diamond", "Four Dots", "The four dots of EmuSuNi's logo over the cover chosen."},
+      {"none", "None", "Only its frame."}},
+     "style", true, "How the cover chosen is marked.", 0},
+    {"look_mark_hacks", "Hacks Mark", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "\"HACKS\" on the cover of a game in a hacks folder.", 0},
+    {"look_mark_standard", "Standard Version Mark", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The mark under the stars: the standard version of the game or not.", 0},
+    {"look_anim_speed", "Animation Speed", "System",
+     {{"fast", "Fast"}, {"normal", "Normal"}, {"slow", "Slow"}, {"none", "No Animation", "Everything there at once."}},
+     "normal", true, "How fast the menu's covers, tabs and panels move.", 0},
+    {"look_transition", "Tab Transition", "System",
+     {{"fade", "Fade", "The page fades in."},
+      {"slide", "Slide", "The page slides in from the side of the tab."},
+      {"zoom", "Zoom", "The page grows in from a little smaller."}},
+     "fade", true, "How a tab's page comes in (Library, Showcase and Collection).", 0},
+    {"look_reduce_motion", "Reduce Motion", "System", {{"on", "On"}, {"off", "Off"}}, "off", true,
+     "The backgrounds still: no waves, specks, coins or stars moving.", 0},
+    {"look_intro", "Startup Animation", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "EmuSuNi's logo when the menu opens.", 0},
+    // ((02.10, the owner: «una animación nueva del logo») Appearance -> Animations -> Logo Entrance, in Startup
+    // Animation's place: the new one (src/MenuIntro.h, its own sound), the one before it (Classic), or none (Startup
+    // Animation off - Menu.cpp keeps the two together).
+    {"look_intro_style", "Logo Entrance", "System",
+     {{"join", "Circles Joining", "Each circle comes by itself, they join into the logo, the version under it."},
+      {"classic", "Classic", "The four buttons drop into place and the letters rise."},
+      {"none", "None", "Straight to the menu."}},
+     "join", true, "EmuSuNi's logo when it starts and back from a game.", 0},
+    // ((02.12, the owner: «con los logos girando como rueda o carrusel... Variante carrusel horizontal») Appearance ->
+    // Wheel Layout, under Frontend Look: the Wheel style's wheel on the left (the default) or along the bottom.
+    {"look_wheel_layout", "Wheel Layout", "System",
+     {{"vertical", "Vertical",
+       "The wheel of logos on the left, turned with Up / Down; the screen and the game's card on the right."},
+      {"carousel", "Carousel",
+       "The logos along the bottom, facing you, turned with Left / Right; the screen and the card above them."}},
+     "vertical", true, "How the Wheel look shows its logos (Frontend Look: Wheel).", 0},
+    // ((02.13, the owner: «la A que no tape la rueda») Appearance -> 3D Box of the Game: the Wheel's gap.
+    {"look_wheel_box", "3D Box of the Game", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The Wheel: the chosen game's box in 3D between the wheel and the screen - LaunchBox's Box - 3D, else its cover. "
+     "Not with a Wheel picture of yours.",
+     0},
+    {"look_accent", "Accent Colour", "System",
+     {{"theme", "The Theme's", "The colour of the theme chosen."},
+      {"console", "The Console's", "Each console's tab in its own colour."},
+      {"blue", "Blue"}, {"purple", "Purple"}, {"pink", "Pink"}, {"red", "Red"}, {"orange", "Orange"},
+      {"gold", "Gold"}, {"green", "Green"}, {"teal", "Teal"}},
+     "theme", true, "The colour of what is chosen: the tabs, the halos, the lists' rows.", 0},
+    {"look_font", "Font", "System",
+     {{"nunito", "Nunito", "EmuSuNi's own letters."},
+      {"questrial", "Questrial", "Rounder, lighter letters (the bold ones stay Nunito's)."},
+      {"own", "My Font", "letras/menu.ttf (and menu-bold.ttf), imported from a USB drive; the letters it lacks are "
+                         "Nunito's and Noto's."}},
+     "nunito", true, "The menu's letters. They change when EmuSuNi opens again.", 0},
+    {"look_sound_pack", "Sound Pack", "System",
+     {{"own", "Mine When There", "Your WAV files in themes/sounds replace EmuSuNi's, one by one."},
+      {"emusuni", "EmuSuNi's", "Always EmuSuNi's own sounds."}},
+     "own", true, "The menu's sounds. They change when EmuSuNi opens again.", 0},
+    {"look_bg_effect", "Background Effect", "System",
+     {{"file", "The Picture's", "As its .txt says (your backgrounds); none on the others."},
+      // ((02.04, Gabriel via the owner) None: the theme's own waves gone too - Menu.cpp ThemeWaves; another effect in
+      // their place.)
+      {"none", "None", "Nothing moving: the theme's background without its waves, or the picture alone."},
+      // ((02.02, the owner 24-11) Coins, Stars, Lights and Snow gone: "no son bonitos". Five to choose from.)
+      {"waves", "Waves", "Showcase's light waves."},
+      {"aurora", "Aurora", "Curtains of light swaying in the sky."},
+      {"network", "Network", "Points drifting, joined by lines."},
+      {"grid", "Retro Grid", "A floor of lines coming towards you, an 80s horizon."},
+      {"circuit", "Circuit", "Light running along a circuit board's tracks."}},
+     "file", true,
+     "Something moving over the menu's background, in the console's colour: without a picture behind, in the place of "
+     "the theme's waves.",
+     0},
+    {"look_game_backdrop", "The Game's Picture Behind", "System", {{"on", "On"}, {"off", "Off"}}, "off", true,
+     "Showcase and Collection: the picture of the game chosen, faint, behind the menu.", 0},
+    // ((02.04, Gabriel via the owner: "música de fondo... tal cual RetroBat") The menu's music: src/MenuMusic.h.
+    {"look_music", "Menu Music", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "A song for each console in the menu, changing with the tabs: EmuSuNi's, or yours (an .ogg or .mp3 in "
+     "Roms/<console>/musica on a USB drive, or one chosen in Music per Console). It pauses during a game and while the "
+     "voice chat is heard. R2 held: R1 the next song, L1 the one before (My Music Folder), Square pause / play.",
+     0},
+    // ((02.04, the owner: "un control de volumen general, no por consola", in fine steps) 0% to 100% of the song's own
+    // level, 10% at a time - also on top of Music per Console's list (Left / Right there).
+    {"look_music_volume", "Music Volume", "System",
+     {{"0", "0%"}, {"10", "10%"}, {"20", "20%"}, {"30", "30%"}, {"40", "40%"}, {"50", "50%"}, {"60", "60%"},
+      {"70", "70%"}, {"80", "80%"}, {"90", "90%"}, {"100", "100%"}},
+     "30", true, "How loud the menu's music is.", 0},
+    // ((02.04, the owner: "coloca la opción para elegir una canción para todas las consolas") One song in every tab
+    // instead of each console's, as Every Console's background: one of EmuSuNi's (assets/xmb/musica/<value>.ogg) or the
+    // player's own in Roms/musica; Music per Console's volumes and on / off still count. Moving through its list plays
+    // each one (Menu.cpp UpdateMusic).
+    {"look_music_song", "Song for Every Console", "System",
+     {{"each", "Each Console's", "Its own song in each tab, changing with the tabs."},
+      {"general", "Home, All Games and Favorites"},
+      {"snes", "Super Nintendo"}, {"nes", "NES"}, {"n64", "Nintendo 64"}, {"gb", "Game Boy"},
+      {"gbc", "Game Boy Color"}, {"gba", "Game Boy Advance"}, {"ps1", "PlayStation"}, {"nds", "Nintendo DS"},
+      {"3ds", "Nintendo 3DS"}, {"psp", "PSP"}, {"psvita", "PS Vita"}, {"gamecube", "GameCube"}, {"dc", "Dreamcast"},
+      {"naomi", "NAOMI"}, {"atomiswave", "Atomiswave"}, {"saturn", "Saturn"}, {"sg1000", "SG-1000"},
+      {"sms", "Master System"}, {"gg", "Game Gear"}, {"md", "Genesis"}, {"pce", "PC Engine"}, {"arcade", "Arcade"},
+      {"atari2600", "Atari 2600"}, {"atari7800", "Atari 7800"}, {"atarijaguar", "Atari Jaguar"},
+      {"openbor", "OpenBOR"},
+      {"mine", "My Song (Roms/musica)", "Your own .ogg or .mp3 in Roms/musica on a USB drive (none there: no music)."},
+      // ((02.07, Gabriel) My Music Folder's songs as a list, one after another (Playlist Order); an empty folder: each
+      // console's, EmuSuNi's.)
+      {"folder", "My Music Folder",
+       "The songs of My Music Folder one after another, in every tab (none there: each console's)."}},
+     "each", true,
+     "One song in every tab instead of each console's (moving through the list plays each one). A console's own song "
+     "or No Music (Music per Console) still counts.",
+     0},
+    // ((02.07, Gabriel) My Music Folder's songs: by name, or at random (each a different one from the one before).
+    {"look_music_order", "Playlist Order", "System",
+     {{"order", "In Order", "By name, from A to Z, then from the first again."},
+      {"random", "Random", "Any song of the folder after another."}},
+     "order", true, "How My Music Folder's songs follow each other.", 0},
+    // ((02.10, Gabriel: «que en una esquina se vea el nombre de la canción») The song's name ((02.11) at the top left, its
+    // buttons under it) for a few seconds as it starts (Menu.cpp DrawNowPlaying); the music's buttons show it either way.
+    {"look_music_title", "Song Name on Screen", "System", {{"on", "On"}, {"off", "Off"}}, "on", true,
+     "The song's name at the top left for a few seconds when a song starts, with the music's buttons. R2 held: R1 the "
+     "next song, L1 the one before, Square pause / play.",
+     0},
     {"language", "Language", "System",
      {{"en", "English"},
       {"es", "Español"},
@@ -1318,6 +1532,17 @@ const std::vector<Setting> SETTINGS = {
      "the Famicom's 4 player adapter (NES), the Team Player or EA's 4 Way Play (Genesis), the Multitap "
      "(PlayStation), the 6 Player Adaptor (Saturn). Each player needs a DualShock 4 signed in to a PS4 user.",
      FOR_SNES | FOR_NES | FOR_MD | FOR_PS1 | FOR_SATURN},
+    // ((02.05, the owner: "Multitap: Automático / Puerto 1 / Puerto 2") Where the PlayStation's Multitap goes
+    // (src/Multiplayer.h): each game reads it in port 1, port 2 or both. Online the host's is the match's.
+    {"ps1_multitap_port", "Multitap Port", "System",
+     {{"auto", "Auto",
+       "Port 1 for the games known to read it only there (WWF SmackDown! 2, Crash Bash), port 2 for the others."},
+      {"port1", "Port 1", "Players 1 to 4 on the Multitap in port 1, player 5 in port 2."},
+      {"port2", "Port 2", "Player 1 in port 1, players 2 to 5 on the Multitap in port 2."}},
+     "auto", true,
+     "Where the Multitap is plugged in. If a game doesn't see players 3 and 4, try the other port. Port 1 or 2 plugs "
+     "it in also for a game Auto doesn't know; Multiplayer Adapter Off unplugs it. Online, the host's is used.",
+     FOR_PS1},
     {"resume", "Resume Where You Left Off", "System",
      {{"off", "Off", "Each start begins from the game's own start (or its battery save)."},
       {"on", "On", "Quit Game keeps the moment you left; the next start goes on from there."}},

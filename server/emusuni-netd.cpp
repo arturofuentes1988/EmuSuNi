@@ -330,6 +330,7 @@ struct AddressState
   // (01.07) The world chat's (emusuni-netd-chat.h): its questions, its lines (one every 3 s, 20 a minute - for one that
   // changes its chat key), its reports.
   Bucket world_asks, world_every, world_minute, world_reports;
+  Bucket friend_pings, friends;  // ((01.92) the friends' pings, and their lists and actions: emusuni-netd-friends.h)
   double last_seen = 0.0;
 };
 
@@ -351,6 +352,9 @@ struct Slot
   // since when it plays the room's match (0: not playing).
   std::string rank_code;
   double match_from = 0.0;
+  // (01.92) The friends (emusuni-netd-friends.h): its code whether ranked or not ("": an app before 01.07), for the
+  // players' "played recently".
+  std::string friend_code;
 };
 
 struct Room
@@ -486,6 +490,7 @@ struct Counts
 Type s_request = Type::Hello;  // (01.04) the request being answered (OnPacket): a refusal's request (refusal_day)
 
 #include "emusuni-netd-stats.h"
+#include "emusuni-netd-nicks.h"  // ((02.15) a nickname kept for its first player)
 
 Address ToAddress(const sockaddr_in& a)
 {
@@ -532,6 +537,8 @@ std::string ChatCode(const uint8_t* key);
 // member's.)
 void PlayerTime(const Room& room, Slot& slot, double until = -1.0);
 void PlayersTime(Room& room);
+// ((01.92) emusuni-netd-friends.h: a match's players played with each other.)
+void FriendsPlayed(const Room& room);
 
 void SendMembers(const Room& room, const Slot& to)
 {
@@ -591,6 +598,11 @@ void SendMembers(const Room& room, const Slot& to)
   // (01.07) Then whether the room's chat is kept (its copies: RoomChatCopy) - the room's notice says so.
   w.U8(EXTRA3_VERSION);
   w.U8(RoomChatStored() ? ROOM_CHAT_STORED : 0);
+  // ((02.02, the owner: "que en la misma sala haya una opción para agregar de amigo a los que están") Then each one's
+  // code for the friends: the others may send it a request - as "Played Recently" lets after a match.)
+  w.U8(EXTRA4_VERSION);
+  for (const Slot* slot : listed)
+    w.Str(slot->friend_code, PLAYER_CODE_SIZE);
   if (w.Ok())
     Send(to.addr, buf, w.Size());
 }
@@ -1006,6 +1018,7 @@ void OnCreate(Reader& r, const sockaddr_in& from, size_t size, AddressState& sta
   uint32_t file_crc = 0;
   uint64_t file_size = 0;
   std::string rank_code;  // ((01.07) then its player block: the ranking)
+  std::string friend_code;  // ((01.92) and the friends': its code, ranked or not
   if (r.Ok() && ReadNetCaps(r, &caps))
   {
     Reader x = r;
@@ -1013,8 +1026,12 @@ void OnCreate(Reader& r, const sockaddr_in& from, size_t size, AddressState& sta
     file_size = x.U64();
     bool ranked = false;
     uint8_t player_key[WORLD_KEY_SIZE];
-    if (x.Ok() && ReadPlayer(x, &ranked, player_key) && ranked)
-      rank_code = ChatCode(player_key);
+    if (x.Ok() && ReadPlayer(x, &ranked, player_key))
+    {
+      friend_code = ChatCode(player_key);
+      if (ranked)
+        rank_code = friend_code;
+    }
     if (!x.Ok() || file_size == 0)
     {
       file_crc = 0;
@@ -1023,10 +1040,26 @@ void OnCreate(Reader& r, const sockaddr_in& from, size_t size, AddressState& sta
   }
   else
     caps = OldNetCaps(app_version);
+  me.nick = ShownNick(friend_code, me.nick);  // ((02.15) another's kept nickname: marked)
   const auto key = std::make_pair(AddressKey(from), nonce);
   if (auto it = s_replies.find(key); it != s_replies.end())
   {
     Send(from, it->second.packet.data(), it->second.packet.size());
+    return;
+  }
+  // (02.00) Only a room of a console its app plays online (NetProto::CanCreateRoom): 23-11, "Gab"'s PS1 rooms of
+  // Crash Bash from a modified app "of v00.24" and "of v00.25" - every app listed them, and that version's official
+  // ones could join them. A Version refusal with the version and the console (an app of 02.00 says why: a modified
+  // app's). The PS1's and the N64's from 02.00 on (for testers).
+  if (!CanCreateRoom(game.console, app_version, caps))
+  {
+    SendRefused(from, VERSION, nonce, Refusal::Version,
+                caps.known ? VersionDetail(Token(app_version, MAX_APP_VERSION), Token(game.console, MAX_CONSOLE)) :
+                             Token(app_version, MAX_APP_VERSION),
+                size);
+    if (s_verbose)
+      std::printf("room refused (%s of %s: not played online by that version)\n", game.console.c_str(),
+                  app_version.c_str());
     return;
   }
   const double now = Now();
@@ -1073,6 +1106,7 @@ void OnCreate(Reader& r, const sockaddr_in& from, size_t size, AddressState& sta
   host.info.app_version = Token(app_version, MAX_APP_VERSION);  // ((01.06) Members says it to the others)
   host.caps = caps;
   host.rank_code = rank_code;  // ((01.07))
+  host.friend_code = friend_code;  // ((01.92))
   host.info.country = ShownCountry(from, flags, caps);  // (01.05)
   host.info.locals = static_cast<uint8_t>(std::clamp<int>(me.locals, 1, MAX_PORTS));
   host.info.pub = ToAddress(from);
@@ -1125,11 +1159,16 @@ void OnJoin(Reader& r, const sockaddr_in& from, size_t size, AddressState& state
     caps = OldNetCaps(app_version);
   me.app_version = Token(app_version, MAX_APP_VERSION);
   // ((01.07) Then its player block: the ranking.)
-  std::string rank_code;
+  std::string rank_code, friend_code;  // ((01.92) its code for the friends, ranked or not)
   bool ranked = false;
   uint8_t player_key[WORLD_KEY_SIZE];
-  if (caps_said && ReadPlayer(r, &ranked, player_key) && ranked)
-    rank_code = ChatCode(player_key);
+  if (caps_said && ReadPlayer(r, &ranked, player_key))
+  {
+    friend_code = ChatCode(player_key);
+    if (ranked)
+      rank_code = friend_code;
+  }
+  me.nick = ShownNick(friend_code, me.nick);  // ((02.15) another's kept nickname: marked)
   const auto key = std::make_pair(AddressKey(from), nonce);
   if (auto it = s_replies.find(key); it != s_replies.end())
   {
@@ -1151,7 +1190,8 @@ void OnJoin(Reader& r, const sockaddr_in& from, size_t size, AddressState& state
   }
   Room& room = it->second;
   // (01.06) Another version plays the room's match when its console's online level is the same in both (PlayTogether:
-  // never a Choose Together room's or a link cable's, nor an app not known) - before, the same version only.
+  // not an app not known) - before, the same version only. ((01.99, the owner's rule: a newer version always joins an
+  // older one's room) Choose Together's and the link cables' too, by their levels.)
   if (!PlayTogether(room.game.console, room.app_version, room.members[0].caps, app_version, caps))
   {
     room.refused_version++;  // (01.04: its history)
@@ -1243,6 +1283,7 @@ void OnJoin(Reader& r, const sockaddr_in& from, size_t size, AddressState& state
   slot.info.flags = flags & FLAG_HIDDEN;
   slot.caps = caps;  // ((01.06))
   slot.rank_code = rank_code;  // ((01.07) the ranking: from now when it joins the match under way)
+  slot.friend_code = friend_code;  // ((01.92))
   slot.match_from = late ? now : 0.0;
   slot.info.country = ShownCountry(from, flags, caps);  // (01.05)
   slot.info.locals = static_cast<uint8_t>(std::clamp<int>(me.locals, 1, MAX_PORTS));
@@ -1367,6 +1408,11 @@ void OnListAll(Reader& r, const sockaddr_in& from, size_t size, AddressState& st
   uint8_t extra2[MAX_PACKET];
   Writer extras2(extra2, sizeof(extra2));
   extras2.U8(EXTRA2_VERSION);
+  // ((02.15) And after those, each one's host's player code: the friends' mark on the list - an app before it reads to
+  // the second extras' end.)
+  uint8_t extra3[MAX_PACKET];
+  Writer extras3(extra3, sizeof(extra3));
+  extras3.U8(EXTRA3_VERSION);
   for (size_t i = first; i < rooms.size() && count < 255; i++)
   {
     const Room& room = *rooms[i];
@@ -1394,12 +1440,19 @@ void OnListAll(Reader& r, const sockaddr_in& from, size_t size, AddressState& st
     uint8_t more[MAX_PACKET];
     Writer its(more, sizeof(more));
     WriteRoomExtra(its, e);
-    if (!one.Ok() || !its.Ok() || w.Size() + one.Size() + extras.Size() + its.Size() + extras2.Size() + 2 > MAX_PACKET)
+    const std::string& host_code = room.members[0].friend_code;
+    if (!one.Ok() || !its.Ok() ||
+        w.Size() + one.Size() + extras.Size() + its.Size() + extras2.Size() + 2 + extras3.Size() + 1 +
+                host_code.size() >
+            MAX_PACKET)
       break;  // (the next page: from here)
     w.Bytes(entry, one.Size());
     extras.Bytes(more, its.Size());
-    extras2.U8(static_cast<uint8_t>(host.known ? host.Level(room.game.console) : 0));
+    // ((01.99) Its level by its version's history when it doesn't say it - Choose Together's of a host before 01.99:
+    // NetProto::LevelOf.)
+    extras2.U8(static_cast<uint8_t>(host.known ? LevelOf(room.game.console, room.app_version, host) : 0));
     extras2.U8(static_cast<uint8_t>(host.caps | (host.known ? CAPS_KNOWN : 0)));
+    extras3.Str(host_code, PLAYER_CODE_SIZE);  // (02.15)
     count++;
   }
   buf[count_at] = static_cast<uint8_t>(count);
@@ -1407,7 +1460,11 @@ void OnListAll(Reader& r, const sockaddr_in& from, size_t size, AddressState& st
   {
     w.Bytes(extra, extras.Size());
     if (extras2.Ok() && w.Size() + extras2.Size() <= MAX_PACKET)
+    {
       w.Bytes(extra2, extras2.Size());
+      if (extras3.Ok() && w.Size() + extras3.Size() <= MAX_PACKET)
+        w.Bytes(extra3, extras3.Size());  // (02.15)
+    }
   }
   if (w.Ok())
     Send(from, buf, w.Size());
@@ -1497,6 +1554,7 @@ void OnLock(Reader& r, const sockaddr_in& from)
         room->first_match = now;
       for (Slot& s : room->members)  // ((01.07) the ranking: each player's time in it from now)
         s.match_from = s.used ? now : 0.0;
+      FriendsPlayed(*room);  // ((01.92) the friends' "played recently")
     }
     else if (!locked && room->locked && room->match_start > 0.0)
     {
@@ -1650,6 +1708,7 @@ void OnRelayData(Reader& r, const sockaddr_in& from, size_t packet_size)
 #include "emusuni-netd-chat.h"     // ((01.07) the world chat)
 #include "emusuni-netd-players.h"  // ((01.07) the players' ranking)
 #include "emusuni-netd-elo.h"      // ((01.91) the ELO ranking)
+#include "emusuni-netd-friends.h"  // ((01.92) the friends)
 
 void OnPacket(const uint8_t* data, size_t size, const sockaddr_in& from)
 {
@@ -1731,6 +1790,15 @@ void OnPacket(const uint8_t* data, size_t size, const sockaddr_in& from)
   case Type::EloTop:
     OnEloTop(r, from, size, state);
     break;
+  case Type::FriendPing:  // (01.92)
+    OnFriendPing(r, from, size, state);
+    break;
+  case Type::FriendList:
+    OnFriendList(r, from, size, state);
+    break;
+  case Type::FriendAct:
+    OnFriendAct(r, from, size, state);
+    break;
   case Type::Keepalive:
     OnKeepalive(r, from);
     break;
@@ -1770,6 +1838,7 @@ void OnPacket(const uint8_t* data, size_t size, const sockaddr_in& from)
 void Housekeeping()
 {
   const double now = Now();
+  FriendsHousekeeping();  // ((01.92) the friends' invitations and presence, their tables once an hour)
   std::vector<std::pair<std::string, CloseReason>> close, old;
   for (auto& [code, room] : s_rooms)
   {

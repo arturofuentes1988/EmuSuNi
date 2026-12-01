@@ -284,6 +284,11 @@ std::vector<std::string> ExtraFonts(const std::string& assets_dir, bool bold)
         assets_dir + "/xmb/fonts/" + name + (bold ? "-Bold" : "-Regular") + ".ttf";
     if (AssetPack::Exists(path))  // (01.27) loose or in xmb/assets.zip
       fonts.push_back(path);
+    // ((02.11) The menu's language's common characters its font lacks - the game descriptions translated into it on
+    // this PS4 -, right after its font: the regular only (the descriptions' letters), not for another language.)
+    const std::string text = assets_dir + "/xmb/fonts/" + name + "-Text.ttf";
+    if (!bold && code == current && AssetPack::Exists(text))
+      fonts.push_back(text);
   }
   return fonts;
 }

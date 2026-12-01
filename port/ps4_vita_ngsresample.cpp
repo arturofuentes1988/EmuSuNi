@@ -14,8 +14,8 @@
 // kept across updates, so a new pitch is only a new step - no new table, no reset, no click. 16 products a sample and
 // channel.
 //
-// Switch: "ngsresample" of the port's table (ps4_vita_sys.h; 36, OFF): the empty file
-// /data/EmuSuNi/vita-ngsresample-on (the PC: EMUSUNI_VITA_NGSRESAMPLE=1), read at each game's start (ngs::init); a
+// Switch: "ngsresample" of the port's table (ps4_vita_sys.h; 36, ON since 00.26): the empty file
+// /data/EmuSuNi/vita-ngsresample-off turns it off, vita-ngsresample-on on (the PC: EMUSUNI_VITA_NGSRESAMPLE=0 or =1), read at each game's start (ngs::init); a
 // line "vita: ngs: ..." in the log says which.
 
 #include <atomic>
@@ -136,7 +136,7 @@ void emusuni_vita_ngs_rs_start(void) {
     s_on.store(on ? 1 : 0, std::memory_order_relaxed);
 #if !defined(EMUSUNI_NGSRS_TEST)
     emusuni_vita_log("vita: ngs: the voices' own resampler (16 products a sample, kept across pitch changes) instead of "
-                     "FFmpeg's made anew at each: %s", on ? "on (the file vita-ngsresample-on)" : "off (the file vita-ngsresample-on makes it on)");
+                     "FFmpeg's made anew at each: %s", on ? "on (the file vita-ngsresample-off turns it off)" : "off (the file vita-ngsresample-on turns it on)");
 #endif
 }
 

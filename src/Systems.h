@@ -66,10 +66,16 @@ enum class SystemId
   MUGEN = 25,       // (01.27) MUGEN (experimental): Ikemen GO game folders (EMUSUNI_MUGEN, with-mugen; 25 with or without
                     // OpenBOR and the PS Vita)
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  GAMECUBE = 26,    // the Nintendo GameCube (experimental): Dolphin (EMUSUNI_GAMECUBE, with-gamecube; 26 with or without
+                    // OpenBOR, the PS Vita and MUGEN)
+#endif
 };
 // The most there can be: Systems() has those of this build (at most 32: the settings' console masks are 32-bit,
 // Settings.h FOR_ALL).
-#if defined(EMUSUNI_MUGEN)
+#if defined(EMUSUNI_GAMECUBE)
+constexpr int SYSTEM_COUNT = 27;
+#elif defined(EMUSUNI_MUGEN)
 constexpr int SYSTEM_COUNT = 26;
 #elif defined(EMUSUNI_VITA)
 constexpr int SYSTEM_COUNT = 25;
@@ -148,6 +154,15 @@ inline bool IsVita([[maybe_unused]] SystemId id)
 {
 #ifdef EMUSUNI_VITA
   return id == SystemId::VITA;
+#else
+  return false;
+#endif
+}
+// The Nintendo GameCube (with-gamecube; never in a build without it).
+inline bool IsGameCube([[maybe_unused]] SystemId id)
+{
+#ifdef EMUSUNI_GAMECUBE
+  return id == SystemId::GAMECUBE;
 #else
   return false;
 #endif

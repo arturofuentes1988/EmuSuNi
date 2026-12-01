@@ -63,6 +63,7 @@ void* mspace_memalign(mspace msp, size_t alignment, size_t bytes);
 size_t mspace_usable_size(const void* mem);
 size_t mspace_footprint(mspace msp);
 size_t mspace_max_footprint(mspace msp);
+size_t destroy_mspace(mspace msp);
 void* memcpy(void* dst, const void* src, size_t n);
 
 // port/ps4_crashlog.cpp (weak: a program may link without it).
@@ -71,6 +72,7 @@ int ps4_heap_ok(void* msp);  // port/ps4_dlmalloc.c
 int ps4rt_thread_stack(uintptr_t* low, uintptr_t* high);  // (below: the calling thread's stack, 1 when known)
 
 extern char __text_start[];  // OpenOrbis link.x: start of .text (ELF address 0)
+extern char __eh_frame_start[];  // (the same script) the end of the code and its constants (heap-trace's callers)
 }
 
 namespace {
@@ -99,13 +101,30 @@ void heldChange(long long bytes) {
     while (now > most && !g_heapHeldMost.compare_exchange_weak(most, now, std::memory_order_relaxed)) {
     }
 }
+// The overflow heap's place (made further down; 0 and 0 while there is none) and what the program holds of it: when
+// that is nothing at a game's end, its direct memory goes back to the system (ps4rt_heap_overflow_release).
+std::atomic<uintptr_t> g_overflowBase{0};
+std::atomic<size_t> g_overflowSize{0};
+std::atomic<long long> g_overflowHeld{0};
+inline bool inOverflow(const void* p) {
+    return reinterpret_cast<uintptr_t>(p) - g_overflowBase.load(std::memory_order_relaxed) <
+           g_overflowSize.load(std::memory_order_relaxed);
+}
 void heldMore(const void* p) {
-    if (p)
-        heldChange(static_cast<long long>(mspace_usable_size(p)));
+    if (p) {
+        const long long size = static_cast<long long>(mspace_usable_size(p));
+        heldChange(size);
+        if (inOverflow(p))
+            g_overflowHeld.fetch_add(size, std::memory_order_relaxed);
+    }
 }
 void heldLess(const void* p) {
-    if (p)
-        g_heapHeld.fetch_sub(static_cast<long long>(mspace_usable_size(p)), std::memory_order_relaxed);
+    if (p) {
+        const long long size = static_cast<long long>(mspace_usable_size(p));
+        g_heapHeld.fetch_sub(size, std::memory_order_relaxed);
+        if (inOverflow(p))
+            g_overflowHeld.fetch_sub(size, std::memory_order_relaxed);
+    }
 }
 
 // sceKernelDebugOutText doesn't format its arguments; vsnprintf doesn't allocate.
@@ -288,28 +307,29 @@ inline mspace getHeap() {
 // (148 MiB in Mario Kart: Double Dash!!), the allocation failed and the app crashed. Direct
 // memory is a separate 4.5 GiB pool (the GPU's); with FOOTERS, free and realloc find this heap
 // from the chunk itself.
+// (g_overflowBase and g_overflowSize, its place, are above with what is held of it.)
 mspace g_overflow = nullptr;
-uintptr_t g_overflowBase = 0;
-size_t g_overflowSize = 0;
+off_t g_overflowPhys = 0;  // its direct memory, to give it back (ps4rt_heap_overflow_release)
 // (01.06) 0: not tried yet, 1: a thread is making it, 2: made, or there was no memory for it.
 std::atomic<int> g_overflowState{0};
 // The thread making it (an allocation of its own meanwhile - a kernel call's - doesn't wait for itself).
 __attribute__((tls_model("initial-exec"))) thread_local bool t_makingOverflow = false;
 
-mspace makeOverflowHeap(const char* why);
+mspace makeOverflowHeap(const char* why, size_t request);
 
 // The overflow heap, made the first time it is needed. (01.06) A thread whose request fails while another thread is
 // making it waits until it is made (or there is no memory for it), a few milliseconds: until 01.05 it was given NULL
 // at once - v00.23's U6V4SA: the main heap filled up with small requests from several threads at once, every one but
 // the first got NULL, and Mesa (ralloc_size, a Vulkan pipeline's compilation) wrote through it.
-mspace overflowHeap(const char* why = "main heap full", bool early = false) {
+// (`request`: the bytes asked for that the main heap couldn't give, for the log; 0: none, the early making.)
+mspace overflowHeap(const char* why = "main heap full", bool early = false, size_t request = 0) {
     for (;;) {
         if (mspace msp = __atomic_load_n(&g_overflow, __ATOMIC_ACQUIRE))
             return msp;
         int state = 0;
         if (g_overflowState.compare_exchange_strong(state, 1, std::memory_order_acq_rel)) {
             t_makingOverflow = true;
-            mspace msp = makeOverflowHeap(why);
+            mspace msp = makeOverflowHeap(why, request);
             t_makingOverflow = false;
             // (An early try without direct memory then: the main heap's failure tries once more.)
             g_overflowState.store(msp || !early ? 2 : 0, std::memory_order_release);
@@ -334,7 +354,7 @@ inline void overflowEarly() {
         overflowHeap("main heap nearly full", true);
 }
 
-mspace makeOverflowHeap(const char* why) {
+mspace makeOverflowHeap(const char* why, size_t request) {
     const size_t sizes[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
     for (size_t size : sizes) {
         off_t phys = 0;
@@ -346,28 +366,80 @@ mspace makeOverflowHeap(const char* why) {
         if (ret != 0 || reinterpret_cast<uintptr_t>(base) < 0x400000000ull) {
             heapReport("[dolphin] heap: overflow heap: mapping %zu MiB of direct memory failed (0x%x, %p)\n",
                        size / MB, ret, base);
+            // ((01.97) Its direct memory back: it stayed taken, mapped nowhere or where the heap can't be.)
+            if (ret == 0)
+                sceKernelMunmap(base, size);
+            sceKernelReleaseDirectMemory(phys, size);
             continue;
         }
         mspace msp = create_mspace_with_base(base, size, 1);
-        if (!msp)
+        if (!msp) {
+            sceKernelMunmap(base, size);
+            sceKernelReleaseDirectMemory(phys, size);
             continue;
+        }
         g_overflowBase = reinterpret_cast<uintptr_t>(base);
         g_overflowSize = size;
+        g_overflowPhys = phys;
         __atomic_store_n(&g_overflow, msp, __ATOMIC_RELEASE);
-        heapReport("[dolphin] heap: %s (%lld MiB in use of %zu): overflow heap of %zu MiB of direct memory at %p\n",
+        // ((01.97) With the request that didn't fit: a big one, or a small one in a heap in pieces.)
+        heapReport("[dolphin] heap: %s (%lld MiB in use of %zu, a request of %zu KiB): overflow heap of %zu MiB of "
+                   "direct memory at %p\n",
                    why, g_heapHeld.load(std::memory_order_relaxed) / static_cast<long long>(MB), g_heapSize / MB,
-                   size / MB, base);
+                   request / 1024, size / MB, base);
         return msp;
     }
-    heapReport("[dolphin] heap: %s (%lld MiB in use of %zu) and no direct memory for an overflow heap\n", why,
-               g_heapHeld.load(std::memory_order_relaxed) / static_cast<long long>(MB), g_heapSize / MB);
+    heapReport("[dolphin] heap: %s (%lld MiB in use of %zu, a request of %zu KiB) and no direct memory for an "
+               "overflow heap\n",
+               why, g_heapHeld.load(std::memory_order_relaxed) / static_cast<long long>(MB), g_heapSize / MB,
+               request / 1024);
     return nullptr;
+}
+
+// (01.97) The overflow heap goes back to the system at a game's end when nothing is held in it
+// (ps4rt_heap_overflow_release below): until 01.96 its 512 MiB of direct memory - the GPU's pool - stayed taken until
+// the app closed, from the first heavy game on. So every use of it - a request served from it, one of its blocks
+// freed or resized - is counted while it lasts, and waits (200 microseconds at a time) while the heap is being given back; the
+// giving back waits for the uses in progress and looks again at what is held. Sequentially consistent on both sides:
+// a use either sees the closing or is seen by it.
+std::atomic<int> g_overflowBusy{0};
+std::atomic<bool> g_overflowClosing{false};
+__attribute__((tls_model("initial-exec"))) thread_local int t_overflowUses = 0;
+
+inline void overflowUseBegin() {
+    if (t_overflowUses++ > 0)
+        return;  // (a use inside a use: realloc's new block)
+    for (;;) {
+        g_overflowBusy.fetch_add(1);
+        if (!g_overflowClosing.load())
+            return;
+        g_overflowBusy.fetch_sub(1);
+        usleep(200);
+    }
+}
+inline void overflowUseEnd() {
+    if (--t_overflowUses == 0)
+        g_overflowBusy.fetch_sub(1);
+}
+
+// A request the main heap couldn't serve, from the overflow heap (made now when there is none): counted as held here,
+// inside the use.
+void* overflowAlloc(size_t size, size_t alignment, bool zeroed) {
+    overflowUseBegin();
+    void* p = nullptr;
+    if (mspace overflow = overflowHeap("main heap full", false, size)) {
+        p = alignment ? mspace_memalign(overflow, alignment, size) :
+            zeroed    ? mspace_calloc(overflow, 1, size) :
+                        mspace_malloc(overflow, size);
+        heldMore(p);
+    }
+    overflowUseEnd();
+    return p;
 }
 
 bool ownsPointer(const void* p) {
     const uintptr_t address = reinterpret_cast<uintptr_t>(p);
-    return (address >= g_heapBase && address < g_heapBase + g_heapSize) ||
-           (address >= g_overflowBase && address < g_overflowBase + g_overflowSize);
+    return (address >= g_heapBase && address < g_heapBase + g_heapSize) || inOverflow(p);
 }
 
 // The operation in progress, for error reports (thread-local: allocations happen on any thread).
@@ -443,6 +515,127 @@ void reportFailure(const char* what, size_t size) {
     }
 }
 
+// ---- (01.97) heap-trace: who holds what a game left in the heap ----
+// With the file /data/EmuSuNi/heap-trace (src/Log.cpp reads it at each game's start), every block of 4 KiB or more
+// (the file's number: another size) is noted when it is given - its size, when it was given and the code that asked:
+// the wrapper's caller and up to three more return addresses up its stack - and forgotten when it is freed. At the
+// game's end the log says, by caller, what was given during the game and is still held; at the next game's start,
+// what of that is held still (the frees that came late are gone by then). Off - no file -, it costs the load of one
+// atomic a call. The addresses are the ELF's: local/herramientas/auditoria-memoria/heap-trace-nombres.sh names them.
+struct TraceEntry {
+    uintptr_t ptr;       // 0: an empty slot
+    uint32_t size;       // its usable bytes
+    uint32_t epoch;      // when it was given (g_traceEpoch then: odd in a game, even in the menu)
+    uint32_t caller[4];  // ELF addresses; 0: none
+};
+constexpr size_t kTraceSlots = size_t{1} << 18;  // (8 MiB of the heap, taken the first time the trace is on)
+constexpr size_t kTraceMask = kTraceSlots - 1;
+TraceEntry* g_trace = nullptr;
+std::atomic<size_t> g_traceMin{0};  // 0: off; else blocks of this many bytes or more are noted
+pthread_mutex_t g_traceLock = PTHREAD_MUTEX_INITIALIZER;
+size_t g_traceUsed = 0;
+unsigned long long g_traceDropped = 0;  // blocks not noted: the table was full
+uint32_t g_traceEpoch = 0;
+uint32_t g_traceLastGame = 0;  // the epoch of the game that ended last (0: none since the trace went on)
+
+inline size_t traceSlot(uintptr_t ptr) {
+    return static_cast<size_t>(((ptr >> 4) * 0x9E3779B97F4A7C15ull) >> 40) & kTraceMask;
+}
+
+// Whether a word of a stack is where a call returns to: inside the program's code and right after a call
+// instruction (E8 rel32, or FF /2 with a ModRM of 2 to 7 bytes). An old word left on a stack seldom passes.
+bool afterCall(uintptr_t address) {
+    const uintptr_t low = reinterpret_cast<uintptr_t>(__text_start) + 64;
+    const uintptr_t high = reinterpret_cast<uintptr_t>(__eh_frame_start);
+    if (address < low || address >= high)
+        return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(address);
+    if (p[-5] == 0xE8)
+        return true;
+    static const int kBack[] = {2, 3, 4, 6, 7};
+    for (int back : kBack) {
+        if (p[-back] == 0xFF && ((p[-back + 1] >> 3) & 7) == 2)
+            return true;
+    }
+    return false;
+}
+
+// A block given (the wrappers, with t_caller set): noted when it is big enough.
+__attribute__((noinline)) void traceAdd(const void* p) {
+    const size_t size = mspace_usable_size(p);
+    if (size < g_traceMin.load(std::memory_order_relaxed))
+        return;
+    TraceEntry entry = {};
+    entry.ptr = reinterpret_cast<uintptr_t>(p);
+    entry.size = size > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(size);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(__text_start);
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(t_caller);
+    entry.caller[0] = static_cast<uint32_t>(caller - base);
+    // Up this thread's stack: the return addresses above the wrapper's own (which is t_caller), never past the
+    // stack's top (a stack that isn't known - a thread Sony's modules started -: 48 words, this call's own frames).
+    const auto* stack = static_cast<const uintptr_t*>(__builtin_frame_address(0));
+    const uintptr_t at = reinterpret_cast<uintptr_t>(stack);
+    const uintptr_t top = stackTop(at);
+    const uintptr_t room = top > at ? (top - at) / sizeof(uintptr_t) : 48;
+    const int words = room < 384 ? static_cast<int>(room) : 384;
+    bool past = false;
+    for (int i = 0, found = 1; i < words && found < 4; i++) {
+        const uintptr_t word = stack[i];
+        if (word == caller)
+            past = true;
+        else if (past && afterCall(word))
+            entry.caller[found++] = static_cast<uint32_t>(word - base);
+    }
+    pthread_mutex_lock(&g_traceLock);
+    if (g_trace && g_traceMin.load(std::memory_order_relaxed) != 0) {
+        entry.epoch = g_traceEpoch;
+        size_t i = traceSlot(entry.ptr);
+        while (g_trace[i].ptr != 0 && g_trace[i].ptr != entry.ptr)
+            i = (i + 1) & kTraceMask;
+        if (g_trace[i].ptr != 0)
+            g_trace[i] = entry;  // (its free wasn't seen: the same address given again)
+        else if (g_traceUsed >= kTraceSlots - kTraceSlots / 8)
+            g_traceDropped++;
+        else {
+            g_trace[i] = entry;
+            g_traceUsed++;
+        }
+    }
+    pthread_mutex_unlock(&g_traceLock);
+}
+
+// A block about to be freed or resized: forgotten. (Before the heap takes it back: its address may be another
+// thread's new block the moment after.)
+__attribute__((noinline)) void traceDel(const void* p) {
+    if (mspace_usable_size(p) < g_traceMin.load(std::memory_order_relaxed))
+        return;
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(p);
+    pthread_mutex_lock(&g_traceLock);
+    if (g_trace) {
+        size_t i = traceSlot(ptr);
+        while (g_trace[i].ptr != 0 && g_trace[i].ptr != ptr)
+            i = (i + 1) & kTraceMask;
+        if (g_trace[i].ptr == ptr) {
+            // Linear probing's removal: the entries after it move back over the hole when their own slot allows.
+            size_t j = i;
+            for (;;) {
+                j = (j + 1) & kTraceMask;
+                if (g_trace[j].ptr == 0)
+                    break;
+                const size_t home = traceSlot(g_trace[j].ptr);
+                if (i <= j ? (i < home && home <= j) : (i < home || home <= j))
+                    continue;
+                g_trace[i] = g_trace[j];
+                i = j;
+            }
+            g_trace[i].ptr = 0;
+            g_traceUsed--;
+        }
+    }
+    pthread_mutex_unlock(&g_traceLock);
+}
+inline bool tracing() { return g_traceMin.load(std::memory_order_relaxed) != 0; }
+
 struct ThreadDtor {
     void (*dtor)(void*);
     void* obj;
@@ -488,12 +681,14 @@ void* __wrap_malloc(size_t size) {
     void* p = t_arena ? mspace_malloc(t_arena, size) : nullptr;
     if (!p)
         p = mspace_malloc(getHeap(), size);
-    if (!p && size <= kOverflowMax)
-        if (mspace overflow = overflowHeap())
-            p = mspace_malloc(overflow, size);
+    if (p)
+        heldMore(p);
+    else if (size <= kOverflowMax)
+        p = overflowAlloc(size, 0, false);  // (counted as held there)
     if (!p)
         reportFailure("malloc", size);
-    heldMore(p);
+    else if (tracing())
+        traceAdd(p);
     overflowEarly();
     return p;
 }
@@ -512,8 +707,16 @@ void __wrap_free(void* ptr) {
         }
         return;
     }
+    if (tracing())
+        traceDel(ptr);
+    // ((01.97) A block of the overflow heap: a use of it, which its giving back waits for.)
+    const bool overflow = inOverflow(ptr);
+    if (overflow)
+        overflowUseBegin();
     heldLess(ptr);
     mspace_free(getHeap(), ptr);
+    if (overflow)
+        overflowUseEnd();
 }
 
 void* __wrap_calloc(size_t nelem, size_t size) {
@@ -523,12 +726,14 @@ void* __wrap_calloc(size_t nelem, size_t size) {
     void* p = t_arena ? mspace_calloc(t_arena, nelem, size) : nullptr;
     if (!p)
         p = mspace_calloc(getHeap(), nelem, size);
-    if (!p && size != 0 && nelem <= kOverflowMax / size)
-        if (mspace overflow = overflowHeap())
-            p = mspace_calloc(overflow, nelem, size);
+    if (p)
+        heldMore(p);
+    else if (size != 0 && nelem <= kOverflowMax / size)
+        p = overflowAlloc(nelem * size, 0, true);
     if (!p)
         reportFailure("calloc", nelem * size);
-    heldMore(p);
+    else if (tracing())
+        traceAdd(p);
     overflowEarly();
     return p;
 }
@@ -546,25 +751,41 @@ void* __wrap_realloc(void* ptr, size_t size) {
         }
         return nullptr;
     }
+    // ((01.97) heap-trace: the old block forgotten before the heap may take it back; what there is at the end -
+    // the new block, or the old one when no new one could be had - noted again.)
+    const bool traced = tracing();
+    if (traced && ptr)
+        traceDel(ptr);
+    // ((01.97) A block of the overflow heap resized or freed: a use of it, which its giving back waits for.)
+    const bool overflow = ptr && inOverflow(ptr);
+    if (overflow)
+        overflowUseBegin();
     if (ptr && size == 0) {
         heldLess(ptr);
         mspace_free(getHeap(), ptr);
+        if (overflow)
+            overflowUseEnd();
         return nullptr;
     }
     // With FOOTERS this grows the chunk inside the arena it came from (the mspace argument is
     // only used for new allocations); when that arena is full, move it to this thread's.
     const size_t held_before = ptr ? mspace_usable_size(ptr) : 0;
     void* p = ptr ? mspace_realloc(getHeap(), ptr, size) : nullptr;
-    if (p)
-        heldChange(static_cast<long long>(mspace_usable_size(p)) - static_cast<long long>(held_before));
+    if (p) {
+        // (The new block is in the heap the old one was in: dlmalloc resizes inside the chunk's own heap.)
+        const long long change = static_cast<long long>(mspace_usable_size(p)) - static_cast<long long>(held_before);
+        heldChange(change);
+        if (overflow)
+            g_overflowHeld.fetch_add(change, std::memory_order_relaxed);
+    }
     if (!p) {
         p = t_arena ? mspace_malloc(t_arena, size) : nullptr;
         if (!p)
             p = mspace_malloc(getHeap(), size);
-        if (!p && size <= kOverflowMax)
-            if (mspace overflow = overflowHeap())
-                p = mspace_malloc(overflow, size);
-        heldMore(p);
+        if (p)
+            heldMore(p);
+        else if (size <= kOverflowMax)
+            p = overflowAlloc(size, 0, false);
         if (p && ptr) {
             const size_t old_size = mspace_usable_size(ptr);
             memcpy(p, ptr, old_size < size ? old_size : size);
@@ -572,8 +793,12 @@ void* __wrap_realloc(void* ptr, size_t size) {
             mspace_free(getHeap(), ptr);
         }
     }
+    if (overflow)
+        overflowUseEnd();
     if (!p)
         reportFailure("realloc", size);
+    if (traced && (p || ptr))
+        traceAdd(p ? p : ptr);
     overflowEarly();
     return p;
 }
@@ -585,12 +810,14 @@ void* __wrap_memalign(size_t alignment, size_t size) {
     void* p = t_arena ? mspace_memalign(t_arena, alignment, size) : nullptr;
     if (!p)
         p = mspace_memalign(getHeap(), alignment, size);
-    if (!p && size <= kOverflowMax)
-        if (mspace overflow = overflowHeap())
-            p = mspace_memalign(overflow, alignment, size);
+    if (p)
+        heldMore(p);
+    else if (size <= kOverflowMax)
+        p = overflowAlloc(size, alignment, false);
     if (!p)
         reportFailure("memalign", size);
-    heldMore(p);
+    else if (tracing())
+        traceAdd(p);
     overflowEarly();
     return p;
 }
@@ -1018,7 +1245,199 @@ void ps4rt_heap_usage(size_t* in_use, size_t* most, size_t* size) {
     const long long held_most = g_heapHeldMost.load(std::memory_order_relaxed);
     *in_use = held > 0 ? static_cast<size_t>(held) : 0;
     *most = held_most > 0 ? static_cast<size_t>(held_most) : 0;
-    *size = g_heapSize + g_overflowSize;
+    *size = g_heapSize + g_overflowSize.load(std::memory_order_relaxed);
+}
+
+// (01.97) A game ended (src/Log.cpp's LogMemorySession, the menu's thread): the overflow heap's direct memory goes
+// back to the system when the program holds nothing of it - the next heavy game makes it again. 1: given back; 0:
+// there is none; -1: kept, and `text` says why (what is still held of it). `text` is for the log in every case.
+int ps4rt_heap_overflow_release(char* text, size_t size) {
+    if (size)
+        text[0] = 0;
+    mspace msp = __atomic_load_n(&g_overflow, __ATOMIC_ACQUIRE);
+    if (!msp) {
+        // There was no direct memory for it when it was wanted: the next game may try once more (until 01.96 that
+        // answer stood until the app closed).
+        int failed = 2;
+        if (g_overflowState.compare_exchange_strong(failed, 0))
+            g_overflowEarlyTried.store(false);
+        return 0;
+    }
+    if (g_overflowState.load() != 2)
+        return 0;
+    const size_t mib = g_overflowSize.load() / MB;
+    long long held = g_overflowHeld.load();
+    if (held != 0) {
+        snprintf(text, size, "kept, %lld KiB of its %zu MiB still held", held / 1024, mib);
+        return -1;
+    }
+    // No new use from here on; the ones in progress (a request being served, a block being freed: microseconds)
+    // waited for, at most 100 ms.
+    g_overflowClosing.store(true);
+    for (int i = 0; i < 500 && g_overflowBusy.load() != 0; i++)
+        usleep(200);
+    int result = -1;
+    held = g_overflowHeld.load();
+    if (g_overflowBusy.load() != 0)
+        snprintf(text, size, "kept, in use just now");
+    else if (held != 0)
+        snprintf(text, size, "kept, %lld KiB of its %zu MiB taken just now", held / 1024, mib);
+    else {
+        void* base = reinterpret_cast<void*>(g_overflowBase.load());
+        const size_t bytes = g_overflowSize.load();
+        const off_t phys = g_overflowPhys;
+        __atomic_store_n(&g_overflow, static_cast<mspace>(nullptr), __ATOMIC_RELEASE);
+        g_overflowSize = 0;
+        g_overflowBase = 0;
+        g_overflowPhys = 0;
+        destroy_mspace(msp);  // (its lock; its memory is ours to give back)
+        const int32_t unmapped = sceKernelMunmap(base, bytes);
+        const int32_t released = sceKernelReleaseDirectMemory(phys, bytes);
+        g_overflowEarlyTried.store(false);
+        g_overflowState.store(0);  // (made again when the main heap fills up again)
+        snprintf(text, size, "its %zu MiB of direct memory given back (%d, %d)", mib, unmapped, released);
+        result = 1;
+    }
+    g_overflowClosing.store(false);
+    return result;
+}
+
+// (01.97) heap-trace (above). A game starts: the trace on for blocks of `min_bytes` or more (0: off, and what was
+// noted forgotten). 1 when it is on.
+int ps4rt_heap_trace_game(size_t min_bytes) {
+    pthread_mutex_lock(&g_traceLock);
+    const size_t before = g_traceMin.load(std::memory_order_relaxed);
+    if (min_bytes != 0 && !g_trace) {
+        // (Straight from the heap, not through the wrappers: neither counted as held nor noted.)
+        g_trace = static_cast<TraceEntry*>(mspace_calloc(getHeap(), kTraceSlots, sizeof(TraceEntry)));
+        if (!g_trace)
+            min_bytes = 0;
+    } else if (g_trace && min_bytes != before) {
+        // Off, or another size: from nothing (a block noted under one size isn't looked for under another).
+        memset(g_trace, 0, kTraceSlots * sizeof(TraceEntry));
+        g_traceUsed = 0;
+        g_traceLastGame = 0;
+    }
+    if (min_bytes != 0) {
+        g_traceEpoch += (g_traceEpoch & 1) ? 2 : 1;  // (odd: a game)
+        g_traceDropped = 0;
+    }
+    g_traceMin.store(min_bytes, std::memory_order_relaxed);
+    pthread_mutex_unlock(&g_traceLock);
+    return min_bytes != 0;
+}
+
+// What was given during a game and is still held, by caller, a line each through `line`. `settled` 0: at the game's
+// end (and the menu's own blocks count apart from here on); 1: at the next game's start, what of the game before is
+// held still. Nothing when the trace is off.
+void ps4rt_heap_trace_report(int settled, void (*line)(const char*)) {
+    struct Group {
+        uint32_t caller[4];
+        uint32_t blocks, largest;
+        uint64_t bytes;
+    };
+    constexpr size_t kGroups = 16384, kTop = 24;
+    Group top[kTop] = {};
+    size_t tops = 0, groups_used = 0;
+    uint64_t bytes = 0, other_bytes = 0;
+    unsigned long long blocks = 0, other_blocks = 0, dropped = 0;
+    size_t min_bytes = 0, noted = 0;
+
+    pthread_mutex_lock(&g_traceLock);
+    min_bytes = g_traceMin.load(std::memory_order_relaxed);
+    const uint32_t wanted = settled ? g_traceLastGame : g_traceEpoch;
+    if (!g_trace || min_bytes == 0 || wanted == 0 || (wanted & 1) == 0) {
+        pthread_mutex_unlock(&g_traceLock);
+        return;
+    }
+    auto* groups = static_cast<Group*>(mspace_calloc(getHeap(), kGroups, sizeof(Group)));
+    if (groups) {
+        for (size_t i = 0; i < kTraceSlots; i++) {
+            const TraceEntry& entry = g_trace[i];
+            if (entry.ptr == 0 || entry.epoch != wanted)
+                continue;
+            bytes += entry.size;
+            blocks++;
+            // Its group: the first three callers (the fourth is the first block's, for the line).
+            size_t g = (entry.caller[0] * 0x9E3779B1u ^ entry.caller[1] * 0x85EBCA6Bu ^ entry.caller[2] * 0xC2B2AE35u) %
+                       kGroups;
+            size_t probes = 0;
+            while (groups[g].blocks != 0 &&
+                   (groups[g].caller[0] != entry.caller[0] || groups[g].caller[1] != entry.caller[1] ||
+                    groups[g].caller[2] != entry.caller[2]) &&
+                   probes < kGroups) {
+                g = (g + 1) % kGroups;
+                probes++;
+            }
+            if (groups[g].blocks == 0) {
+                if (groups_used >= kGroups - kGroups / 8) {  // (too many places: counted with "other places")
+                    other_bytes += entry.size;
+                    other_blocks++;
+                    continue;
+                }
+                groups_used++;
+                for (int c = 0; c < 4; c++)
+                    groups[g].caller[c] = entry.caller[c];
+            }
+            groups[g].blocks++;
+            groups[g].bytes += entry.size;
+            if (entry.size > groups[g].largest)
+                groups[g].largest = entry.size;
+        }
+        // The kTop groups that hold the most.
+        for (size_t g = 0; g < kGroups; g++) {
+            if (groups[g].blocks == 0)
+                continue;
+            size_t at = tops;
+            while (at > 0 && top[at - 1].bytes < groups[g].bytes)
+                at--;
+            if (at >= kTop) {
+                other_bytes += groups[g].bytes;
+                other_blocks += groups[g].blocks;
+                continue;
+            }
+            if (tops == kTop) {
+                other_bytes += top[kTop - 1].bytes;
+                other_blocks += top[kTop - 1].blocks;
+            } else
+                tops++;
+            for (size_t move = tops - 1; move > at; move--)
+                top[move] = top[move - 1];
+            top[at] = groups[g];
+        }
+        mspace_free(getHeap(), groups);
+    }
+    noted = g_traceUsed;
+    dropped = g_traceDropped;
+    if (!settled) {
+        g_traceLastGame = g_traceEpoch;
+        g_traceEpoch++;  // (even: the menu's own blocks from here on)
+    }
+    pthread_mutex_unlock(&g_traceLock);
+
+    // (The lines after the lock is let go: writing a line asks the heap for memory.)
+    char text[320];
+    const double mib = 1.0 / (1024.0 * 1024.0);
+    snprintf(text, sizeof(text),
+             "heap-trace: %s: %.1f MiB in %llu blocks of %zu bytes or more given during the game %s held (%zu blocks "
+             "noted in all, %llu not noted: the table full)%s",
+             settled ? "at the next game's start" : "at the game's end", static_cast<double>(bytes) * mib, blocks,
+             min_bytes, settled ? "are still" : "are", noted, dropped, groups ? "" : "; no memory for the list");
+    line(text);
+    for (size_t i = 0; i < tops; i++) {
+        int length = snprintf(text, sizeof(text), "heap-trace:   %.2f MiB in %u block%s (the largest %.2f MiB) from elf",
+                              static_cast<double>(top[i].bytes) * mib, top[i].blocks, top[i].blocks == 1 ? "" : "s",
+                              static_cast<double>(top[i].largest) * mib);
+        for (int c = 0; c < 4 && top[i].caller[c] != 0 && length < static_cast<int>(sizeof(text)) - 16; c++)
+            length += snprintf(text + length, sizeof(text) - static_cast<size_t>(length), "%s 0x%x", c ? " <" : "",
+                               top[i].caller[c]);
+        line(text);
+    }
+    if (other_blocks != 0) {
+        snprintf(text, sizeof(text), "heap-trace:   and %.2f MiB in %llu blocks from other places",
+                 static_cast<double>(other_bytes) * mib, other_blocks);
+        line(text);
+    }
 }
 
 // Threads (--wrap=pthread_create, toolchain/ps4-love-style.cmake). After the app's start, thread stacks are the

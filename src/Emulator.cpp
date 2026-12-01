@@ -31,8 +31,12 @@
 #include <orbis/libkernel.h>
 
 #include <libretro.h>
+#ifndef RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT
+#define RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT (72 | RETRO_ENVIRONMENT_EXPERIMENTAL)
+#endif
 
 #include "Achievements.h"
+#include "AchievementsDisc.h"  // ((02.04) a PlayStation disc's code before the core: Ps1DiscCode)
 #include "AchievementsSnes.h"
 #include "AchievementsUi.h"
 #include "Arcade.h"
@@ -54,6 +58,7 @@
 #include "MemoryGuard.h"
 #include "Multiplayer.h"
 #include "Naomi.h"
+#include "Friends.h"  // ((01.92) the friends: what we play, an invitation said in the game)
 #include "Netplay.h"
 #include "NetplayLibrary.h"
 #include "NetplayUi.h"
@@ -62,6 +67,9 @@
 #include "Pacing.h"
 #include "PS4Lang.h"
 #include "Portable.h"
+#include "Ps1Textures.h"
+#include "PspTextures.h"  // ((01.95) a PSP game's HD textures: their folders)
+#include "GameTextures.h"  // ((01.99) Texture Pack on or off: the game's own choice first, then the setting)
 #ifdef EMUSUNI_SATURN
 #include "SaturnTest.h"
 #endif
@@ -74,6 +82,7 @@
 #include "ThreeDsTextures.h"  // ((01.42) a game's Texture Pack: On / Off)
 #endif
 #include "Touchpad.h"
+#include "MenuShowcase.h"  // ((02.01) the Showcase style's loading screen)
 #include "Tour.h"
 #include "Upscaler.h"
 #ifdef EMUSUNI_VITA
@@ -269,13 +278,15 @@ bool s_variables_changed = false;
 // given but never declared, so the Dreamcast is given only its own; the others' are logged once.
 std::set<std::string> s_core_keys, s_undeclared_logged;
 // The core's disc changer (SET_DISK_CONTROL_(EXT_)INTERFACE: SwanStation's, Flycast's): the in-game
-// menu's Disc. The PlayStation's and the Dreamcast's only (FCEUmm keeps the Famicom Disk System's sides).
+// menu's Disc. The PlayStation's and the Dreamcast's only (FCEUmm keeps the Famicom Disk System's sides). (Discos
+// GameCube) And Dolphin's: a GameCube game on several discs (scripts/build-gamecube-core.sh) - it always starts from
+// disc 1 (a later disc doesn't start by itself), Dolphin giving its disc changer only in its load.
 retro_disk_control_ext_callback s_disk = {};
 bool s_disk_set = false;
 
 bool TakesDiscs()
 {
-  return s_system == SystemId::PS1 || s_system == SystemId::DC;
+  return s_system == SystemId::PS1 || s_system == SystemId::DC || IsGameCube(s_system);
 }
 
 // A core that stops at an option it is given but never declared (Flycast: verify, DEBUGBREAK; Azahar is kept to
@@ -297,6 +308,7 @@ int DiscIn()
 }
 bool s_render_video = true;
 std::array<uint16_t, MAX_PLAYERS> s_buttons{};  // the console's buttons per input port
+uint32_t s_turbo_pass = 0;  // (02.02) the passes the pads were read in: Controls' turbo (TurboDown)
 // The ROM for GET_GAME_INFO_EXT while the game loads.
 retro_game_info_ext s_info_ext = {};
 std::string s_info_path, s_info_dir, s_info_name, s_info_extension;
@@ -307,6 +319,27 @@ std::string s_message;  // the core's newest message (SET_MESSAGE), shown by the
 // change): the screen's line, in the player's language, not a toast.
 bool s_vita_loading = false;
 std::string s_vita_step;
+// ((01.94) Every console's loading screen (LoadingScreen): s_vita_step is also read by its thread while the core loads -
+// written and read under this lock -; the core's first picture (VideoRefresh) ends it in the game.)
+std::mutex s_loading_mutex;
+std::atomic<bool> s_first_picture{false};
+// ((01.94, the master: the loading screen's thread never on the GPU while a core uses it) Its thread draws a frame only
+// with this gate open, holding it meanwhile: a core's first call into the app's Vulkan interface (the queue, the frames'
+// index, its picture: VulkanLockQueue and the others below) closes it - waiting for the frame being drawn, if one is -,
+// and the thread draws no more until the next Start. Closed while no loading screen's thread runs (one atomic load).
+std::mutex s_loading_gate;
+std::atomic<bool> s_loading_gate_closed{true};
+void CloseLoadingGate()
+{
+  if (s_loading_gate_closed.load(std::memory_order_acquire))
+    return;
+  std::lock_guard gate(s_loading_gate);
+  s_loading_gate_closed.store(true, std::memory_order_release);
+}
+// ((01.94) What a 3DS game's load brought, from scripts/build-3ds-core.sh's lines (CoreLog): its texture pack's pictures
+// (-1: not said), its mods used. Said once the game shows (LoadNotice).
+int s_3ds_textures_found = -1;
+bool s_3ds_mods_used = false;
 #ifdef EMUSUNI_VITA
 // (01.67, the owner: "el touch aún no funciona bien (¿no puedes traducir el movimiento a la palanca?)") The PS Vita's
 // pointer: L3's short press turns it on or off (held, L3 is the PS TV's as before; with R3, the in-game menu). On, the
@@ -330,6 +363,12 @@ std::string s_ps1_disc_error;
 bool s_ps1_libcrypt = false;
 bool s_ps1_openbios = false;  // (00.90) no BIOS file found: the core's built-in OpenBIOS starts the game
 bool s_ps1_cooked = false;    // (00.90) a disc image of 2048-byte sectors: its films' and voices' sectors are lost
+// (01.95) HD Textures (src/Ps1Textures.h): the folders given to the core and the game's own name there, and what its
+// log said of them as the game loaded (CoreLog: 0 nothing - off -, 1 found, 2 none, 3 found but not used: MSAA; the
+// pictures found).
+std::string s_ps1_texture_folders, s_ps1_texture_name;
+int s_ps1_textures = 0;
+size_t s_ps1_texture_count = 0;
 // (00.23) Local multiplayer (src/Multiplayer.h): what decides the game's adapter for 3 or more players (read as it
 // starts; a PlayStation disc's code from the core's log as it loads, CoreLog), the adapter in its ports now, and
 // whether FCEUmm's expansion port got the Famicom's 4 player adapter in this session (the core keeps it from one game
@@ -343,6 +382,28 @@ double s_game_fps = 60.0988;
 Display* s_display = nullptr;
 retro_hw_render_callback s_hw_render = {};
 bool s_hw_vulkan = false;
+#ifdef EMUSUNI_GAMECUBE
+// (GameCube) Dolphin's Vulkan context negotiation (libretro's version 2, libretro_vulkan.h's layout): it makes its
+// Vulkan objects through create_device2, whose device wrapper here hands it the display's device - the app's only
+// one - instead of a new one (GameCube's start, before its context is reset).
+using GcCreateDeviceWrapper = VkDevice (*)(VkPhysicalDevice gpu, void* opaque, const VkDeviceCreateInfo* info);
+struct GcVulkanNegotiation
+{
+  int interface_type;
+  unsigned interface_version;
+  const VkApplicationInfo* (*get_application_info)();
+  bool (*create_device)(retro_vulkan_context*, VkInstance, VkPhysicalDevice, VkSurfaceKHR, PFN_vkGetInstanceProcAddr,
+                        const char**, unsigned, const char**, unsigned, const VkPhysicalDeviceFeatures*);
+  void (*destroy_device)();
+  VkInstance (*create_instance)(PFN_vkGetInstanceProcAddr, const VkApplicationInfo*, void*, void*);
+  bool (*create_device2)(retro_vulkan_context*, VkInstance, VkPhysicalDevice, VkSurfaceKHR, PFN_vkGetInstanceProcAddr,
+                         GcCreateDeviceWrapper, void*);
+};
+const GcVulkanNegotiation* s_gc_negotiation = nullptr;
+#ifndef RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER
+#define RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER 56  // (libretro.h's, newer than the app's copy)
+#endif
+#endif
 // The DS's and the 3DS's two screens (00.80, src/DualScreens.h): each core gives them side by side, always the same
 // picture, and the app places them as the screens' settings say (DrawScreens). R3 swaps them for as long as the game
 // runs (s_r3_swap: Swap Screens the other way; read by the drawing, which is the DS's own thread: atomic), until those
@@ -504,6 +565,26 @@ void PlugAdapter(const Multiplayer::Decision& decision, Multiplayer::Adapter bef
   LogF("players: %s: %s, up to %d players (%s)", when, Multiplayer::Name(decision.adapter),
        Multiplayer::MaxPlayers(decision.adapter), decision.reason.c_str());
 }
+
+// ((02.05, the owner: "Multitap: Automático / Puerto 1 / Puerto 2") The game's adapter: Multiplayer Adapter's setting
+// and, on the PlayStation, Multitap Port's. Online (match: the core's options agreed, the host's) the PlayStation's
+// Multitap is where the host's options put it, whatever this console's settings say: its pads plugged in where the
+// match's core reads them (a guest with another setting for the game had them plugged in by its own before).
+Multiplayer::Decision DecideAdapter(const std::string& key, bool match)
+{
+  const bool ps1 = s_system == SystemId::PS1;
+  Multiplayer::Decision decision = Multiplayer::Decide(Settings::Get("multiplayer_adapter", key), s_mp_game,
+                                                       ps1 ? Settings::Get("ps1_multitap_port", key) : "auto");
+  if (ps1 && match && Netplay::Active())
+  {
+    const auto mode = s_variables.find("swanstation_ControllerPorts_MultitapMode");
+    Multiplayer::Adapter host = Multiplayer::Adapter::None;
+    if (mode != s_variables.end() && Multiplayer::Ps1AdapterForMode(mode->second, &host) && host != decision.adapter)
+      decision = {host, "online: the host's Multitap (" + mode->second + "), this console's settings: " +
+                            Multiplayer::Name(decision.adapter)};
+  }
+  return decision;
+}
 // ---- The Game Boys ----
 // The Game Boy game's cartridge header: made for the Game Boy Color (0x143), with Super Game Boy
 // features (0x146).
@@ -610,6 +691,10 @@ std::string N64Code(const std::vector<uint8_t>& rom)
 // Ogre Battle 64 (NOBE, NOBJ) with its 2D backgrounds broken, misplaced or swapped "at random": pictures its RSP decodes
 // into the N64's memory (its JPEG task) where the RDP drew a frame before, which the GPU's late copy of that frame then
 // overwrites - a race that Accurate closes (no cartridge of it on the PC to try).
+// 02.04 (the player Welbery: FIFA black with its music on at a match's end; report H9VP74, FIFA 99 USA on v00.23: no
+// graphics task while the sound runs): FIFA 99 (N9FE, N9FP: "9F") - on the PC (E) black from its demo match's start
+// with Fast, the demo playing with Accurate. (FIFA 98 and FIFA Soccer 64 (E) played a match with Fast on the PC: not
+// listed.)
 struct N64AccurateTitle
 {
   const char *code, *name, *why;
@@ -622,6 +707,7 @@ const N64AccurateTitle* N64AccurateGame(const std::string& code)
       {"B5", "Biohazard 2", "with Fast it stays on a black screen: its effects read the picture back"},
       {"OB", "Ogre Battle 64",
        "with Fast its 2D backgrounds break: the GPU's late copy of a frame overwrites the pictures decoded there"},
+      {"9F", "FIFA 99", "with Fast the screen goes black with the music on as a match starts or ends"},
   };
   for (const N64AccurateTitle& game : GAMES)
   {
@@ -1047,6 +1133,14 @@ void CoreLog(enum retro_log_level level, const char* format, ...)
       s_mp_game.disc_code = end ? std::string(code, end) : std::string();
       UsageStats::SetDiscCode(s_mp_game.disc_code);  // (00.23: the anonymous statistics' game)
     }
+    // (01.95) HD Textures: what the core found (scripts/build-ps1-core.sh: "EmuSuNi: HD textures: 37 pictures for
+    // 'SLUS-00421' in ...", "... none for ...", "..., not used: antialiasing (MSAA x2) is on").
+    if (const char* hd = std::strstr(line, "EmuSuNi: HD textures: "))
+    {
+      hd += std::strlen("EmuSuNi: HD textures: ");
+      s_ps1_texture_count = std::strtoul(hd, nullptr, 10);
+      s_ps1_textures = std::strncmp(hd, "none ", 5) == 0 ? 2 : std::strstr(hd, "not used: antialiasing") ? 3 : 1;
+    }
   }
   // (01.05) PPSSPP's 30 FPS hack's games, from scripts/build-psp-core.sh's line for each compat.ini flag a game gets
   // ("gamedb: psp UCUS98737: GoWFramerateHack60 = true (compat.ini)"): PSP Frame Rate Auto's 30 FPS only for them.
@@ -1055,6 +1149,19 @@ void CoreLog(enum retro_log_level level, const char* format, ...)
   if (s_system == SystemId::PSP && std::strstr(line, "Bad memory access detected!") &&
       std::strstr(line, "Stopping emulation"))
     s_psp_stopped = true;
+  // ((01.94) A 3DS game's texture pack and mods, from scripts/build-3ds-core.sh's lines as it loads: "EmuSuNi:
+  // 3ds-custom-textures (01.42, a test): <N> textures for <title>...", "EmuSuNi: the game's update: ...; its mods
+  // (<folder>): used" and "EmuSuNi: its mods in folders of their own, above the main one (the first on top): <names>".
+  if (s_system == SystemId::THREEDS)
+  {
+    static constexpr const char* TEXTURES = "EmuSuNi: 3ds-custom-textures (01.42, a test): ";
+    if (const char* found = std::strstr(line, TEXTURES))
+      s_3ds_textures_found = std::atoi(found + std::strlen(TEXTURES));
+    if (std::strstr(line, "EmuSuNi: the game's update: ") && std::strstr(line, "): used"))
+      s_3ds_mods_used = true;
+    if (std::strstr(line, "EmuSuNi: its mods in folders of their own") && !std::strstr(line, "(the first on top): none"))
+      s_3ds_mods_used = true;
+  }
 }
 
 // The menus' settings as Snes9x's options.
@@ -1161,6 +1268,16 @@ void BuildN64Variables(const std::string& g)
   // Accurate play with it whatever the setting (N64AccurateGame).
   const bool accurate = Settings::Get("n64_sync", g) == "accurate" || N64AccurateGame(s_n64_code) != nullptr;
   s_variables[prefix + "parallel-rdp-synchronous"] = accurate ? "True" : "False";
+  // ((02.00, online for testers: Netplay::RulesFor) An online match: synchronous whatever the setting - what the RDP
+  // draws is in the N64's memory at the same moment on both consoles (asynchronous, the CPU may read it before).
+  // The host's options are the guest's: Netplay::AgreeOptions.)
+  if (Netplay::Active())
+    s_variables[prefix + "parallel-rdp-synchronous"] = "True";
+  // ((02.07, the owner's "Si" to the N64's rollback; testers: Netplay::N64RollbackOn) A match hosted here that rolls
+  // back: ParaLLEl-RDP's dither noise from the N64's Count and the pages it draws noted (scripts/build-n64-core.sh), so
+  // a rollback's frames leave the same memory - the host's options are the guest's, and say the match's rollback and
+  // checksum to every console (Netplay::GameLoaded).)
+  s_variables[prefix + "emusuni-rdp-sync"] = Netplay::Active() && Netplay::N64RollbackOn() ? "True" : "False";
   // The picture (ParaLLEl-RDP): the video chip's filters and the upscaling quirks are read again every
   // frame; Screen Effects at the next start.
   const bool aa = Settings::Get("n64_aa", g) != "off";
@@ -1302,6 +1419,11 @@ void BuildPs1Variables(const std::string& g)
 {
   const std::string p = "swanstation_";
   s_variables[p + "GPU_Renderer"] = "Vulkan";
+  // ((02.02, testers: "ps1-software=1" - Netplay::TestersPs1Software) An online match on the software renderer: its
+  // state saved without reading the VRAM back from the GPU (0.8 ms against 3.8 on the PC) - for a rollback's every frame.
+  // The host's options are the match's: Netplay::AgreeOptions.)
+  if (Netplay::Active() && Netplay::TestersPs1Software() && Netplay::TestersPs1Rollback() > 0)
+    s_variables[p + "GPU_Renderer"] = "Software";
   s_variables[p + "CPU_ExecutionMode"] = "Recompiler";
   s_variables[p + "MemoryCards_Card1Type"] = "Libretro";
   s_variables[p + "MemoryCards_Card2Type"] = "None";
@@ -1333,6 +1455,17 @@ void BuildPs1Variables(const std::string& g)
   s_variables[p + "CDROM_SeekSpeedup"] = speed;
   s_variables[p + "Controller1_ForceAnalog"] = Settings::Get("ps1_controller", g) == "analog" ? "true" : "false";
   s_variables[p + "Controller1_AnalogDPadInDigitalMode"] = "true";
+  // (01.95) HD Textures (src/Ps1Textures.h): the core's replacement of VRAM writes, from the folders found at the
+  // game's start (never the whole pack at once: scripts/build-ps1-core.sh); off, nothing of it runs. On, without
+  // Anti-Aliasing (4x by default): the core can't draw the pictures into a multisampled picture.
+  // ((01.99) The game's own choice from its Updates, DLC and Mods first, whatever its Apply To: GameTextures::On.)
+  const bool hd_textures = GameTextures::On(SystemId::PS1, g);
+  if (hd_textures)
+    s_variables[p + "GPU_MSAA"] = "1";
+  s_variables[p + "TextureReplacements_EnableVRAMWriteReplacements"] = hd_textures ? "true" : "false";
+  s_variables[p + "TextureReplacements_PreloadTextures"] = "false";
+  s_variables[p + "TextureReplacements_EmuSuNiFolders"] = s_ps1_texture_folders;
+  s_variables[p + "TextureReplacements_EmuSuNiName"] = s_ps1_texture_name;
 }
 
 // The game's picture is two screens: the DS's or the 3DS's.
@@ -1573,6 +1706,13 @@ void BuildNdsVariables(const std::string& g)
 // PPSSPP's options (the PSP): Vulkan on the app's device, the JIT (the IR interpreter if the PS4 won't
 // make its code executable), no fast memory (scripts/build-psp-core.sh), one picture per TV refresh,
 // a PSP-2000 with its memory stick, the network as PSP Online says. Every option the core reads is answered.
+// (01.95) A PSP game's texture pack for this start (scripts/build-psp-core.sh, src/PspTextures.h): its PSP HD Textures On
+// and the GPU memory for it (EnoughMemory); the GPU memory free when it was left out for want of it (-1: it wasn't); the
+// folders the core looks in (';' between them) for the game's own, named as its file (this name) or its disc's ID.
+bool s_psp_textures = false;
+int s_psp_textures_short = -1;
+std::string s_psp_texture_roots, s_psp_texture_name;
+
 void BuildPspVariables(const std::string& g)
 {
   const std::string p = "ppsspp_";
@@ -1605,7 +1745,11 @@ void BuildPspVariables(const std::string& g)
   set("texture_scaling_level", "disabled");
   set("texture_scaling_type", "xbrz");
   set("texture_deposterize", "disabled");
-  set("texture_replacement", "disabled");
+  // (01.95) The game's texture pack (EnoughMemory, src/PspTextures.h): on, the core looks for its folder - named as its
+  // file, else as its disc's ID - in these.
+  set("texture_replacement", s_psp_textures ? "enabled" : "disabled");
+  setenv("EMUSUNI_PSP_TEXTURES", s_psp_textures ? s_psp_texture_roots.c_str() : "", 1);
+  setenv("EMUSUNI_PSP_TEXTURES_NAME", s_psp_textures ? s_psp_texture_name.c_str() : "", 1);
   set("texture_filtering", "Auto");
   set("smart_2d_texture_filtering", "disabled");
   // PSP Resolution, Texture Sharpness, Texture Upscaling, Anti-Aliasing: each change applied while the game
@@ -2723,6 +2867,52 @@ void BuildJaguarVariables(const std::string& g)
 }
 #endif
 
+#ifdef EMUSUNI_GAMECUBE
+// (GameCube) Dolphin's options (libretro/dolphin's names): the JIT (x86-64: the PowerPC as the PS4's own code), the CPU
+// and the GPU on two threads (Dolphin's dual core: its CPU thread on core 3, scripts/build-gamecube-core.sh; its GPU
+// loop in retro_run, on the emulation thread), fastmem, no GameCube BIOS (Dolphin starts the game itself), DSP HLE,
+// Vulkan with hybrid ubershaders (a new effect draws at once through the ubershaders while its own shader is compiled
+// on the side: no stutter, as DolphinPS4 recommends on the PS4) and no OSD of Dolphin's own. The internal resolution
+// 2x (1280x1056) until it has a setting: /data/EmuSuNi/gamecube-resolution holds 1-3 to try another.
+void BuildGcVariables(const std::string& g)
+{
+  (void)g;
+  const std::string p = "dolphin_";
+  auto set = [&](const char* key, const std::string& value) { s_variables[p + key] = value; };
+  set("renderer", "Hardware");
+  set("cpu_core", "1");  // JIT64
+  set("main_cpu_thread", "enabled");
+  set("sync_gpu", "disabled");
+  set("fastmem", "enabled");
+  set("fastmem_arena", "enabled");
+  set("skip_gc_bios", "enabled");
+  set("dsp_hle", "enabled");
+  set("cpu_clock_rate", "1.00");
+  set("main_load_game_into_memory", "disabled");
+  set("fast_disc_speed", "disabled");
+  set("cheats_enabled", "enabled");
+  set("enable_rumble", "enabled");
+  set("osd_enabled", "disabled");
+  set("log_level", "3");  // warnings and errors
+  int scale = 2;
+  if (FILE* f = std::fopen((std::string(App::DATA_DIR) + "/gamecube-resolution").c_str(), "r"))
+  {
+    int value = 0;
+    if (std::fscanf(f, "%d", &value) == 1 && value >= 1 && value <= 3)
+      scale = value;
+    std::fclose(f);
+  }
+  set("efb_scale", std::to_string(scale));
+  set("shader_compilation_mode", "2");  // hybrid ubershaders (the core takes 3, asynchronous: gc-ubershaders-on keeps 2)
+  set("wait_for_shaders", "disabled");
+  set("widescreen_hack", "disabled");
+  // (26-11) The testers' PKG or the public one: the core's speed switches gc-fifo-batch, gc-fifo-copy, gc-gpu-lazy-flush
+  // and gc-mmu-plain are on in the first and off in the second; a file /data/EmuSuNi/<name>-off or -on turns one the
+  // other way (scripts/build-gamecube-core.sh, Common/EmuSuNi.h's TestersSwitch).
+  set("emusuni_testers", Netplay::TestersBuild() ? "enabled" : "disabled");
+}
+#endif
+
 void BuildVariables()
 {
   s_variables.clear();
@@ -2740,6 +2930,10 @@ void BuildVariables()
     BuildNdsVariables(s_game_id);
   else if (s_system == SystemId::PSP)
     BuildPspVariables(s_game_id);
+#ifdef EMUSUNI_GAMECUBE
+  else if (IsGameCube(s_system))
+    BuildGcVariables(s_game_id);
+#endif
   else if (IsFlycast(s_system))
     BuildDcVariables(s_game_id);
   else if (IsGpgx(s_system))
@@ -2786,6 +2980,7 @@ void BuildVariables()
 void VulkanSetImage(void*, const retro_vulkan_image* image, uint32_t semaphore_count,
                     const VkSemaphore* semaphores, uint32_t)
 {
+  CloseLoadingGate();  // ((01.94) the core uses the GPU: the loading screen's thread draws no more)
   if (!image)
     return;
   if (s_system == SystemId::THREEDS)
@@ -2814,11 +3009,13 @@ void VulkanSetImage(void*, const retro_vulkan_image* image, uint32_t semaphore_c
 
 uint32_t VulkanGetSyncIndex(void*)
 {
+  CloseLoadingGate();  // ((01.94) as VulkanSetImage's)
   return s_display->SyncIndex();
 }
 
 uint32_t VulkanGetSyncIndexMask(void*)
 {
+  CloseLoadingGate();
   return s_display->SyncIndexMask();
 }
 
@@ -2835,11 +3032,13 @@ void VulkanSetCommandBuffers(void*, uint32_t count, const VkCommandBuffer*)
 
 void VulkanWaitSyncIndex(void*)
 {
+  CloseLoadingGate();
   s_display->WaitSyncIndex();
 }
 
 void VulkanLockQueue(void*)
 {
+  CloseLoadingGate();
   // ((01.87) The "gpu:" line's longest hold by a core: the core's code that took the lock, where this returns to.)
   s_display->LockQueue(__builtin_return_address(0));
 }
@@ -2851,6 +3050,7 @@ void VulkanUnlockQueue(void*)
 
 void VulkanSetSignalSemaphore(void*, VkSemaphore semaphore)
 {
+  CloseLoadingGate();
   s_display->SignalSemaphore(semaphore);
 }
 
@@ -2908,6 +3108,18 @@ bool Environment(unsigned command, void* data)
   case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
     static_cast<retro_log_callback*>(data)->log = CoreLog;
     return true;
+  case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT:
+  {
+    // (02.00, PS1 online for testers) What online play's state being loaded is (Netplay::SavestateContext): a
+    // rollback's own (this very instance's) lets SwanStation keep its recompiler's code and skip its backup save - a
+    // load 4-5 times cheaper (12 ms -> 2.1-3.1 on the PC, the same states after it: local/trabajo-ps1n64/medir). The
+    // PS1's only: the other cores as ever (their matches' levels).
+    const int context = s_system == SystemId::PS1 ? Netplay::SavestateContext() : -1;
+    if (context < 0 || !data)
+      return false;
+    *static_cast<int*>(data) = context;
+    return true;
+  }
   case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
     // 1: draw the picture, 2: make the sound.
     // (00.23: online, a rollback's frames run again undrawn when the console's rules allow it: Netplay::SkipVideo.)
@@ -2917,7 +3129,7 @@ bool Environment(unsigned command, void* data)
     // otherwise from a state without them) and no BIOS (scripts/build-atari-cores.sh). Not the 2600's: Stella's state
     // would grow to 1 MiB.
     *static_cast<int*>(data) =
-        (s_render_video && !Netplay::SkipVideo() ? 1 : 0) | 2 |
+        (s_render_video && !Netplay::SkipVideo() ? 1 : 0) | (Netplay::SkipAudio() ? 0 : 2) |
         (Netplay::Active() && (s_system == SystemId::ARCADE || s_system == SystemId::A7800) ? 4 : 0);
     return true;
   case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
@@ -2944,6 +3156,7 @@ bool Environment(unsigned command, void* data)
     const size_t length = std::strlen(message->msg);
     if (IsVita(s_system) && length > 3 && std::strcmp(message->msg + length - 3, "...") == 0)
     {
+      std::lock_guard lock(s_loading_mutex);  // ((01.94) the loading screen's thread reads it)
       s_vita_step = message->msg;
       return true;
     }
@@ -2987,8 +3200,21 @@ bool Environment(unsigned command, void* data)
     return true;
   }
   case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+#ifdef EMUSUNI_GAMECUBE
+    // (GameCube) Dolphin's: kept, to hand it the display's device before its context is reset.
+    if (IsGameCube(s_system))
+      s_gc_negotiation = static_cast<const GcVulkanNegotiation*>(data);
+#endif
     // The device was made through ParaLLEl-RDP's own negotiation when the app started.
     return s_display && s_display->SharesVulkan();
+#ifdef EMUSUNI_GAMECUBE
+  case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
+    // (GameCube) Dolphin asks which renderer to try first: Vulkan, the only one here (else it tries OpenGL's first).
+    if (!IsGameCube(s_system) || !s_display || !s_display->SharesVulkan())
+      return false;
+    *static_cast<unsigned*>(data) = RETRO_HW_CONTEXT_VULKAN;
+    return true;
+#endif
   case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
     if (!s_hw_vulkan)
       return false;
@@ -3113,7 +3339,10 @@ bool Environment(unsigned command, void* data)
 void VideoRefresh(const void* pixels, unsigned width, unsigned height, size_t pitch)
 {
   if (pixels)
+  {
     StartGuard::Picture();  // (the start watchdog: a picture came)
+    s_first_picture.store(true, std::memory_order_relaxed);  // ((01.94) the loading screen ends)
+  }
   // ((01.66) The PS Vita: a picture by the CPU while it prepares the game, by the GPU once the game runs.)
   if (pixels && IsVita(s_system))
     s_vita_loading = pixels != RETRO_HW_FRAME_BUFFER_VALID;
@@ -4864,9 +5093,9 @@ bool SaveState(int slot)
   if (!WriteDataFile(path, state.data(), size))
     return false;
   // A Dreamcast game on several discs: the disc in it with the state (Flycast's states don't hold it; LoadState puts
-  // it in first).
+  // it in first). (Discos GameCube) A GameCube game's the same: Dolphin's states don't hold it either.
   const std::string disc = path + ".disc";
-  if (s_system == SystemId::DC && DiscCount() > 1)
+  if ((s_system == SystemId::DC || IsGameCube(s_system)) && DiscCount() > 1)
     WriteTextFile(disc, std::to_string(DiscIn()));
   else
     std::remove(disc.c_str());
@@ -4988,10 +5217,11 @@ bool LoadState(int slot)
   // The state's disc first (a Dreamcast game on several discs: a state of disc 1 run over disc 2 goes
   // on with the wrong disc; SwanStation's states change the disc themselves). Flycast changes it with
   // the lid closed in one call, its emulation stopped meanwhile (scripts/build-dc-core.sh); the disc
-  // before goes back in when the state can't be loaded.
+  // before goes back in when the state can't be loaded. (Discos GameCube) Dolphin the same way, between
+  // two frames (scripts/build-gamecube-core.sh: DVDInterface::EmuSuNiSetDiscNow).
   int disc_before = -1;
   std::vector<uint8_t> machine;  // (as it was: put back when the state fails, the disc changes unseen)
-  if (s_system == SystemId::DC && DiscCount() > 1 && s_disk.set_image_index)
+  if ((s_system == SystemId::DC || IsGameCube(s_system)) && DiscCount() > 1 && s_disk.set_image_index)
   {
     const std::string saved = ReadTextFile(Saves::StatePath(s_game_id, slot) + ".disc");
     const int disc = saved.empty() ? -1 : std::atoi(saved.c_str());
@@ -5203,10 +5433,43 @@ void LogPacing(Stats& stats, const Display::FlipState& flip)
 // its name, the core's step in the player's language, a bar whose light runs along it and how long it has taken. The
 // core prepares the game inside its run, some seconds in one: the screen then stays as it was drawn, which reads well
 // still (the bar a bar, its light where it stopped).
-void DrawVitaLoading(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::string& title, ImTextureID cover,
-                     float cover_aspect, float seconds)
+// ((01.94, the owner: «poner una barra de carga ... a veces no sé si carga o si se bugeó») Every console's since
+// (LoadingScreen, below), as LoadingLook says: the console's name over the game's, the card's name when there is no
+// cover, the step and its note, and a real bar - filled as far as the load is - when the core says how far it is.)
+struct LoadingLook
+{
+  std::string label;       // over the game's name: "PS VITA", "NINTENDO 3DS"
+  std::string card;        // the card's name when there is no cover: "PS Vita"
+  std::string step;        // in the player's language
+  std::string note;        // under it ("": none), in the player's language
+  float progress = -1.0f;  // 0..1: the bar filled that far, and its percent; below 0: not known (the light runs)
+  uint32_t color = 0x2F6BFF;  // ((02.01) the console's: the Showcase style's look is tinted with it)
+};
+
+void DrawLoading(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::string& title, ImTextureID cover,
+                 float cover_aspect, float seconds, const LoadingLook& look)
 {
   const float W = static_cast<float>(Display::WIDTH), H = static_cast<float>(Display::HEIGHT);
+  if (const int new_look = MenuShowcase::LoadingLook().load(std::memory_order_relaxed); new_look == 1 || new_look == 2)
+  {
+    // ((02.01) The Showcase style's: the logo, a curve whose light runs along it (filled as far as the load is), the
+    // step and the time, the game's card - in the console's colour (src/MenuShowcase.h).)
+    MenuShowcase::Loading showcase;
+    showcase.label = look.label;
+    showcase.title = title;
+    showcase.step = look.step;
+    showcase.note = look.note;
+    showcase.progress = look.progress;
+    showcase.seconds = seconds;
+    showcase.cover = cover;
+    showcase.cover_aspect = cover_aspect;
+    showcase.color = look.color;
+    if (new_look == 2)
+      MenuShowcase::DrawLoadingCollection(dl, regular, bold, W, H, showcase);  // ((02.01) Collection's)
+    else
+      MenuShowcase::DrawLoading(dl, regular, bold, W, H, showcase);
+    return;
+  }
   const auto rgba = [](uint32_t rgb, float alpha) {
     return IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, static_cast<int>(std::clamp(alpha, 0.0f, 1.0f) * 255));
   };
@@ -5231,40 +5494,48 @@ void DrawVitaLoading(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::s
     for (int band = 1; band <= 8; band++)  // (eight faint layers from the top: a gradient without a line)
       dl->AddRectFilled(c0, ImVec2(c1.x, c0.y + ch * static_cast<float>(band) / 8.0f), rgba(0x4C78E0, 0.045f), 18.0f,
                         ImDrawFlags_RoundCornersTop);
-    const char* name = "PS Vita";
-    const ImVec2 size = bold->CalcTextSizeA(64, FLT_MAX, 0.0f, name);
-    dl->AddText(bold, 64, ImVec2(cc.x - size.x * 0.5f, cc.y - size.y * 0.5f), rgba(0xFFFFFF, 0.92f), name);
+    // (The console's name; smaller when it is wider than the card: "Nintendo 3DS".)
+    const char* name = look.card.c_str();
+    float name_size = 64.0f;
+    ImVec2 size = bold->CalcTextSizeA(name_size, FLT_MAX, 0.0f, name);
+    if (size.x > cw - 48.0f && size.x > 0.0f)
+    {
+      name_size = std::max(28.0f, name_size * (cw - 48.0f) / size.x);
+      size = bold->CalcTextSizeA(name_size, FLT_MAX, 0.0f, name);
+    }
+    dl->AddText(bold, name_size, ImVec2(cc.x - size.x * 0.5f, cc.y - size.y * 0.5f), rgba(0xFFFFFF, 0.92f), name);
   }
   dl->AddRect(c0, c1, rgba(LIGHT, 0.35f), 18.0f, 0, 2.0f);
   // The words: the console, the game's name (two lines at most), the step, its note when it is a long one.
   const float x = W * 0.30f + 480.0f * 0.5f + 150.0f, width = W - 140.0f - x;
   float y = cc.y - 170.0f;
-  dl->AddText(bold, 30, ImVec2(x, y), rgba(LIGHT, 1), "PS VITA");
+  dl->AddText(bold, 30, ImVec2(x, y), rgba(LIGHT, 1), look.label.c_str());
   y += 52.0f;
   const ImVec2 title_size = bold->CalcTextSizeA(56, FLT_MAX, width, title.c_str());
   dl->PushClipRect(ImVec2(x, y), ImVec2(x + width, y + 56.0f * 2.4f), true);
   dl->AddText(bold, 56, ImVec2(x, y), rgba(0xFFFFFF, 1), title.c_str(), nullptr, width);
   dl->PopClipRect();
   y += std::min(title_size.y, 56.0f * 2.4f) + 34.0f;
-  const std::string step = PS4Lang::T(s_vita_step.empty() ? "Preparing the title..." : s_vita_step);
-  dl->AddText(regular, 34, ImVec2(x, y), rgba(0xFFFFFF, 0.88f), step.c_str(), nullptr, width);
+  dl->AddText(regular, 34, ImVec2(x, y), rgba(0xFFFFFF, 0.88f), look.step.c_str(), nullptr, width);
   y += 52.0f;
-  const bool long_step = s_vita_step.rfind("Installing", 0) == 0 || s_vita_step == "Preparing the firmware...";
-  if (long_step)
-  {
-    const std::string note = PS4Lang::T("Only the first time: it can take a few minutes");
-    dl->AddText(regular, 26, ImVec2(x, y), rgba(LIGHT, 0.75f), note.c_str(), nullptr, width);
-  }
+  if (!look.note.empty())
+    dl->AddText(regular, 26, ImVec2(x, y), rgba(LIGHT, 0.75f), look.note.c_str(), nullptr, width);
   y += 64.0f;
-  // The bar: its track, and a light running along it every 1.8 s (quiet when the core holds the screen).
+  // The bar: its track, and a light running along it every 1.8 s (quiet when the core holds the screen). ((01.94) When
+  // the core says how far its load is: filled that far, the light along the filled part.)
   const float bar_w = std::min(width, 760.0f), bar_h = 10.0f;
   dl->AddRectFilled(ImVec2(x, y), ImVec2(x + bar_w, y + bar_h), rgba(0xFFFFFF, 0.12f), bar_h * 0.5f);
+  const bool known = look.progress >= 0.0f;
+  const float done = std::clamp(look.progress, 0.0f, 1.0f);
+  const float fill = known ? bar_w * done : bar_w;
+  if (known && fill >= 1.0f)
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + std::max(fill, bar_h), y + bar_h), rgba(BLUE, 1), bar_h * 0.5f);
   const float run = std::fmod(seconds, 1.8f) / 1.8f, light = 240.0f;
-  const float l0 = x - light + (bar_w + light) * run;
-  const float a0 = std::max(x, l0), a1 = std::min(x + bar_w, l0 + light);
+  const float l0 = x - light + (fill + light) * run;
+  const float a0 = std::max(x, l0), a1 = std::min(x + fill, l0 + light);
   if (a1 > a0)
   {
-    dl->PushClipRect(ImVec2(x, y), ImVec2(x + bar_w, y + bar_h), true);
+    dl->PushClipRect(ImVec2(x, y), ImVec2(x + fill, y + bar_h), true);
     const float mid = l0 + light * 0.5f;
     dl->AddRectFilledMultiColor(ImVec2(l0, y), ImVec2(mid, y + bar_h), rgba(BLUE, 0.0f), rgba(LIGHT, 1),
                                 rgba(LIGHT, 1), rgba(BLUE, 0.0f));
@@ -5272,10 +5543,348 @@ void DrawVitaLoading(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::s
                                 rgba(BLUE, 0.0f), rgba(LIGHT, 1));
     dl->PopClipRect();
   }
-  char elapsed[16];
+  char elapsed[32];
   const int whole = static_cast<int>(seconds);
-  std::snprintf(elapsed, sizeof(elapsed), "%d:%02d", whole / 60, whole % 60);
+  if (known)
+    std::snprintf(elapsed, sizeof(elapsed), "%d%%   %d:%02d", static_cast<int>(done * 100.0f), whole / 60, whole % 60);
+  else
+    std::snprintf(elapsed, sizeof(elapsed), "%d:%02d", whole / 60, whole % 60);
   dl->AddText(regular, 26, ImVec2(x + bar_w + 22.0f, y - 10.0f), rgba(0xFFFFFF, 0.55f), elapsed);
+}
+
+// The PS Vita's: its name, the core's step (in the player's language) and, for a long one, its note.
+void DrawVitaLoading(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::string& title, ImTextureID cover,
+                     float cover_aspect, float seconds)
+{
+  std::string vita_step;
+  {
+    std::lock_guard lock(s_loading_mutex);  // ((01.94) the loading screen's thread draws it too)
+    vita_step = s_vita_step;
+  }
+  LoadingLook look;
+  look.label = "PS VITA";
+  look.card = "PS Vita";
+#ifdef EMUSUNI_VITA
+  look.color = GetSystem(SystemId::VITA).color;
+#endif
+  look.step = PS4Lang::T(vita_step.empty() ? "Preparing the title..." : vita_step);
+  const bool long_step = vita_step.rfind("Installing", 0) == 0 || vita_step == "Preparing the firmware...";
+  if (long_step)
+    look.note = PS4Lang::T("Only the first time: it can take a few minutes");
+  DrawLoading(dl, regular, bold, title, cover, cover_aspect, seconds, look);
+}
+
+#ifdef EMUSUNI_OPENBOR
+// ((01.94) OpenBOR's own loading bar while its load_game runs the engine's start - the models it has loaded, of all -:
+// scripts/build-openbor-core.sh's retro_emusuni_loading (two numbers, read from the loading screen's thread). This weak
+// one stands in for a core before it: not known, the light runs.)
+extern "C" __attribute__((weak)) int openbor_retro_emusuni_loading(int* value, int* max)
+{
+  *value = -1;
+  *max = 0;
+  return 0;
+}
+#endif
+#ifdef EMUSUNI_3DS
+// ((02.02, the owner: «una barra de carga cuando uno carga un mods o texturas») The 3DS's: what its load_game goes
+// through - 1 its texture pack's pictures (*done of *total; total 0: not known yet), 2 its mods' files (*done; no
+// total), 0 nothing -, read from the loading screen's thread (scripts/build-3ds-core.sh: the 3DS session's, atomics).
+// This weak one stands in for a core before it: nothing, the light runs.
+extern "C" __attribute__((weak)) int emusuni_3ds_loading(int* done, int* total)
+{
+  *done = 0;
+  *total = 0;
+  return 0;
+}
+#endif
+
+// ((01.94, the owner: «poner una barra de carga de los mods o algo que indique que cargaron porque a veces no sé si
+// carga o si se bugeó») The loading screen of every console's start, the PS Vita's look (DrawLoading): the game's cover
+// (the menu's: SetStartCover), its name, the step, the light running along the bar - a real bar where the core says
+// how far its load is (OpenBOR's) - and the time since the start; after 20 s, a line that it is still loading.
+//  - While the emulation thread is inside one long call - the game's file read, the core's load_game (OpenBOR's whole
+//    .pak, a 3DS game's texture pack's list, a disc...): Start before it, Stop after it - a thread of its own draws it
+//    about 30 times a second. Display and ImGui are then that thread's alone (as DrawWorker's): the emulation thread
+//    touches neither until Stop has returned.
+//  - The thread draws only while no core uses the GPU through the app (s_loading_gate: the first call into the app's
+//    Vulkan interface ends its frames). Before a core sets up its renderer - the 3DS loads its game there, its texture
+//    pack's list too -, one frame on the emulation thread with the line that it is still loading (Hold): it stays on
+//    the screen meanwhile.
+//  - In the game, until the core's first picture: DrawInGame (the PS Vita's own screen goes on as before).
+//  - Nothing in the first 0.35 s since the start: a quick start shows nothing of it.
+// The cover's texture lives as long as the game (the PS Vita's screen shows it in the game too).
+class LoadingScreen
+{
+public:
+  LoadingScreen(Display& display, ImFont* regular, ImFont* bold, const Library::Game& game)
+      : m_display(display), m_regular(regular), m_bold(bold), m_title(game.title), m_system(game.system),
+        m_since(Clock::now())
+  {
+    s_first_picture.store(false, std::memory_order_relaxed);
+    const System& system = GetSystem(game.system);
+    m_card = system.name ? system.name : "";
+    m_label = m_card;
+    for (char& c : m_label)
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    // (Translated here, on the emulation thread: the thread only reads them.)
+    m_starting = PS4Lang::T("Starting the game...");
+    m_note = PS4Lang::T("Still loading: a big game can take a minute or more");
+    m_step_files = PS4Lang::T("Looking through the game's files...");  // (OpenBOR's first step)
+    m_step_pack = PS4Lang::T("Loading the texture pack...");  // ((02.02) the 3DS's, with its count)
+    m_step_mods = PS4Lang::T("Loading the mods...");
+    if (s_start_cover_game == game.key && !s_start_cover_path.empty())
+    {
+      ImageRGBA picture;
+      if (LoadPicture(s_start_cover_path, &picture, 640, 640) && picture.width > 0 && picture.height > 0)
+      {
+        m_cover = display.CreateTexture(picture.pixels.data(), picture.width, picture.height);
+        m_cover_aspect = static_cast<float>(picture.width) / static_cast<float>(picture.height);
+      }
+      LogF("game: the loading screen's cover %s", m_cover ? s_start_cover_path.c_str() : "couldn't be read");
+    }
+    s_start_cover_game.clear();
+    s_start_cover_path.clear();
+  }
+  ~LoadingScreen()
+  {
+    Stop();
+    if (m_cover)
+      m_display.DestroyTexture(m_cover);
+  }
+  LoadingScreen(const LoadingScreen&) = delete;
+  LoadingScreen& operator=(const LoadingScreen&) = delete;
+
+  // Its thread draws it with this step (English, a text that lives as long as the program) until Stop.
+  void Start(const char* step)
+  {
+    Stop();
+    m_what = step;
+    m_step = PS4Lang::T(step);
+    m_quit = false;
+    m_drawn = 0;
+    m_began = Clock::now();
+    s_loading_gate_closed.store(false, std::memory_order_release);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1 << 20);  // Mesa's submits and ImGui (as DrawWorker's)
+    m_started = pthread_create(&m_thread, &attr, &LoadingScreen::Main, this) == 0;
+    pthread_attr_destroy(&attr);
+    if (!m_started)
+      LogF("game: the loading screen's thread couldn't start: none while %s", step);
+  }
+  // Its thread done: Display and ImGui the emulation thread's again.
+  void Stop()
+  {
+    if (!m_started)
+      return;
+    {
+      std::lock_guard lock(m_mutex);
+      m_quit = true;
+    }
+    m_wake.notify_all();
+    pthread_join(m_thread, nullptr);
+    m_started = false;
+    s_loading_gate_closed.store(true, std::memory_order_release);
+    if (m_drawn > 0 || m_gpu_closed)
+      LogF("game: the loading screen drawn %d times in %.1f s (%s)%s", m_drawn,
+           std::chrono::duration<double>(Clock::now() - m_began).count(), m_what,
+           m_gpu_closed ? "; it stopped there: the core used the GPU" : "");
+    m_gpu_closed = false;
+  }
+  // One frame now, on the emulation thread (no thread of its own runs), with the line that it is still loading - unless
+  // nothing of it was shown and the start has been quick -: before a call that keeps the screen as it is for long (a
+  // core setting up its renderer; the 3DS loads its game there, always worth it).
+  void Hold()
+  {
+    const float seconds = Seconds();
+    if (m_started || IsVita(m_system) ||
+        (m_frames == 0 && seconds < SHOW_AFTER && m_system != SystemId::THREEDS))
+      return;
+    ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+    m_display.BeginFrame();
+    ImGui::NewFrame();
+    LoadingLook look = Look(seconds, m_step, -1.0f);
+    look.note = m_note;
+    DrawLoading(ImGui::GetBackgroundDrawList(), m_regular, m_bold, m_title, m_cover, m_cover_aspect, seconds, look);
+    ImGui::Render();
+    m_display.EndFrame();
+    m_frames++;
+    LogF("game: the loading screen held at %.1f s (%s)", seconds, m_what);
+  }
+  // In the game: drawn instead of the picture (true) while the core has shown none - not the PS Vita's (its own).
+  bool DrawInGame(ImDrawList* dl) const
+  {
+    if (IsVita(m_system) || s_first_picture.load(std::memory_order_relaxed))
+      return false;
+    const float seconds = Seconds();
+    if (seconds < SHOW_AFTER)
+      return false;
+    Draw(dl, seconds, m_starting, -1.0f);
+    return true;
+  }
+  ImTextureID Cover() const { return m_cover; }
+  float CoverAspect() const { return m_cover_aspect; }
+  Clock::time_point Since() const { return m_since; }
+
+private:
+  static constexpr float SHOW_AFTER = 0.35f;  // (seconds since the start)
+  static constexpr float NOTE_AFTER = 20.0f;
+
+  float Seconds() const { return std::chrono::duration<float>(Clock::now() - m_since).count(); }
+  void Draw(ImDrawList* dl, float seconds, const std::string& step, float progress) const
+  {
+    if (IsVita(m_system))
+    {
+      DrawVitaLoading(dl, m_regular, m_bold, m_title, m_cover, m_cover_aspect, seconds);
+      return;
+    }
+    DrawLoading(dl, m_regular, m_bold, m_title, m_cover, m_cover_aspect, seconds, Look(seconds, step, progress));
+  }
+  LoadingLook Look(float seconds, const std::string& step, float progress) const
+  {
+    LoadingLook look;
+    look.label = m_label;
+    look.card = m_card;
+    look.color = GetSystem(m_system).color;
+    look.step = step;
+    if (seconds >= NOTE_AFTER)
+      look.note = m_note;
+    look.progress = progress;
+    return look;
+  }
+  // How far the core's load is (0..1; below 0: not known), and its step when the core says which (*step: else as it
+  // was). OpenBOR's two: its engine's detection (the .pak's files looked through), then its engine's start (the models
+  // loaded).
+  float Progress(const std::string** step) const
+  {
+#ifdef EMUSUNI_OPENBOR
+    if (m_system == SystemId::OPENBOR)
+    {
+      int value = -1, max = 0;
+      const int now = openbor_retro_emusuni_loading(&value, &max);
+      if (now == 1)
+        *step = &m_step_files;
+      if (now >= 1 && value >= 0 && max > 0)
+        return std::clamp(static_cast<float>(value) / static_cast<float>(max), 0.0f, 1.0f);
+    }
+#else
+    (void)step;
+#endif
+#ifdef EMUSUNI_3DS
+    // ((02.02) The 3DS's: its texture pack's pictures listed of all - a real bar -, or its mods' files gone through.)
+    if (m_system == SystemId::THREEDS)
+    {
+      int done = 0, total = 0;
+      const int now = emusuni_3ds_loading(&done, &total);
+      if (now == 1 || now == 2)
+      {
+        m_step_count = (now == 1 ? m_step_pack : m_step_mods) + "  " + std::to_string(std::max(done, 0)) +
+                       (now == 1 && total > 0 ? " / " + std::to_string(total) : std::string());
+        *step = &m_step_count;
+        if (now == 1 && total > 0)
+          return std::clamp(static_cast<float>(done) / static_cast<float>(total), 0.0f, 1.0f);
+      }
+    }
+#endif
+    return -1.0f;
+  }
+  // A frame of its thread's, with the gate held; false: the gate is closed (a core uses the GPU), none drawn.
+  bool DrawFrame(float seconds, Clock::time_point* last)
+  {
+    std::lock_guard gate(s_loading_gate);
+    if (s_loading_gate_closed.load(std::memory_order_relaxed))
+      return false;
+    const auto now = Clock::now();
+    ImGui::GetIO().DeltaTime = std::clamp(std::chrono::duration<float>(now - *last).count(), 1.0f / 240.0f, 0.25f);
+    *last = now;
+    const std::string* step = &m_step;
+    const float progress = Progress(&step);
+    m_display.BeginFrame();
+    ImGui::NewFrame();
+    Draw(ImGui::GetBackgroundDrawList(), seconds, *step, progress);
+    ImGui::Render();
+    m_display.EndFrame();
+    m_drawn++;
+    m_frames++;
+    return true;
+  }
+  static void* Main(void* arg)
+  {
+    auto* self = static_cast<LoadingScreen*>(arg);
+    auto last = Clock::now();
+    std::unique_lock lock(self->m_mutex);
+    while (!self->m_quit)
+    {
+      const float seconds = self->Seconds();
+      if (seconds >= SHOW_AFTER)
+      {
+        lock.unlock();
+        const bool drawn = self->DrawFrame(seconds, &last);
+        lock.lock();
+        if (!drawn)
+        {
+          self->m_gpu_closed = true;  // (the core uses the GPU: no more frames until the next Start)
+          break;
+        }
+      }
+      self->m_wake.wait_for(lock, std::chrono::milliseconds(33), [self] { return self->m_quit; });
+    }
+    return nullptr;
+  }
+
+  Display& m_display;
+  ImFont* m_regular;
+  ImFont* m_bold;
+  std::string m_title, m_label, m_card, m_starting, m_note, m_step, m_step_files;
+  std::string m_step_pack, m_step_mods;  // ((02.02) the 3DS's steps; with their count, its thread's own:)
+  mutable std::string m_step_count;
+  SystemId m_system;
+  Clock::time_point m_since, m_began;
+  ImTextureID m_cover{};
+  float m_cover_aspect = 0.75f;
+  const char* m_what = "";
+  pthread_t m_thread{};
+  bool m_started = false;
+  bool m_quit = false;
+  bool m_gpu_closed = false;  // (its thread stopped at the gate)
+  int m_drawn = 0;            // this Start's frames
+  int m_frames = 0;           // all of them (Hold's too)
+  std::mutex m_mutex;
+  std::condition_variable m_wake;
+};
+
+// ((01.94) What the game's load brought, said once it shows ("": nothing to say): a 3DS game's texture pack (the
+// pictures its list has: its log line) and its mods (the ones on that the core lays over the game, when its log says it
+// used them).
+std::string LoadNotice()
+{
+  if (s_system != SystemId::THREEDS)
+    return "";
+  const int pictures = s_3ds_textures ? s_3ds_textures_found : 0;
+  int mods = 0;
+#ifdef EMUSUNI_3DS
+  if (s_3ds_mods_used && s_3ds_title != 0)
+  {
+    const bool folders = (ThreeDsCia::ExtrasCaps() & ThreeDsCia::CAP_MOD_FOLDERS) != 0;
+    for (const ThreeDsCia::Mod& mod : ThreeDsCia::ListMods(s_save_dir, s_3ds_title))
+    {
+      if (mod.main ? ThreeDsCia::ModsOn(s_3ds_title) : folders && ThreeDsCia::ModOn(s_3ds_title, mod))
+        mods++;
+    }
+  }
+#endif
+  const std::string textures = "HD textures loaded (" + std::to_string(pictures) + " pictures)";
+  if (pictures > 0 && mods > 1)
+    return textures + " and " + std::to_string(mods) + " mods";
+  if (pictures > 0 && mods == 1)
+    return textures + " and 1 mod";
+  if (pictures > 0)
+    return textures;
+  if (mods > 1)
+    return std::to_string(mods) + " mods loaded";
+  if (mods == 1)
+    return "1 mod loaded";
+  return "";
 }
 
 #ifdef EMUSUNI_VITA
@@ -5502,6 +6111,30 @@ static bool EnoughMemory(const Library::Game& game, std::string* error)
     }
   }
 #endif
+  // (01.95) A PSP game's texture pack (scripts/build-psp-core.sh): at most 192 MiB of its pictures in the app's memory
+  // (the core's cap) and about as much in the GPU's, with some to spare: with less free there, the game starts without
+  // it this time (said: Run's toast). The core looks for the game's folder, named after its disc's ID, in these.
+  s_psp_textures = false;
+  s_psp_textures_short = -1;
+  s_psp_texture_roots.clear();
+  s_psp_texture_name.clear();
+  if (game.system == SystemId::PSP && GameTextures::On(SystemId::PSP, game.key))  // ((01.99) its own choice first)
+  {
+    s_psp_texture_roots = PspTextures::CoreFolders(game.path);
+    s_psp_texture_name = game.id;
+    int gpu_free = -1;  // (not known without the 3DS's: on)
+#ifdef EMUSUNI_3DS
+    gpu_free = ThreeDsTextures::GpuFreeMiB();
+#endif
+    constexpr int PSP_PACK_MIB = 192, PSP_PACK_MARGIN_MIB = 64;
+    s_psp_textures = gpu_free < 0 || gpu_free >= PSP_PACK_MIB + PSP_PACK_MARGIN_MIB;
+    s_psp_textures_short = s_psp_textures ? -1 : gpu_free;
+    LogF("memory (before game): its texture pack: GPU memory %s, %d MiB needed (the core's cap %d, %d to spare): %s; "
+         "its folder (%s, or its disc's ID) looked for in %s",
+         gpu_free < 0 ? "free not known" : (std::to_string(gpu_free) + " MiB free").c_str(),
+         PSP_PACK_MIB + PSP_PACK_MARGIN_MIB, PSP_PACK_MIB, PSP_PACK_MARGIN_MIB,
+         s_psp_textures ? "on" : "left out this time", s_psp_texture_name.c_str(), s_psp_texture_roots.c_str());
+  }
   const MemoryGuard::Decision decision =
       MemoryGuard::Decide(FlexibleFreeMiB(), FlexibleMostMiB(),
                           cold + (upscaler ? MemoryGuard::UPSCALER_MIB : 0) + textures_mib, own, extra);
@@ -5673,6 +6306,12 @@ static StartGuard::Limits StartLimits(SystemId system)
   case SystemId::MUGEN:
     return {60.0f, 90.0f, 120.0f};
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  // (with-gamecube) A GameCube game's first start compiles Dolphin's ubershaders and Vulkan pipelines on the PS4's CPU
+  // (not measured on the PS4 yet): the longest times there are, as the Dreamcast's.
+  case SystemId::GAMECUBE:
+    return {120.0f, 120.0f, 180.0f};
+#endif
   case SystemId::ARCADE:
     return {30.0f, 45.0f, 90.0f};
   case SystemId::PCE:  // (00.82: cartridges, a picture at their first frame)
@@ -5710,6 +6349,9 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   const StartGuard::Scope start_guard(game.path, game.title, GetSystem(game.system).key, StartLimits(game.system));
   if (!EnoughMemory(game, error))
     return Result::Failed;
+  // ((01.94) The loading screen (LoadingScreen): its thread while the game's file is read and while the core loads it,
+  // then in the game until its first picture.)
+  LoadingScreen loading(display, regular, bold, game);
   std::vector<uint8_t> rom;
   // A CD image is read by the core itself from its path (a missing one would start the BIOS alone).
   const bool by_path = GetSystem(game.system).by_path;
@@ -5729,12 +6371,16 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     }
   }
   if (!by_path)
+  {
     StartGuard::Step("the game's file is read", true);
+    loading.Start("Reading the game's file...");  // ((01.94) a big one from a USB drive takes seconds)
+  }
   if (!by_path && !Library::ReadRom(game.path, game.system, &rom, error))
   {
     LogF("game: can't read the ROM: %s", error->c_str());
     return Result::Failed;
   }
+  loading.Stop();
   s_system = game.system;
   s_core = GetSystem(game.system).core;
   // (00.95) A link cable match (src/GbLink.h): SameBoy runs both Game Boys, this game (Game Boy 1: the host's) and the
@@ -5788,6 +6434,15 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   if (online)
     s_core = Netplay::WrapCore(s_core);
   UsageStats::SetPlaying(GetSystem(game.system).key, online);  // (00.23: the anonymous statistics' "playing")
+  // ((01.92) Our friends see what we play - this game, alone, online or watched -, until it ends.)
+  Friends::SetActivity(!online                         ? NetProto::FriendActivity::Playing :
+                       Netplay::GetStatus().watching ? NetProto::FriendActivity::Watching :
+                                                       NetProto::FriendActivity::Online,
+                       GetSystem(game.system).key, game.title);
+  struct FriendsBack
+  {
+    ~FriendsBack() { Friends::SetActivity(NetProto::FriendActivity::Menu, "", ""); }
+  } friends_back;
   MyStats::GameStarted(game.path, GetSystem(game.system).key, online);  // (00.23: Settings -> My Stats, on the PS4)
   struct NetplayEnd
   {
@@ -5811,6 +6466,18 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   s_ps1_libcrypt = false;
   s_ps1_openbios = false;
   s_ps1_cooked = false;
+  // (01.95) Texture Pack's folders (Roms/ps1/textures: the game's own PS1 folder's, this PS4's, each USB drive's:
+  // src/Ps1Textures.h) and the game's name there.
+  s_ps1_textures = 0;
+  s_ps1_texture_count = 0;
+  s_ps1_texture_folders.clear();
+  s_ps1_texture_name.clear();
+  if (game.system == SystemId::PS1)
+  {
+    for (const std::string& folder : Ps1Textures::Folders(game.path))
+      s_ps1_texture_folders += (s_ps1_texture_folders.empty() ? "" : "|") + folder;
+    s_ps1_texture_name = game.id;
+  }
   s_display = &display;
   s_pad_handles.fill(-1);
   s_rumble = {};
@@ -5830,6 +6497,8 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   s_3ds_new = -1;
   s_3ds_title = 0;
   s_3ds_new_only = false;  // (01.36)
+  s_3ds_textures_found = -1;  // ((01.94) LoadNotice's)
+  s_3ds_mods_used = false;
   s_3ds_cursor = 0;
   s_3ds_at = {};
   // The stylus starts in the middle of the touch screen: the 3DS's 320x240, the DS's 256x192.
@@ -5848,6 +6517,9 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   for (auto& player : s_analog)
     player = {};
   s_triggers = {};
+#ifdef EMUSUNI_GAMECUBE
+  s_gc_negotiation = nullptr;  // (the core gives its own as it loads the game)
+#endif
   s_vulkan = {};
   s_vulkan.interface_type = RETRO_HW_RENDER_INTERFACE_VULKAN;
   s_vulkan.interface_version = RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION;
@@ -5883,6 +6555,16 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   s_system_dir = Portable::SystemDir(GetSystem(s_system).key);
   s_save_dir = Portable::UserDir() + "/saves";
   MakeDirs(s_system_dir);
+  if (s_system == SystemId::PS1 && Netplay::Active())
+  {
+    // (02.00, PS1 online for testers: Netplay::RulesFor) An online match starts on the core's built-in OpenBIOS on
+    // every console - the same BIOS on both (the players' own files may differ, or one may have none: another match
+    // from the first frame), and nothing of Sony's sent between them. Its own folder, with no BIOS in it (the core
+    // takes any BIOS file it finds in its folder).
+    s_system_dir += "/ps1-online";
+    MakeDirs(s_system_dir);
+    LogF("ps1: an online match: the built-in OpenBIOS on every console (%s)", s_system_dir.c_str());
+  }
   if (s_system == SystemId::PSP)
   {
     // PPSSPP's own files (fonts, system dialogs, compat.ini: /app0/ppsspp/PPSSPP, scripts/package.sh),
@@ -5891,6 +6573,40 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     s_save_dir += "/psp";
     MakeDirs(s_save_dir);
   }
+#ifdef EMUSUNI_GAMECUBE
+  if (IsGameCube(s_system))
+  {
+    // (GameCube) Dolphin's own files (its Sys folder: the free fonts and DSP ROM, its shaders, each game's fixes in
+    // GameSettings), read only; its User folder - the memory cards (User/GC), the shader caches, its settings - in
+    // saves/gamecube/User.
+    // (01.97) In the package they are one zip, /app0/dolphin/Sys.zip (scripts/package.sh: loose, its 728 small files
+    // took 46 MB of the package, 64 KiB each at least), unpacked once into the player's system folder,
+    // <system>/dolphin/dolphin-emu/Sys (src/AssetPack.h's Unpack: again only when the zip is another one) - the core
+    // reads <system folder>/dolphin-emu/Sys. A package with the loose folder (/app0/dolphin/dolphin-emu/Sys) is read
+    // as before.
+    const std::string packed = std::string(App::ASSETS_DIR) + "/dolphin/Sys.zip";
+    const std::string unpacked = s_system_dir + "/dolphin";
+    std::string unpack_error;
+    if (!FileExists(packed))
+    {
+      s_system_dir = std::string(App::ASSETS_DIR) + "/dolphin";
+    }
+    else if (AssetPack::Unpack(packed, unpacked + "/dolphin-emu/Sys", &unpack_error))
+    {
+      LogF("gamecube: its files (Sys.zip) are in %s", unpacked.c_str());
+      s_system_dir = unpacked;
+    }
+    else
+    {
+      // (The drive full, or a folder that can't be written: the game can't start without them.)
+      LogF("gamecube: its files (Sys.zip) couldn't be unpacked to %s: %s", unpacked.c_str(), unpack_error.c_str());
+      *error = "The GameCube's files couldn't be copied to:\n" + unpacked;
+      return Result::Failed;
+    }
+    s_save_dir += "/gamecube";
+    MakeDirs(s_save_dir);
+  }
+#endif
   if (s_system == SystemId::DC)
   {
     // Each game's VMU A1 in saves/dc; system/dc (made by the core) holds the BIOS, the flash, the
@@ -6135,8 +6851,9 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     MakeDirs(s_system_dir + "/fbneo/patched");
     MakeDirs(s_save_dir + "/fbneo");
     // ((01.26) Its cheats: the player's choices for this game - none online -, a file downloaded for it put in place.)
-    ArcadeCheats::Begin(Portable::UserDir() + "/cheats/" + game.key + ".fbneo", online, s_system_dir + "/fbneo/cheats",
-                        game.id);
+    // ((02.04) Kept on the USB drive with portable data: copied into the core's folder - ArcadeCheats::KeptDir.)
+    ArcadeCheats::Begin(Portable::UserDir() + "/cheats/" + game.key + ".fbneo", online,
+                        ArcadeCheats::KeptDir(s_system_dir + "/fbneo/cheats"), game.id, s_system_dir + "/fbneo/cheats");
     // (01.05) A patched romset is the core's first choice (BuildArcadeVariables): the log says when one is there.
     for (const char* ext : {".zip", ".7z"})
     {
@@ -6238,10 +6955,19 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   // (00.23) Multiplayer Adapter: what the game is (its cartridge's bytes are read now: some cores free them once it
   // loaded), the adapter for it (a PlayStation disc's Auto again once the core read its code: below).
   s_mp_game = Multiplayer::ReadGame(game.system, game.path, rom);
+  // ((02.04, the owner: "¿por qué no me dejó jugar de 4 online en la ps1 el smackdown?") A PlayStation disc's code read
+  // from its image now, not only once the core loaded it: online the host's core options (its Multitap's mode among
+  // them) are sent before its core starts and stay the match's - with the code unknown then, the Multitap stayed off.)
+  if (s_system == SystemId::PS1 && s_mp_game.disc_code.empty())
+  {
+    s_mp_game.disc_code = AchievementsDisc::Ps1DiscCode(game.path);
+    LogF("players: the disc's code before the core: %s", s_mp_game.disc_code.empty() ? "unknown (read as it loads)" :
+                                                                                       s_mp_game.disc_code.c_str());
+  }
   UsageStats::SetGame(GetSystem(game.system).key, game.path, rom);  // (00.23: a checksum or set, never the name)
   s_adapter = Multiplayer::Adapter::None;
   if (Multiplayer::HasAdapter(s_system))
-    s_adapter = Multiplayer::Decide(Settings::Get("multiplayer_adapter", game.key), s_mp_game).adapter;
+    s_adapter = DecideAdapter(game.key, false).adapter;  // ((02.05) online: the host's options not here yet)
   BuildVariables();
   // (00.23) Online: the host's core options are the match's - sent from here; a guest waits for them before its core
   // starts (the emulation the same on both from the first frame).
@@ -6547,6 +7273,10 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     emusuni_3ds_game_starts();
 #endif
   bool loaded = false;
+  // ((01.94) Meanwhile the loading screen, on its thread: OpenBOR loads its whole .pak here (its bar's numbers: a real
+  // bar), the 3DS lists its texture pack's pictures, the PS Vita, the PSP and the Dreamcast open their discs...)
+  loading.Start(s_system == SystemId::THREEDS && s_3ds_textures ? "Loading the game and its texture pack..." :
+                                                                  "Loading the game...");
   if (s_gblink)
   {
     // (00.95) The link cable's two Game Boys: Game Boy 1 this game, Game Boy 2 the other (the core copies both ROMs).
@@ -6564,6 +7294,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   }
   else
     loaded = s_core->load_game(&info);
+  loading.Stop();  // ((01.94) before anything here touches Display again: the renderer's context, the failure's end)
   s_info_ext = {};
   // Mupen64Plus, mGBA and Genesis Plus GX copy the ROM: up to 64 MiB back to the heap.
   // (00.82: Beetle PCE Fast too - a HuCard in its ROM space; 00.90: Stella too. ProSystem plays the 7800's from the
@@ -6571,10 +7302,46 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   if (s_system == SystemId::N64 || IsHandheld(s_system) || s_system == SystemId::NDS || IsGpgx(s_system) ||
       s_system == SystemId::PCE || s_system == SystemId::A2600)
     std::vector<uint8_t>().swap(rom);
+#ifdef EMUSUNI_GAMECUBE
+  // (GameCube) Dolphin makes its Vulkan context through the negotiation's create_device2: the device wrapper hands it the
+  // display's device (made at the app's start with the features Dolphin uses - src/Display.cpp; the core takes only
+  // those it was made with, EMUSUNI_VK_DEVICE_FEATURES, and never geometry shaders: scripts/build-gamecube-core.sh). No
+  // surface: the core's libretro layer emulates it and its swapchain (the images go to set_image).
+  if (loaded && s_hw_vulkan && IsGameCube(s_system))
+  {
+    bool made = false;
+    if (s_gc_negotiation && s_gc_negotiation->interface_version >= 2 && s_gc_negotiation->create_device2)
+    {
+      retro_vulkan_context context = {};
+      made = s_gc_negotiation->create_device2(
+          &context, s_vulkan.instance, s_vulkan.gpu, VK_NULL_HANDLE, s_vulkan.get_instance_proc_addr,
+          [](VkPhysicalDevice, void*, const VkDeviceCreateInfo* info) -> VkDevice {
+            std::string asked;
+            for (uint32_t e = 0; e < info->enabledExtensionCount; e++)
+              asked += std::string(e ? ", " : "") + info->ppEnabledExtensionNames[e];
+            LogF("gamecube: Dolphin's Vulkan device is the display's (it asked for: %s)",
+                 asked.empty() ? "no extensions" : asked.c_str());
+            return s_vulkan.device;
+          },
+          nullptr);
+      made = made && context.device == s_vulkan.device;
+      if (made && context.queue != s_vulkan.queue)
+        LogF("gamecube: Dolphin took another queue of the device (family %u)", context.queue_family_index);
+    }
+    if (!made)
+    {
+      LogF("gamecube: Dolphin's Vulkan context couldn't be made (negotiation %s): the game doesn't start",
+           s_gc_negotiation ? "without create_device2" : "never given");
+      s_core->unload_game();
+      loaded = false;
+    }
+  }
+#endif
   if (loaded && s_hw_vulkan && s_hw_render.context_reset)
   {
     // The context is ready (the display's device): the core sets up its renderer.
     StartGuard::Step("the core sets up its renderer");
+    loading.Hold();  // ((01.94) the loading screen stays meanwhile: the 3DS loads its game there)
     s_hw_render.context_reset();
   }
   // (00.81) A PlayStation disc image SwanStation couldn't open (a .cue whose tracks aren't there, a damaged file): it
@@ -6736,8 +7503,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   // (its Multitap is an option of the core's: given to it with the others when it changes).
   if (Multiplayer::HasAdapter(s_system))
   {
-    const Multiplayer::Decision adapter =
-        Multiplayer::Decide(Settings::Get("multiplayer_adapter", game.key), s_mp_game);
+    const Multiplayer::Decision adapter = DecideAdapter(game.key, true);
     const bool options_changed = adapter.adapter != s_adapter;
     PlugAdapter(adapter, Multiplayer::Adapter::None, "the game's start");
     if (options_changed)
@@ -6840,8 +7606,14 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   const int resume_slot = start_slot >= 0 ? start_slot : 0;
   // ((01.57) Started again for the N64 Resolution: its state kept apart instead of Continue's or a slot's.)
   bool restart_asked = false;
-  const bool restarted = s_system == SystemId::N64 && LoadRestartState(game.key, &restart_asked);
-  if (restart_asked)
+  // ((02.04) Or the Arcade's, for a new cheat file.)
+  const bool restarted =
+      (s_system == SystemId::N64 || s_system == SystemId::ARCADE) && LoadRestartState(game.key, &restart_asked);
+  if (restart_asked && s_system == SystemId::ARCADE)
+    menu.Toast(restarted ? "The new cheats are in: the game goes on where it was" :
+                           "The new cheats are in: the game started again (its state couldn't be loaded)",
+               4.0f);
+  else if (restart_asked)
     menu.Toast(restarted ? "N64 Resolution changed: the game goes on where it was" :
                            "N64 Resolution changed: the game started again (its state couldn't be loaded)",
                4.0f);
@@ -6883,7 +7655,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     LogLine("ps1: a disc image of 2048-byte sectors (no sound or film sectors): the player told");
     menu.Toast("This ISO lacks the sound and video sectors: it may freeze. Use its .cue/.bin or .chd", 10.0f);
   }
-  else if (s_system == SystemId::PS1 && s_ps1_openbios)
+  else if (s_system == SystemId::PS1 && s_ps1_openbios && !Netplay::Active())
   {
     // (00.90) No PlayStation BIOS file: the core's built-in OpenBIOS starts the game, and fewer games start with it
     // (players' "PS1 games don't open": Alone in the Dark, "5 games and only 1"). Said once a session; the log every time.
@@ -6896,6 +7668,24 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
     if (!told)
       menu.Toast("No PS1 BIOS: fewer games start. Put one (scph5501.bin...) in " + bios_dir, 10.0f);
     told = true;
+  }
+  else if (s_system == SystemId::PS1 && s_ps1_textures != 0)
+  {
+    // (01.95) Texture Pack on (named as the 3DS's): what the core found (CoreLog), said unless one of the warnings above
+    // was (the BIOS's too, its toast or not: the log has it all).
+    const int scale = std::clamp(Settings::GetInt("ps1_resolution", game.key), 1, 4);
+    LogF("ps1: texture pack: %s (%zu pictures; folders %s, name '%s'), the player told",
+         s_ps1_textures == 1 ? "found" : s_ps1_textures == 2 ? "none" : "found, not used with MSAA", s_ps1_texture_count,
+         s_ps1_texture_folders.c_str(), s_ps1_texture_name.c_str());
+    if (s_ps1_textures == 2)
+      menu.Toast("Texture Pack is on, but this game has no pictures: its Information says where they go", 8.0f);
+    else if (s_ps1_textures == 3)
+      menu.Toast("Texture Pack needs PS1 Anti-Aliasing Off: the pictures aren't used", 8.0f);
+    else if (scale == 1)
+      menu.Toast("Texture pack: " + std::to_string(s_ps1_texture_count) +
+                     " pictures. Raise PS1 Resolution to see them sharper", 6.0f);
+    else
+      menu.Toast("Texture pack: " + std::to_string(s_ps1_texture_count) + " pictures", 4.0f);
   }
   if (s_system == SystemId::THREEDS && ThreedsMiiGame(s_3ds_title))
   {
@@ -6930,10 +7720,26 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   // (01.42) A 3DS game's texture pack left out for want of GPU memory (EnoughMemory).
   if (s_system == SystemId::THREEDS && s_3ds_textures_short >= 0)
     menu.Toast("Too little memory for its texture pack: the game started without it.", 8.0f);
+  // (01.95) A PSP game's texture pack left out for want of GPU memory (EnoughMemory).
+  if (s_system == SystemId::PSP && s_psp_textures_short >= 0)
+    menu.Toast("Too little memory for its texture pack: the game started without it.", 8.0f);
   // (00.23) Online: the game loaded (Continue's state too): the host sends its state, a guest waits for it; the frames
   // run once both have it (Netplay::FramesThisPass).
   if (online)
+  {
+    // (02.02) Mupen64Plus-Next starts its emulation thread at its first retro_run: before it, its state can be neither
+    // saved nor loaded (retro_serialize and retro_unserialize say false - 02.01 on the PS4: "This game's state can't be
+    // saved: it can't be played online", then the crash of a game ended before its first frame, which
+    // scripts/build-n64-core.sh fixes in the core). One frame first, on every console of the match: the host saves its
+    // state after it, a guest loads the host's over it (the host loads it too: Netplay's Rules::load_sent_state).
+    if (s_system == SystemId::N64 && s_core && s_core->run)
+    {
+      StartGuard::Step("online: the N64's first frame before its state");
+      s_core->run();
+      LogLine("netplay: the N64 ran one frame before its state (its emulation thread started)");
+    }
     Netplay::GameLoaded(GetSystem(game.system).key, s_game_fps, NetplayApply);
+  }
 
   GameAudio audio;
   audio.Start(Settings::GetInt("audio_buffer", game.key));
@@ -7112,24 +7918,15 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   bool quit = false;
   // ((01.57) The N64 Resolution the game started with: another one chosen in the in-game menu starts it again.)
   std::string n64_resolution = Settings::Get("n64_resolution", game.key);
+  bool arcade_cheats_tried = false;  // ((02.04) a new cheat file's start again tried once)
   // ((01.66) The PS Vita's loading screen: the game's cover (the menu's, 640 pixels a side at most), its time since it
   // began - again after a load in the game, "Closing the title...".)
-  ImTextureID vita_cover{};
-  float vita_cover_aspect = 0.75f;
-  auto vita_since = Clock::now();
+  // ((01.94) Read at the start by the loading screen (LoadingScreen, every console's), its time since then; the texture
+  // freed with it.)
+  const ImTextureID vita_cover = loading.Cover();
+  const float vita_cover_aspect = loading.CoverAspect();
+  auto vita_since = loading.Since();
   bool vita_was_loading = s_vita_loading;
-  if (IsVita(s_system) && s_start_cover_game == game.key && !s_start_cover_path.empty())
-  {
-    ImageRGBA picture;
-    if (LoadPicture(s_start_cover_path, &picture, 640, 640) && picture.width > 0 && picture.height > 0)
-    {
-      vita_cover = display.CreateTexture(picture.pixels.data(), picture.width, picture.height);
-      vita_cover_aspect = static_cast<float>(picture.width) / static_cast<float>(picture.height);
-    }
-    LogF("vita: the loading screen's cover %s", vita_cover ? s_start_cover_path.c_str() : "couldn't be read");
-  }
-  s_start_cover_game.clear();
-  s_start_cover_path.clear();
   uint32_t menu_pad_held = 0;
   // Back from the in-game menu, player 1's pad reaches the game once every button is up (the press that closed
   // the menu isn't the game's).
@@ -7138,6 +7935,8 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   float memory_log = 0.0f;
   float audio_log = 0.0f;  // play time since the sound's last health line
   uint32_t join_noticed = 0;  // (00.86: the last request to join our room said in the game)
+  bool load_told = false;      // ((01.94) LoadNotice said, once the game showed)
+  uint32_t invite_noticed = Friends::LastInvite(nullptr);  // ((01.92) a friend's invitation said in the game)
   PassParts pass_parts;      // ((01.39) the pass before's, for a long one's line: LogLongPass)
   LongPasses long_passes;
   StartGuard::Step("the game runs");
@@ -7215,6 +8014,24 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
         join_noticed = ask.serial;
         LogF("online: %s asks to join our room while we play alone", ask.nick.c_str());
         menu.Toast(ask.nick + " wants to join your room: open the menu to answer", 6.0f);
+      }
+      // ((02.15, Gabriel via the owner) A player rang us, the host, while we play alone: said over the game.
+      for (std::string who; Netplay::TakeBuzz(&who);)
+      {
+        LogF("online: %s rings us while we play alone: they wait in our room", who.c_str());
+        menu.Toast(who + " is waiting for you in your room", 6.0f);
+      }
+    }
+    // ((01.92) A friend's invitation while this game runs: said; the menu shows it once the game ends (while it lasts:
+    // NetProto::FRIEND_INVITE_SECONDS; the Friends page too).
+    {
+      Friends::Notice invite;
+      const uint32_t serial = Friends::LastInvite(&invite);
+      if (serial != invite_noticed)
+      {
+        invite_noticed = serial;
+        LogF("friends: %s invites us to play while a game runs", invite.nick.c_str());
+        menu.Toast(invite.nick + " invites you to play: leave the game to answer", 6.0f);
       }
     }
     // (01.23, the owner) Our online match under way, entry with permission: a player asking to join it is said - the
@@ -7372,8 +8189,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
         // (00.23) Multiplayer Adapter: the adapter again, before the core's options (the PlayStation's Multitap and the
         // Saturn's adaptors are options; the others' are ports: PlugAdapter below).
         const Multiplayer::Adapter adapter_before = s_adapter;
-        const Multiplayer::Decision adapter =
-            Multiplayer::Decide(Settings::Get("multiplayer_adapter", game.key), s_mp_game);
+        const Multiplayer::Decision adapter = DecideAdapter(game.key, true);
         if (Multiplayer::HasAdapter(s_system))
           s_adapter = adapter.adapter;
         BuildVariables();
@@ -7432,10 +8248,41 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
             n64_resolution = resolution;  // (not asked again at every closing)
           }
         }
+        // ((02.04, Lei: the downloaded cheats came only at the second start) The Arcade's cheat file downloaded or
+        // imported in the menu: the game starts again with it from its state, as for the N64 Resolution - the core reads
+        // its cheats only as the game loads. Online none are on (the defaults): its next start then.
+        if (s_system == SystemId::ARCADE && !quit && !online && !arcade_cheats_tried &&
+            ArcadeCheats::NewFile(ArcadeCheats::KeptDir(s_system_dir + "/fbneo/cheats"), s_system_dir + "/fbneo/cheats",
+                                  game.id))
+        {
+          arcade_cheats_tried = true;
+          if (SaveRestartState())
+          {
+            LogLine("game: a new cheat file: the game starts again from its state");
+            result = Result::Restart;
+            quit = true;
+          }
+          else
+          {
+            menu.Toast("The new cheats couldn't come now: next time the game starts", 3.0f);
+          }
+        }
       }
     }
     if (quit)
       break;
+    // ((01.94) Once the game shows: what its load brought - a 3DS game's texture pack, its mods -, said once, after
+    // the start's own toast (Continue's, the Dreamcast's...).
+    if (!load_told && s_first_picture.load(std::memory_order_relaxed) && !menu.ToastShown())
+    {
+      load_told = true;
+      const std::string notice = LoadNotice();
+      if (!notice.empty())
+      {
+        LogF("game: loaded: %s", notice.c_str());
+        menu.Toast(notice, 4.0f);
+      }
+    }
 
     // ---- The drawing (below; the DS's beside the emulation) ----
     bool drawn = false;
@@ -7457,7 +8304,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
         DrawVitaLoading(dl, regular, bold, game.title, vita_cover, vita_cover_aspect,
                         std::chrono::duration<float>(Clock::now() - vita_since).count());
       }
-      else
+      else if (!loading.DrawInGame(dl))  // ((01.94) no picture from the core yet: the loading screen goes on)
       {
         DrawPicture(dl, display, game.key);
         DrawBezel(dl);
@@ -7532,6 +8379,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
       if (hidden_passes > 0)
         LogF("input: after the menu, player 1's pad kept from the game for %d passes, until every button was up",
              hidden_passes);
+      s_turbo_pass++;  // ((02.02) the turbo buttons' presses: made here, before online play sends them)
       bool fast = false;
       for (int i = 0; i < MAX_PLAYERS; i++)
       {
@@ -7587,10 +8435,11 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
           }
         }
 #endif
-        s_buttons[i] = pad.ok && !touring ? Controls::PadButtons(layout, pad.data) : 0;
+        s_buttons[i] = pad.ok && !touring ? Controls::PadButtons(layout, pad.data, s_turbo_pass) : 0;
         if (s_system == SystemId::N64 || s_system == SystemId::PS1 || s_system == SystemId::PSP ||
             IsFlycast(s_system) || s_system == SystemId::ARCADE || s_system == SystemId::THREEDS ||
-            IsVita(s_system))  // (with-vita: the PS Vita's two sticks)
+            IsVita(s_system) ||  // (with-vita: the PS Vita's two sticks)
+            IsGameCube(s_system))  // (with-gamecube: the GameCube's control stick and C-stick)
         {
           // The analog sticks: the N64's control stick and C buttons, the DualShock's two sticks, the
           // PSP's and the Dreamcast's stick (the left one), an arcade game's wheel, paddle or dial
@@ -7605,14 +8454,19 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
             s_stick_max = std::max({s_stick_max, std::abs(static_cast<int>(s_analog[0][0][0])),
                                     std::abs(static_cast<int>(s_analog[0][0][1]))});
           s_analog[i][1] = {on ? axis(pad.data.rightStick.x) : int16_t(0), on ? axis(pad.data.rightStick.y) : int16_t(0)};
+          // (02.04, the owner) The N64's sticks as its Controls page says: the DS4's two swapped. ((02.10) Its inverts are
+          // each DS4 stick's now, done before - Controls::TuneSticks -, for every console whose games read sticks.)
+          if (s_system == SystemId::N64 && layout.swap_sticks)
+            std::swap(s_analog[i][0], s_analog[i][1]);
           if (s_system == SystemId::THREEDS)
           {
             for (auto& stick : s_analog[i])
               ApplyDeadZone(&stick, 0.12f);
           }
         }
-        if (IsFlycast(s_system))
+        if (IsFlycast(s_system) || IsGameCube(s_system))
         {
+          // (with-gamecube: the GameCube's analog L and R the same, from the L2 / R2 pressure where they are bound.)
           // The Dreamcast's analog triggers: the DualShock 4's L2 / R2 pressure, where its L and R
           // triggers are on L2 / R2 (else Flycast reads them pressed or not from the buttons). A NAOMI's
           // driving game's accelerator and brake the same (buttons 7 and 8); the Atomiswave has no button
@@ -7625,7 +8479,9 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
             const int value = mask == ORBIS_PAD_BUTTON_L2 ? pad.data.analogButtons.l2 :
                               mask == ORBIS_PAD_BUTTON_R2 ? pad.data.analogButtons.r2 :
                                                             0;
-            return static_cast<int16_t>(on ? value * 32767 / 255 : 0);
+            // ((02.02) A trigger in turbo: let go in its turbo's up passes, as its button.)
+            const bool turbo_up = (layout.turbo_mask[id] & mask) != 0 && !Controls::TurboDown(layout, s_turbo_pass);
+            return static_cast<int16_t>(on && !turbo_up ? value * 32767 / 255 : 0);
           };
           s_triggers[i] = {trigger(RETRO_DEVICE_ID_JOYPAD_L2), trigger(RETRO_DEVICE_ID_JOYPAD_R2)};
         }
@@ -8605,8 +9461,7 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   menu.ForgetPictures();
   s_menu_picture = ImageRGBA();  // (the thumbnail kept as the in-game menu last opened)
   FreeBezel(display);
-  if (vita_cover)
-    display.DestroyTexture(vita_cover);  // ((01.66) the PS Vita's loading screen's cover)
+  // ((01.66) The PS Vita's loading screen's cover: (01.94) freed with the loading screen, at Run's end.)
   s_vita_loading = false;
   // RetroAchievements (00.73): the game's achievements unloaded (an unlock still on its way goes on being sent), their
   // pictures' textures freed.

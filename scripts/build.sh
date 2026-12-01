@@ -36,7 +36,8 @@
 # (00.80 to 00.82 also built PicoDrive for the 32X and Beetle NeoPop and Cygne for the Neo Geo Pockets and the
 # WonderSwans: gone in 00.83 with those consoles and the Sega CD; their sources stay in /root/src.)
 #   build.sh [setup] [no-n64] [no-ps1] [no-nds] [no-psp] [no-dc] [no-sega] [no-arcade] [no-3ds] [with-saturn]
-#            [no-pce] [no-atari] [no-jaguar] [with-gblink] [with-openbor] [with-vita] [with-mugen]
+#            [no-pce] [no-atari] [no-jaguar] [with-gblink] [with-openbor] [with-vita] [with-mugen] [with-gamecube]
+#            [with-online-testers]
 #   (with-vita: with the PS Vita, experimental and out by default - Vita3K's libretro core, by
 #   scripts/build-vita-core.sh in <build>/vita, from ~/vita-port/src/vita3k-libretro and ~/vita-port/src/ffmpeg-7.1;
 #   about 28 MiB less flexible memory free at display ready with it.)
@@ -47,6 +48,12 @@
 #   (with-mugen: MUGEN, experimental and out by default (01.27) - Ikemen GO, a Go program, as a libretro core: its
 #   tab, Roms/mugen, a folder per game - by scripts/build-mugen-core.sh in <build>/mugen with Go 1.27.4 in
 #   /opt/go1.27.4, Ikemen GO in ~/src/Ikemen-GO and its Go modules in ~/src/ikemen-gomod; about 14 MiB of code and data.)
+#   (with-gamecube: the Nintendo GameCube, experimental and out by default - Dolphin, libretro/dolphin's core: its tab,
+#   Roms/gamecube - by scripts/build-gamecube-core.sh in <build>/gamecube from ~/src/dolphin-libretro; about 14 MiB
+#   less flexible memory free at display ready with it; only GameCube discs, no Wii.)
+#   (with-online-testers (02.00): the testers' PKG - PS1 and N64 online on in it, as if /data/EmuSuNi/online-testers
+#   were there (CMakeLists.txt's EMUSUNI_ONLINE_TESTERS, src/Netplay.cpp's TestersOnline); without it the public
+#   build's, off. Only the switch: no game goes in the PKG.)
 #                                                 (setup: configure from scratch; no-n64: without
 #                                                 the Nintendo 64; no-ps1: without the PlayStation;
 #                                                 no-nds: without the Nintendo DS; no-psp: without
@@ -79,6 +86,8 @@ GBLINK=OFF
 OPENBOR=OFF
 VITA=OFF
 MUGEN=OFF
+GAMECUBE=OFF
+ONLINE_TESTERS=OFF
 for arg in "$@"; do
     case "$arg" in
         setup) SETUP=1 ;;
@@ -100,6 +109,8 @@ for arg in "$@"; do
         with-vita) VITA=ON ;;
         with-vita-nokeys) VITA_NOKEYS=ON ;;
         with-mugen) MUGEN=ON ;;
+        with-gamecube) GAMECUBE=ON ;;
+        with-online-testers) ONLINE_TESTERS=ON ;;
     esac
 done
 # (with-vita-nokeys is the PS Vita too, and wins over with-vita: no keys inside.)
@@ -107,6 +118,13 @@ if [ "${VITA_NOKEYS:-OFF}" = ON ]; then
     VITA=NOKEYS
 fi
 BUILD="${EMUSUNI_BUILD:-$HOME/emusuni-build}"
+# (01.97) The checks that cost seconds before the builds that cost minutes (scripts/preflight.py): a source that
+# CMakeLists.txt doesn't name - 01.95 compiled everything and failed at its link for src/JackSparrowUi.cpp -, a
+# language file out of step with the others, a .ini not made again after its texts changed. EMUSUNI_PREFLIGHT=0 skips
+# them.
+if [ "${EMUSUNI_PREFLIGHT:-1}" != 0 ]; then
+    python3 -I "$HERE/preflight.py" || { echo "build: the preflight failed (EMUSUNI_PREFLIGHT=0 skips it)" >&2; exit 1; }
+fi
 if [ "$N64" = ON ]; then
     bash "$HERE/build-n64-core.sh" "$BUILD/n64"
     EXTRA="-DEMUSUNI_N64=ON -DN64_CORE_OBJECT=$BUILD/n64/n64_core.o"
@@ -239,10 +257,21 @@ else
     MUGEN_OBJECT=""
 fi
 EXTRA="$EXTRA -DMUGEN_CORE_OBJECT=$MUGEN_OBJECT"
+# The GameCube's object (with-gamecube: Dolphin): about ten minutes the first time on this PC (1300 files), then only
+# what changed.
+if [ "$GAMECUBE" = ON ]; then
+    bash "$HERE/build-gamecube-core.sh" "$BUILD/gamecube"
+    GAMECUBE_OBJECT="$BUILD/gamecube/gamecube_core.o"
+else
+    GAMECUBE_OBJECT=""
+fi
+EXTRA="$EXTRA -DGAMECUBE_CORE_OBJECT=$GAMECUBE_OBJECT"
 # Opus (00.23, the voice chat's codec: src/Voice.h), by scripts/build-opus.sh (once; 20 s).
 bash "$HERE/build-opus.sh" "$BUILD/opus"
 OPUS_DIR="$BUILD/opus"
 EXTRA="$EXTRA -DOPUS_DIR=$OPUS_DIR"
+# (02.00) The testers' switch built in (with-online-testers) or not.
+EXTRA="$EXTRA -DEMUSUNI_ONLINE_TESTERS=$ONLINE_TESTERS"
 source "$HERE/ps4-env.sh"
 # From scratch also when the Nintendo 64 comes in or goes out.
 if [ "$SETUP" = 1 ] || [ ! -f "$BUILD/build.ninja" ] || \
@@ -320,6 +349,10 @@ else
     if ! grep -q "^MUGEN_CORE_OBJECT:FILEPATH=$MUGEN_OBJECT\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DMUGEN_CORE_OBJECT="$MUGEN_OBJECT")
     fi
+    # The GameCube's object in (with-gamecube) or out, or a build directory from before it.
+    if ! grep -q "^GAMECUBE_CORE_OBJECT:FILEPATH=$GAMECUBE_OBJECT\$" "$BUILD/CMakeCache.txt"; then
+        AGAIN+=(-DGAMECUBE_CORE_OBJECT="$GAMECUBE_OBJECT")
+    fi
     # Atari's cores in or out (no-atari), or a build directory from before them (00.90).
     if ! grep -q "^A2600_CORE_OBJECT:FILEPATH=$A2600_OBJECT\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DA2600_CORE_OBJECT="$A2600_OBJECT")
@@ -344,6 +377,10 @@ else
     # Opus (00.23), or a build directory from before it.
     if ! grep -q "^OPUS_DIR:PATH=$OPUS_DIR\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DOPUS_DIR="$OPUS_DIR")
+    fi
+    # (02.00) The testers' switch in (with-online-testers) or out - a build without it turns it off again.
+    if ! grep -q "^EMUSUNI_ONLINE_TESTERS:BOOL=$ONLINE_TESTERS\$" "$BUILD/CMakeCache.txt"; then
+        AGAIN+=(-DEMUSUNI_ONLINE_TESTERS="$ONLINE_TESTERS")
     fi
     if [ ${#AGAIN[@]} -gt 0 ]; then
         env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS cmake "${AGAIN[@]}" "$BUILD" > /dev/null

@@ -53,6 +53,13 @@
 #   - ParaLLEl-RSP made when an N64 game's RSP starts, not by a static constructor before main, its code in memory of its
 #     own from the app (port/ps4_n64.c); without that memory CXD4 runs the RSP, with no abort() (01.05).
 #   - A game's RAM patches from the app, written at every VI where its code is: N64 Widescreen (01.58).
+#   - The rollback's own states, mupen64plus_retro_emusuni_state_size/save/load/report (02.08): taken and put back
+#     between two frames without running the game (retro_serialize runs a frame inside), without the TLB's 8 MiB of
+#     tables, the RDRAM put back only where it changed and only that recompiled code thrown away. Local only.
+#     With the option emusuni-rdp-sync (for a match with rollback; the app sets none yet), ParaLLEl-RDP's dither noise
+#     from the N64's Count at each VI (the same on every console and after a rollback), and the RDRAM pages the RDP
+#     wrote since the match's start noted:
+#     mupen64plus_retro_emusuni_memory_crc, the memory's checksum without them (02.08).
 #   - PGO: scripts/n64-core.profdata.xz (00.72; N64_CORE_PGO=off without it).
 # Everything is compiled again when the flags or this script change (make tracks neither flags nor
 # headers: in the N64 test 00.02, Granite's objects saw two Vulkan header versions and disagreed on
@@ -1932,6 +1939,19 @@ patch('libretro/libretro.c',
       "#endif\n"
       "           CoreDoCommand(M64CMD_STOP, 0, NULL);\n"
       "           co_switch(game_thread); /* Let the core thread finish */\n")
+# EmuSuNi 02.02: a game ended before any retro_run (02.01 on the PS4: an online N64 match whose state couldn't be saved
+# yet - the frontend ended it at once): its cothread had never run, and retro_deinit's switch to it started the
+# emulation right then, on a renderer already destroyed (signal 11 "while the game ends"). Never run: only the ROM closed.
+patch('libretro/libretro.c',
+      "           CoreDoCommand(M64CMD_STOP, 0, NULL);\n"
+      "           co_switch(game_thread); /* Let the core thread finish */\n"
+      "           CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);\n",
+      "           if (!initializing)  /* EmuSuNi 02.02: its thread ran (a retro_run): stop it; else never start it now */\n"
+      "           {\n"
+      "              CoreDoCommand(M64CMD_STOP, 0, NULL);\n"
+      "              co_switch(game_thread); /* Let the core thread finish */\n"
+      "           }\n"
+      "           CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);\n")
 patch('libretro/libretro.c',
       "static bool     emu_initialized     = false;\n",
       "static bool     emu_initialized     = false;\n"
@@ -2340,6 +2360,866 @@ patch('libretro/libretro.c',
       "          emusuni_set_ram_patches(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) ? var.value : NULL);\n"
       "       }\n"
       "#ifdef IOS\n       bool can_jit = false;\n")
+# EmuSuNi 02.08 (the owner: rollback for the N64): the rollback's own states, retro_emusuni_state_* (libretro.c).
+# retro_serialize/retro_unserialize run a frame of the game inside them (the job is done at the next interrupt and the
+# core goes on to the next VI before returning) and cost 16 MiB each way plus, on a load, all the recompiled code
+# thrown away. These are taken and put back between two frames (new_vi, at the frontend's turn), running nothing: an
+# m64p state's fields (savestates.c with emusuni_fast_mode) without the RDRAM and the TLB's two lookup tables, the
+# tables as the entries the TLB ever set (tlb.c's list), the cartridge's and paks' saves, and the RDRAM, which a load
+# puts back page by page - only the 4 KiB pages that changed, whose recompiled code alone is thrown away. Local only:
+# another console, or another version, gets retro_serialize's state.
+patch('mupen64plus-core/src/device/r4300/tlb.c',
+      "#include <assert.h>\n#include <string.h>\n\nvoid poweron_tlb(struct tlb* tlb)\n{\n",
+      r'''#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* EmuSuNi (02.08): the rollback's states (libretro.c's retro_emusuni_state_*) keep the TLB's lookup tables (LUT_r and
+   LUT_w, 4 MiB each) as the entries tlb_map ever set since the power on, in the order it first set them. The list only
+   grows (tlb_unmap leaves its entries in it, at 0), so a state saved before has a beginning of the list of now. An m64p
+   state's load (both tables whole) adds the entries it set (emusuni_lut_rescan). */
+uint32_t* emusuni_lut_list = NULL;
+size_t emusuni_lut_count = 0;
+int emusuni_lut_broken = 0;  /* no memory for the list: the rollback's states refuse */
+static size_t emusuni_lut_room = 0;
+static uint8_t* emusuni_lut_seen = NULL;  /* a bit for each entry: 128 KiB */
+
+void emusuni_lut_touch(uint32_t index)
+{
+    index &= 0xFFFFF;
+    if (emusuni_lut_seen == NULL && (emusuni_lut_seen = (uint8_t*)calloc(0x100000 / 8, 1)) == NULL)
+    {
+        emusuni_lut_broken = 1;
+        return;
+    }
+    if (emusuni_lut_seen[index >> 3] & (1u << (index & 7)))
+        return;
+    if (emusuni_lut_count == emusuni_lut_room)
+    {
+        size_t room = emusuni_lut_room ? emusuni_lut_room * 2 : 4096;
+        uint32_t* list = (uint32_t*)realloc(emusuni_lut_list, room * sizeof(uint32_t));
+        if (list == NULL)
+        {
+            emusuni_lut_broken = 1;
+            return;
+        }
+        emusuni_lut_list = list;
+        emusuni_lut_room = room;
+    }
+    emusuni_lut_seen[index >> 3] |= (uint8_t)(1u << (index & 7));
+    emusuni_lut_list[emusuni_lut_count++] = index;
+}
+
+void emusuni_lut_rescan(const struct tlb* tlb)
+{
+    uint32_t i;
+    for (i = 0; i < 0x100000; i++)
+        if (tlb->LUT_r[i] != 0 || tlb->LUT_w[i] != 0)
+            emusuni_lut_touch(i);
+}
+
+void poweron_tlb(struct tlb* tlb)
+{
+''')
+patch('mupen64plus-core/src/device/r4300/tlb.c',
+      "    memset(tlb->LUT_w, 0, 0x100000 * sizeof(tlb->LUT_w[0]));\n}\n",
+      "    memset(tlb->LUT_w, 0, 0x100000 * sizeof(tlb->LUT_w[0]));\n"
+      "    /* EmuSuNi (02.08): both tables at 0: the rollback's list empty */\n"
+      "    if (emusuni_lut_seen != NULL)\n"
+      "        memset(emusuni_lut_seen, 0, 0x100000 / 8);\n"
+      "    emusuni_lut_count = 0;\n"
+      "}\n")
+for half in ('even', 'odd'):
+    patch('mupen64plus-core/src/device/r4300/tlb.c',
+          "            for (i=e->start_%s;i<e->end_%s;i+=0x1000)\n"
+          "                tlb->LUT_r[i>>12] = UINT32_C(0x80000000) | (e->phys_%s + (i - e->start_%s) + 0xFFF);\n"
+          % (half, half, half, half),
+          "            for (i=e->start_%s;i<e->end_%s;i+=0x1000)\n"
+          "            {\n"
+          "                tlb->LUT_r[i>>12] = UINT32_C(0x80000000) | (e->phys_%s + (i - e->start_%s) + 0xFFF);\n"
+          "                emusuni_lut_touch(i>>12);  /* EmuSuNi (02.08); LUT_w only where LUT_r */\n"
+          "            }\n"
+          % (half, half, half, half))
+patch('mupen64plus-core/src/main/savestates.c',
+      "#include \"workqueue.h\"\n",
+      "#include \"workqueue.h\"\n"
+      "\n"
+      "/* EmuSuNi (02.08): an m64p state's fields for the rollback's states (libretro.c's retro_emusuni_state_*): without\n"
+      "   the RDRAM and the TLB's lookup tables (16 MiB, apart there), and put back without throwing away the recompiled\n"
+      "   code (libretro.c threw away the pages that changed). */\n"
+      "int emusuni_fast_mode = 0;\n"
+      "void emusuni_lut_rescan(const struct tlb* tlb);  /* tlb.c */\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    savestateSize = 16788244;\n",
+      "    savestateSize = 16788244 - (emusuni_fast_mode ? 0x1000000 : 0);  /* EmuSuNi (02.08): RDRAM, LUT_r, LUT_w */\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    COPYARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);\n",
+      "    if (!emusuni_fast_mode)  /* EmuSuNi (02.08) */\n"
+      "    {\n"
+      "        COPYARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);\n"
+      "    }\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    COPYARRAY(dev->r4300.cp0.tlb.LUT_r, curr, uint32_t, 0x100000);\n"
+      "    COPYARRAY(dev->r4300.cp0.tlb.LUT_w, curr, uint32_t, 0x100000);\n",
+      "    if (!emusuni_fast_mode)  /* EmuSuNi (02.08) */\n"
+      "    {\n"
+      "        COPYARRAY(dev->r4300.cp0.tlb.LUT_r, curr, uint32_t, 0x100000);\n"
+      "        COPYARRAY(dev->r4300.cp0.tlb.LUT_w, curr, uint32_t, 0x100000);\n"
+      "        emusuni_lut_rescan(&dev->r4300.cp0.tlb);  /* the entries set: in the rollback's list (tlb.c) */\n"
+      "    }\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    savestates_load_set_pc(&dev->r4300, GETDATA(curr, uint32_t));\n",
+      "    {\n"
+      "        /* EmuSuNi (02.08): a rollback state keeps the recompiled code (libretro.c threw away what changed) */\n"
+      "        uint32_t pc = GETDATA(curr, uint32_t);\n"
+      "        if (emusuni_fast_mode)\n"
+      "            generic_jump_to(&dev->r4300, pc);\n"
+      "        else\n"
+      "            savestates_load_set_pc(&dev->r4300, pc);\n"
+      "    }\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    save->size = 16788288 + sizeof(queue) + 4 + 4096;\n"
+      "    save->data = curr = malloc(save->size);\n",
+      "    save->size = 16788288 + sizeof(queue) + 4 + 4096 - (emusuni_fast_mode ? 0x1000000 : 0);  /* EmuSuNi (02.08) */\n"
+      "    save->data = curr = emusuni_fast_mode ? calloc(1, save->size) : malloc(save->size);  /* (no heap garbage) */\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    save_eventqueue_infos(&dev->r4300.cp0, queue);\n",
+      "    memset(queue, 0, sizeof(queue));  /* EmuSuNi (02.08): after the list's end, 0s and not the stack's leftovers */\n"
+      "    save_eventqueue_infos(&dev->r4300.cp0, queue);\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    PUTARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);\n",
+      "    if (!emusuni_fast_mode)  /* EmuSuNi (02.08) */\n"
+      "    {\n"
+      "        PUTARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);\n"
+      "    }\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "    PUTARRAY(dev->r4300.cp0.tlb.LUT_r, curr, uint32_t, 0x100000);\n"
+      "    PUTARRAY(dev->r4300.cp0.tlb.LUT_w, curr, uint32_t, 0x100000);\n",
+      "    if (!emusuni_fast_mode)  /* EmuSuNi (02.08) */\n"
+      "    {\n"
+      "        PUTARRAY(dev->r4300.cp0.tlb.LUT_r, curr, uint32_t, 0x100000);\n"
+      "        PUTARRAY(dev->r4300.cp0.tlb.LUT_w, curr, uint32_t, 0x100000);\n"
+      "    }\n")
+patch('mupen64plus-core/src/main/savestates.c',
+      "static const int savestate_latest_version = 0x00010900;  /* 1.9 */\n",
+      "static const int savestate_latest_version = 0x00010900;  /* 1.9 */\n"
+      "\n"
+      "/* EmuSuNi (02.08): whether a rollback state's m64p fields are for this game and version - checked before\n"
+      "   libretro.c puts anything back (savestates_load_m64p checks them too, but after its RDRAM went back). */\n"
+      "int emusuni_fast_stream_check(const void* data)\n"
+      "{\n"
+      "    const unsigned char* curr = (const unsigned char*)data;\n"
+      "    unsigned int version;\n"
+      "    if (strncmp((const char*)curr, savestate_magic, 8) != 0)\n"
+      "        return 0;\n"
+      "    version = ((unsigned int)curr[8] << 24) | ((unsigned int)curr[9] << 16) | ((unsigned int)curr[10] << 8) | curr[11];\n"
+      "    if (version != (unsigned int)savestate_latest_version)\n"
+      "        return 0;\n"
+      "    return memcmp(curr + 12, ROM_SETTINGS.MD5, 32) == 0;\n"
+      "}\n")
+patch('mupen64plus-core/src/main/main.c',
+      "void new_vi(void)\n{\n",
+      "/* EmuSuNi (02.08): 1 while the emulation waits here for the next retro_run: libretro.c's rollback states are taken\n"
+      "   and put back only then, all at this same point (the VI's interrupt half done: what follows reads only the state). */\n"
+      "int emusuni_roll_point = 0;\n"
+      "\n"
+      "void new_vi(void)\n{\n")
+patch('mupen64plus-core/src/main/main.c',
+      "    netplay_check_sync(&g_dev.r4300.cp0);\n    retro_return();\n}\n",
+      "    netplay_check_sync(&g_dev.r4300.cp0);\n"
+      "    emusuni_roll_point = 1;  /* EmuSuNi (02.08) */\n"
+      "    retro_return();\n"
+      "    emusuni_roll_point = 0;\n"
+      "}\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "bool synchronous = true, divot_filter = true, gamma_dither = true;\n",
+      "bool synchronous = true, divot_filter = true, gamma_dither = true;\n"
+      "// EmuSuNi (02.08): drawing sent since everything was last done (the rollback's states wait for it: emusuni_settle).\n"
+      "static bool emusuni_pending = false;\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "\t\tif (command >= 8 && frontend)\n"
+      "\t\t\tfrontend->enqueue_command(cmd_length * 2, &cmd_data[2 * cmd_cur]);\n",
+      "\t\tif (command >= 8 && frontend)\n"
+      "\t\t{\n"
+      "\t\t\tfrontend->enqueue_command(cmd_length * 2, &cmd_data[2 * cmd_cur]);\n"
+      "\t\t\temusuni_pending = true;\n"
+      "\t\t}\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "\t\t\tif (synchronous && frontend)\n"
+      "\t\t\t\tfrontend->wait_for_timeline(frontend->signal_timeline());\n",
+      "\t\t\tif (synchronous && frontend)\n"
+      "\t\t\t{\n"
+      "\t\t\t\tfrontend->wait_for_timeline(frontend->signal_timeline());\n"
+      "\t\t\t\temusuni_pending = false;\n"
+      "\t\t\t}\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "void deinit()\n{\n",
+      "// EmuSuNi (02.08): everything the RDP was sent drawn, and what it wrote copied back into the N64's memory (no copy\n"
+      "// from the GPU left to land on RDRAM later) - for the rollback's states (libretro.c). With N64 Graphics Sync\n"
+      "// Accurate, nothing to wait for at a VI as a rule: the last SyncFull waited.\n"
+      "void emusuni_settle()\n"
+      "{\n"
+      "\tif (frontend && emusuni_pending)\n"
+      "\t{\n"
+      "\t\tfrontend->wait_for_timeline(frontend->signal_timeline());\n"
+      "\t\temusuni_pending = false;\n"
+      "\t}\n"
+      "}\n"
+      "\n"
+      "void deinit()\n{\n")
+patch('mupen64plus-video-paraLLEl/rdp.hpp',
+      "bool init();\nvoid deinit();\nvoid begin_frame();\n",
+      "bool init();\nvoid deinit();\nvoid begin_frame();\nvoid emusuni_settle();  // EmuSuNi (02.08)\n")
+patch('mupen64plus-video-paraLLEl/parallel.h',
+      "void parallel_set_synchronous_rdp(bool enable);\n",
+      "void parallel_set_synchronous_rdp(bool enable);\n"
+      "void parallel_emusuni_settle(void);  /* EmuSuNi (02.08): RDP::emusuni_settle */\n")
+patch('mupen64plus-video-paraLLEl/parallel.cpp',
+      "void parallel_set_synchronous_rdp(bool enable)\n{\n\tRDP::synchronous = enable;\n}\n",
+      "void parallel_set_synchronous_rdp(bool enable)\n{\n\tRDP::synchronous = enable;\n}\n"
+      "\n"
+      "void parallel_emusuni_settle(void)\n{\n\tRDP::emusuni_settle();\n}\n")
+# EmuSuNi 02.08: with the core's option "emusuni-rdp-sync" (for an online match with rollback: none sets it yet - an
+# older console in the room, without it, would draw other noise: a NetLevel then), what ParaLLEl-RDP draws
+# made comparable between consoles and after a rollback:
+#  - The dither noise: ParaLLEl-RDP seeds it with the pixel and the primitive's number since the renderer began - never
+#    set back: on two consoles that spent different times in the menus, or after frames run again, the same frame got
+#    other noise (OoT on the PC: bytes of every row of both pictures differed for 300 frames after rollbacks). Now the
+#    number starts again at every VI from the N64's Count then, in order with the RDP's commands, and after a load.
+#  - The pages the RDP writes: its hidden bits (coverage, the depth's dz: 4 MiB on the GPU, in no state) can still make a
+#    few pixels differ after a rollback (SM64 on the PC: 2 bytes of a picture, gone with those bits cleared on both
+#    sides); the game's own memory doesn't. So the core notes the RDRAM pages the RDP wrote since the last m64p state
+#    was loaded - a match's start - (from its commands: the colour and depth images, the scissor's rows; in the
+#    rollback's states too) and retro_emusuni_memory_crc leaves them out. Not only the last frames: a picture the game
+#    stops drawing for a while keeps its few different pixels (SM64 on the PC: 2 bytes, still there 9 frames later).
+patch('mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/rdp_common.hpp',
+      "\tMetaScanout = 5, // EmuSuNi: the VI scanout, on the command thread (rdp_device.cpp)\n",
+      "\tMetaScanout = 5, // EmuSuNi: the VI scanout, on the command thread (rdp_device.cpp)\n"
+      "\tMetaNoiseBase = 6, // EmuSuNi (02.08): the dither noise's base (rdp_device.cpp)\n")
+patch('mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/rdp_device.cpp',
+      "\tcase Op::MetaScanout:\n\t\tscanout_on_command_thread(words);\n\t\tbreak;\n",
+      "\tcase Op::MetaScanout:\n\t\tscanout_on_command_thread(words);\n\t\tbreak;\n"
+      "\n"
+      "\tcase Op::MetaNoiseBase:  // EmuSuNi (02.08): what was sent before keeps the base it had\n"
+      "\t\trenderer.flush_and_signal();\n"
+      "\t\trenderer.set_noise_base(words[1]);\n"
+      "\t\tbreak;\n")
+patch('mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/rdp_device.cpp',
+      "void CommandProcessor::set_quirks(const Quirks &quirks_)\n{\n",
+      "// EmuSuNi (02.08): the dither noise's primitive numbers from `base` on, for the commands sent after this.\n"
+      "void CommandProcessor::set_noise_base(uint32_t base)\n"
+      "{\n"
+      "\tconst uint32_t words[2] = { uint32_t(Op::MetaNoiseBase) << 24u, base };\n"
+      "\tenqueue_command_inner(2, words);\n"
+      "}\n"
+      "\n"
+      "void CommandProcessor::set_quirks(const Quirks &quirks_)\n{\n")
+patch('mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/rdp_device.hpp',
+      "\tvoid set_quirks(const Quirks &quirks);\n",
+      "\tvoid set_quirks(const Quirks &quirks);\n"
+      "\tvoid set_noise_base(uint32_t base);  // EmuSuNi (02.08)\n")
+patch('mupen64plus-video-paraLLEl/parallel-rdp/parallel-rdp/rdp_renderer.hpp',
+      "\tvoid lock_command_processing();\n",
+      "\tvoid set_noise_base(uint32_t base) { base_primitive_index = base; }  // EmuSuNi (02.08)\n"
+      "\tvoid lock_command_processing();\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "namespace RDP\n{\n",
+      "#include <string.h>\n"
+      "extern \"C\" uint32_t emusuni_noise_seed(void);  // EmuSuNi (02.08): libretro.c, the N64's Count\n"
+      "\n"
+      "namespace RDP\n{\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "static bool emusuni_pending = false;\n",
+      "static bool emusuni_pending = false;\n" +
+      r'''// EmuSuNi (02.08): online (the core's emusuni-rdp-sync): the dither noise from the N64's time, and the RDRAM pages the
+// RDP writes noted since a match's start (libretro.c's retro_emusuni_memory_crc leaves them out). Both in the
+// rollback's states (libretro.c), cleared when an m64p state is loaded (a match's start: the same on every console).
+bool emusuni_rdp_sync = false;
+
+void emusuni_noise_reseed()
+{
+	if (emusuni_rdp_sync && frontend)
+		frontend->set_noise_base(emusuni_noise_seed());
+}
+
+struct EmuSuNiTrack
+{
+	uint32_t pages[64];  // a bit for each 4 KiB page of the 8 MiB
+	uint32_t color_addr, color_width, color_size;  // SetColorImage (color_width 0: none yet)
+	uint32_t z_addr, z_known;                      // SetMaskImage
+	uint32_t top, bottom;                          // SetScissor's rows
+	uint32_t z_write;                              // SetOtherModes: 1 or 2 cycles with z_update_en
+	uint32_t marked;                               // what the current images get noted this frame already
+};
+static EmuSuNiTrack emusuni_tracked;
+
+static void emusuni_mark(uint32_t addr, uint32_t row_bytes)
+{
+	EmuSuNiTrack &t = emusuni_tracked;
+	if (row_bytes == 0 || t.top > t.bottom)
+		return;
+	const uint64_t lo = uint64_t(addr) + uint64_t(row_bytes) * t.top;
+	uint64_t hi = uint64_t(addr) + uint64_t(row_bytes) * (uint64_t(t.bottom) + 1);
+	if (lo >= 0x800000)
+		return;
+	if (hi > 0x800000)
+		hi = 0x800000;
+	for (uint64_t page = lo >> 12; page <= (hi - 1) >> 12; page++)
+		t.pages[page >> 5] |= 1u << (page & 31);
+}
+
+static void emusuni_track(uint32_t command, uint32_t w1, uint32_t w2)
+{
+	EmuSuNiTrack &t = emusuni_tracked;
+	switch (command)
+	{
+	case 0x3f:  // SetColorImage: the size in bits 19-20 (0 4-bit .. 3 32-bit), the width - 1 in bits 0-9
+		t.color_addr = w2 & 0x00ffffff;
+		t.color_width = (w1 & 0x3ff) + 1;
+		t.color_size = (w1 >> 19) & 3;
+		t.marked = 0;
+		break;
+	case 0x3e:  // SetMaskImage
+		t.z_addr = w2 & 0x00ffffff;
+		t.z_known = 1;
+		t.marked = 0;
+		break;
+	case 0x2d:  // SetScissor: the upper-left and lower-right Y (10.2)
+		t.top = (w1 & 0xfff) >> 2;
+		t.bottom = (w2 & 0xfff) >> 2;
+		t.marked = 0;
+		break;
+	case 0x2f:  // SetOtherModes: the depth written (1 or 2 cycles, z_update_en)
+	{
+		const uint32_t z = ((w1 >> 20) & 3) < 2 && ((w2 >> 5) & 1) ? 1u : 0u;
+		if (z != t.z_write)
+		{
+			t.z_write = z;
+			t.marked = 0;
+		}
+		break;
+	}
+	case 0x08: case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+	case 0x24: case 0x25: case 0x36:  // triangles, texture rectangles, fill rectangles
+		if (!t.marked && t.color_width)
+		{
+			emusuni_mark(t.color_addr, (t.color_width << t.color_size) >> 1);
+			if (t.z_write && t.z_known)
+				emusuni_mark(t.z_addr, t.color_width * 2);
+			t.marked = 1;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+bool emusuni_half_command()
+{
+	return cmd_ptr != 0;  // a command half received (the rest in the next DPC_END)
+}
+
+unsigned emusuni_track_size()
+{
+	return unsigned(sizeof(EmuSuNiTrack));
+}
+
+void emusuni_track_get(void *out)
+{
+	memcpy(out, &emusuni_tracked, sizeof(emusuni_tracked));
+}
+
+void emusuni_track_set(const void *in)
+{
+	memcpy(&emusuni_tracked, in, sizeof(emusuni_tracked));
+}
+
+void emusuni_track_clear()
+{
+	memset(&emusuni_tracked, 0, sizeof(emusuni_tracked));
+}
+
+void emusuni_track_union(uint32_t *mask)
+{
+	for (unsigned i = 0; i < 64; i++)
+		mask[i] = emusuni_tracked.pages[i];
+}
+''')
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "\t\t\temusuni_pending = true;\n\t\t}\n",
+      "\t\t\temusuni_pending = true;\n\t\t}\n"
+      "\t\tif (emusuni_rdp_sync)  // EmuSuNi (02.08): the pages it writes\n"
+      "\t\t\temusuni_track(command, w1, cmd_data[2 * cmd_cur + 1]);\n")
+patch('mupen64plus-video-paraLLEl/rdp.cpp',
+      "\tif (!frontend)\n\t{\n\t\tcomplete_frame_error();\n\t\tdevice->next_frame_context();\n\t\treturn;\n\t}\n",
+      "\tif (!frontend)\n\t{\n\t\tcomplete_frame_error();\n\t\tdevice->next_frame_context();\n\t\treturn;\n\t}\n"
+      "\temusuni_noise_reseed();  // EmuSuNi (02.08): the next frame's noise (emusuni-rdp-sync)\n")
+patch('mupen64plus-video-paraLLEl/rdp.hpp',
+      "void emusuni_settle();  // EmuSuNi (02.08)\n",
+      "void emusuni_settle();  // EmuSuNi (02.08)\n"
+      "extern bool emusuni_rdp_sync;  // EmuSuNi (02.08): rdp.cpp\n"
+      "void emusuni_noise_reseed();\n"
+      "bool emusuni_half_command();\n"
+      "unsigned emusuni_track_size();\n"
+      "void emusuni_track_get(void *out);\n"
+      "void emusuni_track_set(const void *in);\n"
+      "void emusuni_track_clear();\n"
+      "void emusuni_track_union(uint32_t *mask);\n")
+patch('mupen64plus-video-paraLLEl/parallel.h',
+      "void parallel_emusuni_settle(void);  /* EmuSuNi (02.08): RDP::emusuni_settle */\n",
+      "void parallel_emusuni_settle(void);  /* EmuSuNi (02.08): RDP::emusuni_settle */\n"
+      "void parallel_set_emusuni_rdp_sync(bool enable);  /* EmuSuNi (02.08): rdp.cpp's emusuni_* */\n"
+      "void parallel_emusuni_noise_reseed(void);\n"
+      "bool parallel_emusuni_half_command(void);\n"
+      "unsigned parallel_emusuni_track_size(void);\n"
+      "void parallel_emusuni_track_get(void *out);\n"
+      "void parallel_emusuni_track_set(const void *in);\n"
+      "void parallel_emusuni_track_clear(void);\n"
+      "void parallel_emusuni_track_union(uint32_t *mask);\n")
+patch('mupen64plus-video-paraLLEl/parallel.cpp',
+      "void parallel_emusuni_settle(void)\n{\n\tRDP::emusuni_settle();\n}\n",
+      "void parallel_emusuni_settle(void)\n{\n\tRDP::emusuni_settle();\n}\n"
+      "\n"
+      "void parallel_set_emusuni_rdp_sync(bool enable)\n{\n\tRDP::emusuni_rdp_sync = enable;\n}\n"
+      "\n"
+      "void parallel_emusuni_noise_reseed(void)\n{\n\tRDP::emusuni_noise_reseed();\n}\n"
+      "\n"
+      "bool parallel_emusuni_half_command(void)\n{\n\treturn RDP::emusuni_half_command();\n}\n"
+      "\n"
+      "unsigned parallel_emusuni_track_size(void)\n{\n\treturn RDP::emusuni_track_size();\n}\n"
+      "\n"
+      "void parallel_emusuni_track_get(void *out)\n{\n\tRDP::emusuni_track_get(out);\n}\n"
+      "\n"
+      "void parallel_emusuni_track_set(const void *in)\n{\n\tRDP::emusuni_track_set(in);\n}\n"
+      "\n"
+      "void parallel_emusuni_track_clear(void)\n{\n\tRDP::emusuni_track_clear();\n}\n"
+      "\n"
+      "void parallel_emusuni_track_union(uint32_t *mask)\n{\n\tRDP::emusuni_track_union(mask);\n}\n")
+patch('libretro/libretro.c',
+      "          emusuni_set_ram_patches(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) ? var.value : NULL);\n"
+      "       }\n",
+      "          emusuni_set_ram_patches(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) ? var.value : NULL);\n"
+      "       }\n"
+      "       {\n"
+      "          /* EmuSuNi (02.08): a match with rollback: the RDP's noise and the pages it writes (rdp.cpp) */\n"
+      "          var.key = CORE_NAME \"-emusuni-rdp-sync\";\n"
+      "          var.value = NULL;\n"
+      "#ifdef HAVE_PARALLEL_RDP\n"
+      "          parallel_set_emusuni_rdp_sync(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value &&\n"
+      "                                        strcmp(var.value, \"True\") == 0);\n"
+      "#endif\n"
+      "       }\n")
+patch('libretro/libretro.c',
+      "    if(param_type == M64CORE_STATE_LOADCOMPLETE || param_type == M64CORE_STATE_SAVECOMPLETE)\n"
+      "    {\n"
+      "        retro_savestate_complete = true;\n"
+      "        retro_savestate_result = new_value;\n"
+      "    }\n",
+      "    if(param_type == M64CORE_STATE_LOADCOMPLETE || param_type == M64CORE_STATE_SAVECOMPLETE)\n"
+      "    {\n"
+      "        retro_savestate_complete = true;\n"
+      "        retro_savestate_result = new_value;\n"
+      "    }\n"
+      "#ifdef HAVE_PARALLEL_RDP\n"
+      "    /* EmuSuNi (02.08): an m64p state loaded (a match's start): the RDP's noise from its Count, no pages noted yet */\n"
+      "    if (param_type == M64CORE_STATE_LOADCOMPLETE && new_value && current_rdp_type == RDP_PLUGIN_PARALLEL)\n"
+      "    {\n"
+      "        parallel_emusuni_track_clear();\n"
+      "        parallel_emusuni_noise_reseed();\n"
+      "    }\n"
+      "#endif\n")
+patch('libretro/libretro.c',
+      "size_t retro_serialize_size (void)\n{\n",
+      r'''/* EmuSuNi (02.08, the owner: rollback for the N64): the rollback's own states (build-n64-core.sh's header). Taken and
+   put back while the emulation waits in new_vi (main.c) for the next retro_run - from the thread that calls retro_run,
+   between two of its calls - running nothing. Refused (false, nothing changed, the reason in
+   retro_emusuni_state_report) before the first frame, without ParaLLEl-RDP, or when the frame ended inside a COP0
+   write (MTC0), an RSP task or an RDP command (as an m64p state is; rare: on the PC 1 in 300 to 600 in SM64 and Mario
+   Kart 64, none in 5 other games): a save refused leaves
+   that frame without a state, a load refused can be tried again a frame later (any inputs: it is undone). Local only:
+   never written to a file nor sent - another console, or another version, takes retro_serialize's. */
+#define EMUSUNI_ROLL_MAGIC "EmuSuNi-N64roll"  /* 16 bytes with its NUL */
+#define EMUSUNI_ROLL_STREAM (16788288 + 1024 + 4 + 4096 - 0x1000000)  /* savestates.c's fields, emusuni_fast_mode */
+#define EMUSUNI_ROLL_PAGE 4096
+#define EMUSUNI_ROLL_RDP 2048  /* room for rdp.cpp's noted pages */
+
+struct emusuni_roll_header
+{
+   char     magic[16];
+   uint32_t size;                    /* the state's bytes, this header's included */
+   uint32_t stream_at;               /* the m64p fields */
+   uint32_t save_at, save_size;      /* the cartridge's and the paks' saves (saved_memory) */
+   uint32_t rdram_at, rdram_size;    /* the RDRAM, at a 4 KiB boundary */
+   uint32_t lut_at, lut_count;       /* the TLB's tables: (entry, LUT_r, LUT_w) for each entry of tlb.c's list */
+   uint32_t last_addr;               /* r4300's last_addr (an interpreter counts Count from it) */
+   uint32_t ai_fifo_address[2];      /* the AI's two DMAs, which an m64p state guesses (a "pop") */
+   uint32_t ai_samples_format_changed;
+   uint32_t rdp_at, rdp_size;        /* rdp.cpp's noted pages (emusuni-rdp-sync), its size: EMUSUNI_ROLL_RDP */
+};
+
+extern int emusuni_fast_mode;                       /* savestates.c */
+extern int emusuni_fast_stream_check(const void *data);
+extern int emusuni_roll_point;                      /* main.c */
+extern uint32_t *emusuni_lut_list;                  /* tlb.c */
+extern size_t emusuni_lut_count;
+extern int emusuni_lut_broken;
+extern void emusuni_lut_touch(uint32_t index);
+
+static struct
+{
+   unsigned saves, loads, refused, full;
+   unsigned long long pages, code_pages;
+   unsigned pages_most;
+   const char *why;
+} emusuni_roll;
+
+/* rdp.cpp's dither noise base (emusuni-rdp-sync): the N64's Count at this VI - the same on every console. */
+uint32_t emusuni_noise_seed(void)
+{
+   return r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_COUNT_REG];
+}
+
+static const char *emusuni_roll_unready(void)
+{
+   if (!emusuni_roll_point || initializing || !emu_initialized)
+      return "not between two frames (none run yet, or the emulation stopped)";
+   if (current_rdp_type != RDP_PLUGIN_PARALLEL)
+      return "only with ParaLLEl-RDP";
+   if (savestates_get_job() != savestates_job_nothing)
+      return "a state of retro_serialize/retro_unserialize pending";
+   if (g_dev.r4300.cp0.interrupt_unsafe_state & INTR_UNSAFE_RSP)
+      return "the frame ended with an RSP task half done";
+   if (g_dev.r4300.cp0.interrupt_unsafe_state)
+      return "the frame ended inside a COP0 write (MTC0)";
+   if (g_dev.r4300.reset_hard_job || g_dev.r4300.skip_jump)
+      return "a reset or a jump pending";
+   if (emusuni_lut_broken)
+      return "no memory for the TLB's list";
+#ifdef HAVE_PARALLEL_RDP
+   if (parallel_emusuni_half_command())
+      return "an RDP command half received";
+   if (parallel_emusuni_track_size() > EMUSUNI_ROLL_RDP)
+      return "rdp.cpp's noted pages bigger than their room";
+#endif
+   return NULL;
+}
+
+static bool emusuni_roll_refuse(const char *why)
+{
+   if (emusuni_roll.why != why && log_cb)
+      log_cb(RETRO_LOG_WARN, "EmuSuNi: a rollback state refused: %s.\n", why);
+   emusuni_roll.why = why;
+   emusuni_roll.refused++;
+   return false;
+}
+
+static void emusuni_roll_layout(struct emusuni_roll_header *h, size_t lut_count)
+{
+   size_t at = 128;
+   h->stream_at = (uint32_t)at;
+   at += EMUSUNI_ROLL_STREAM;
+   at = (at + 63) & ~(size_t)63;
+   h->rdp_at = (uint32_t)at;
+   h->rdp_size = EMUSUNI_ROLL_RDP;
+   at += EMUSUNI_ROLL_RDP;
+   h->save_at = (uint32_t)at;
+   h->save_size = (uint32_t)sizeof(saved_memory);
+   at += sizeof(saved_memory);
+   at = (at + EMUSUNI_ROLL_PAGE - 1) & ~(size_t)(EMUSUNI_ROLL_PAGE - 1);
+   h->rdram_at = (uint32_t)at;
+   h->rdram_size = RDRAM_MAX_SIZE;
+   at += RDRAM_MAX_SIZE;
+   h->lut_at = (uint32_t)at;
+   h->lut_count = (uint32_t)lut_count;
+   at += lut_count * 12;
+   h->size = (uint32_t)at;
+}
+
+static int emusuni_roll_page_differs(const uint8_t *a, const uint8_t *b)
+{
+   size_t at, i;
+   for (at = 0; at < EMUSUNI_ROLL_PAGE; at += 256)
+   {
+      uint64_t x = 0;
+      for (i = 0; i < 256; i += 8)
+      {
+         uint64_t p, q;
+         memcpy(&p, a + at + i, 8);
+         memcpy(&q, b + at + i, 8);
+         x |= p ^ q;
+      }
+      if (x)
+         return 1;
+   }
+   return 0;
+}
+
+static void emusuni_roll_invalidate(uint32_t first, uint32_t count)
+{
+   uint32_t page;
+   for (page = first; page < first + count; page++)  /* (for the report: those with recompiled code) */
+      if (!g_dev.r4300.cached_interp.invalid_code[0x80000 + page] || !g_dev.r4300.cached_interp.invalid_code[0xA0000 + page])
+         emusuni_roll.code_pages++;
+   /* as a PI DMA does: through KSEG0 and KSEG1 (TLB-mapped code goes by the physical page) */
+   invalidate_r4300_cached_code(&g_dev.r4300, UINT32_C(0x80000000) + first * EMUSUNI_ROLL_PAGE, count * EMUSUNI_ROLL_PAGE);
+   invalidate_r4300_cached_code(&g_dev.r4300, UINT32_C(0xA0000000) + first * EMUSUNI_ROLL_PAGE, count * EMUSUNI_ROLL_PAGE);
+}
+
+/* The bytes a state takes: the TLB's list as now and as much again (4096 entries at least) - a state saved later may
+   have more (save refuses a buffer too small: ask again). About 8.4 MiB. */
+RETRO_API size_t retro_emusuni_state_size(void)
+{
+   struct emusuni_roll_header h;
+   const size_t count = emusuni_lut_count;
+   emusuni_roll_layout(&h, count + (count > 4096 ? count : 4096));
+   return h.size;
+}
+
+RETRO_API bool retro_emusuni_state_save(void *data, size_t size)
+{
+   struct emusuni_roll_header h;
+   uint8_t *out = (uint8_t *)data;
+   const char *why = emusuni_roll_unready();
+   size_t i;
+   if (why == NULL)
+   {
+      memset(&h, 0, sizeof(h));
+      emusuni_roll_layout(&h, emusuni_lut_count);
+      if (out == NULL || size < h.size)
+         why = "the buffer is smaller than retro_emusuni_state_size() says now";
+   }
+   if (why != NULL)
+      return emusuni_roll_refuse(why);
+#ifdef HAVE_PARALLEL_RDP
+   parallel_emusuni_settle();
+#endif
+   memcpy(h.magic, EMUSUNI_ROLL_MAGIC, sizeof(h.magic));
+   h.last_addr = g_dev.r4300.cp0.last_addr;
+   h.ai_fifo_address[0] = g_dev.ai.fifo[0].address;
+   h.ai_fifo_address[1] = g_dev.ai.fifo[1].address;
+   h.ai_samples_format_changed = (uint32_t)g_dev.ai.samples_format_changed;
+   emusuni_fast_mode = 1;
+   i = (size_t)savestates_save_m64p(&g_dev, out + h.stream_at);
+   emusuni_fast_mode = 0;
+   if (i == 0)
+      return emusuni_roll_refuse("its m64p fields weren't written");
+   memcpy(out, &h, sizeof(h));
+   memset(out + h.rdp_at, 0, h.rdp_size);
+#ifdef HAVE_PARALLEL_RDP
+   parallel_emusuni_track_get(out + h.rdp_at);
+#endif
+   for (i = 0; i < h.lut_count; i++)
+   {
+      const uint32_t entry = emusuni_lut_list[i];
+      const uint32_t triple[3] = { entry, g_dev.r4300.cp0.tlb.LUT_r[entry], g_dev.r4300.cp0.tlb.LUT_w[entry] };
+      memcpy(out + h.lut_at + i * 12, triple, 12);
+   }
+   memcpy(out + h.save_at, &saved_memory, h.save_size);
+   memcpy(out + h.rdram_at, g_dev.rdram.dram, h.rdram_size);
+   emusuni_roll.saves++;
+   return true;
+}
+
+RETRO_API bool retro_emusuni_state_load(const void *data, size_t size)
+{
+   struct emusuni_roll_header h, want;
+   const uint8_t *in = (const uint8_t *)data;
+   const char *why = emusuni_roll_unready();
+   uint8_t *ram = (uint8_t *)g_dev.rdram.dram;
+   uint32_t *lut_r = g_dev.r4300.cp0.tlb.LUT_r, *lut_w = g_dev.r4300.cp0.tlb.LUT_w;
+   uint32_t page, pages, run = UINT32_MAX, changed = 0;
+   int lut_changed = 0, prefix;
+   size_t i;
+   if (why == NULL)
+   {
+      if (in == NULL || size < sizeof(h))
+         why = "not a rollback state";
+      else
+      {
+         memcpy(&h, in, sizeof(h));
+         memset(&want, 0, sizeof(want));
+         emusuni_roll_layout(&want, h.lut_count);
+         if (memcmp(h.magic, EMUSUNI_ROLL_MAGIC, sizeof(h.magic)) != 0 || h.size != want.size || h.size > size ||
+             h.stream_at != want.stream_at || h.rdp_at != want.rdp_at || h.rdp_size != want.rdp_size ||
+             h.save_at != want.save_at || h.save_size != want.save_size ||
+             h.rdram_at != want.rdram_at || h.rdram_size != want.rdram_size || h.lut_at != want.lut_at)
+            why = "not a rollback state of this version";
+         else if (!emusuni_fast_stream_check(in + h.stream_at))
+            why = "a rollback state of another game or version";
+      }
+   }
+   if (why != NULL)
+      return emusuni_roll_refuse(why);
+#ifdef HAVE_PARALLEL_RDP
+   parallel_emusuni_settle();
+#endif
+
+   /* The RDRAM: the pages that changed, put back, their recompiled code thrown away. */
+   pages = h.rdram_size / EMUSUNI_ROLL_PAGE;
+   for (page = 0; page <= pages; page++)
+   {
+      if (page < pages && emusuni_roll_page_differs(ram + (size_t)page * EMUSUNI_ROLL_PAGE,
+                                                    in + h.rdram_at + (size_t)page * EMUSUNI_ROLL_PAGE))
+      {
+         memcpy(ram + (size_t)page * EMUSUNI_ROLL_PAGE, in + h.rdram_at + (size_t)page * EMUSUNI_ROLL_PAGE,
+                EMUSUNI_ROLL_PAGE);
+         changed++;
+         if (run == UINT32_MAX)
+            run = page;
+      }
+      else if (run != UINT32_MAX)
+      {
+         emusuni_roll_invalidate(run, page - run);
+         run = UINT32_MAX;
+      }
+   }
+
+   /* The TLB's tables: the entries of the state's list as they were, those set since at 0. */
+   prefix = h.lut_count <= emusuni_lut_count;
+   for (i = 0; prefix && i < h.lut_count; i++)
+   {
+      uint32_t entry;
+      memcpy(&entry, in + h.lut_at + i * 12, 4);
+      prefix = entry == emusuni_lut_list[i];
+   }
+   if (!prefix)  /* (a reset since: the list began again) */
+   {
+      lut_changed = 1;
+      for (i = 0; i < emusuni_lut_count; i++)
+         lut_r[emusuni_lut_list[i]] = lut_w[emusuni_lut_list[i]] = 0;
+   }
+   for (i = 0; i < h.lut_count; i++)
+   {
+      uint32_t triple[3];
+      memcpy(triple, in + h.lut_at + i * 12, 12);
+      triple[0] &= 0xFFFFF;
+      if (!prefix)
+         emusuni_lut_touch(triple[0]);
+      if (lut_r[triple[0]] != triple[1] || lut_w[triple[0]] != triple[2])
+      {
+         lut_r[triple[0]] = triple[1];
+         lut_w[triple[0]] = triple[2];
+         lut_changed = 1;
+      }
+   }
+   for (i = prefix ? h.lut_count : emusuni_lut_count; i < emusuni_lut_count; i++)
+      if (lut_r[emusuni_lut_list[i]] != 0 || lut_w[emusuni_lut_list[i]] != 0)
+      {
+         lut_r[emusuni_lut_list[i]] = lut_w[emusuni_lut_list[i]] = 0;
+         lut_changed = 1;
+      }
+
+   /* The saves. */
+   for (i = 0; i < h.save_size; i += EMUSUNI_ROLL_PAGE)
+   {
+      const size_t length = h.save_size - i < EMUSUNI_ROLL_PAGE ? h.save_size - i : EMUSUNI_ROLL_PAGE;
+      if (memcmp((uint8_t *)&saved_memory + i, in + h.save_at + i, length) != 0)
+         memcpy((uint8_t *)&saved_memory + i, in + h.save_at + i, length);
+   }
+
+   if (lut_changed)  /* the TLB's mapping changed: all the code thrown away (before the jump to the PC), as an m64p
+                        state's load does */
+   {
+      invalidate_r4300_cached_code(&g_dev.r4300, 0, 0);
+      emusuni_roll.full++;
+   }
+
+   /* Everything else, as an m64p state's load does (the PC through generic_jump_to: the dynarec jumps there). */
+   emusuni_fast_mode = 1;
+   i = (size_t)savestates_load_m64p(&g_dev, in + h.stream_at);
+   emusuni_fast_mode = 0;
+   if (i == 0)
+   {
+      if (log_cb)
+         log_cb(RETRO_LOG_ERROR, "EmuSuNi: a rollback state half put back (its m64p fields weren't read).\n");
+      return emusuni_roll_refuse("its m64p fields weren't read");
+   }
+   g_dev.r4300.cp0.last_addr = h.last_addr;
+   g_dev.ai.fifo[0].address = h.ai_fifo_address[0];
+   g_dev.ai.fifo[1].address = h.ai_fifo_address[1];
+   g_dev.ai.samples_format_changed = h.ai_samples_format_changed;
+#ifdef HAVE_PARALLEL_RDP
+   parallel_emusuni_track_set(in + h.rdp_at);  /* the pages the RDP wrote, as they were noted then */
+   parallel_emusuni_noise_reseed();  /* the next frame's dither noise from the Count put back (rdp.cpp) */
+#endif
+   emusuni_roll.loads++;
+   emusuni_roll.pages += changed;
+   if (changed > emusuni_roll.pages_most)
+      emusuni_roll.pages_most = changed;
+   return true;
+}
+
+/* The match's memory checksum without what the RDP drew: with emusuni-rdp-sync, the RDRAM pages it wrote since the last
+   m64p state was loaded (a match's start; rdp.cpp) left out - its hidden coverage/depth bits live on the GPU, in no
+   state, so those pixels may differ after a rollback or between consoles, the game's own memory not. The other pages
+   and the saves. Without the option no page is left out. Between two frames, as the states (the pages noted are the
+   same on every console then). */
+static uint64_t emusuni_crc_mix(uint64_t h, uint64_t w)
+{
+   h ^= w;
+   h = (h << 31) | (h >> 33);
+   return h * UINT64_C(0x9E3779B97F4A7C15);
+}
+
+RETRO_API uint32_t retro_emusuni_memory_crc(void)
+{
+   uint32_t mask[64];
+   uint64_t h[4] = { UINT64_C(0x243F6A8885A308D3), UINT64_C(0x13198A2E03707344), UINT64_C(0xA4093822299F31D0),
+                     UINT64_C(0x082EFA98EC4E6C89) };
+   const uint8_t *ram = (const uint8_t *)g_dev.rdram.dram;
+   const uint8_t *save = (const uint8_t *)&saved_memory;
+   uint32_t page;
+   size_t i;
+   memset(mask, 0, sizeof(mask));
+#ifdef HAVE_PARALLEL_RDP
+   if (current_rdp_type == RDP_PLUGIN_PARALLEL)
+      parallel_emusuni_track_union(mask);
+#endif
+   for (page = 0; page < RDRAM_MAX_SIZE / EMUSUNI_ROLL_PAGE; page++)
+   {
+      const uint64_t *words = (const uint64_t *)(ram + (size_t)page * EMUSUNI_ROLL_PAGE);
+      if (mask[page >> 5] & (1u << (page & 31)))
+         continue;
+      for (i = 0; i < EMUSUNI_ROLL_PAGE / 8; i += 4)
+      {
+         h[0] = emusuni_crc_mix(h[0], words[i + 0]);
+         h[1] = emusuni_crc_mix(h[1], words[i + 1]);
+         h[2] = emusuni_crc_mix(h[2], words[i + 2]);
+         h[3] = emusuni_crc_mix(h[3], words[i + 3]);
+      }
+      h[0] = emusuni_crc_mix(h[0], page);
+   }
+   for (i = 0; i + 8 <= sizeof(saved_memory); i += 8)
+   {
+      uint64_t w;
+      memcpy(&w, save + i, 8);
+      h[i / 8 & 3] = emusuni_crc_mix(h[i / 8 & 3], w);
+   }
+   for (; i < sizeof(saved_memory); i++)
+      h[0] = emusuni_crc_mix(h[0], save[i]);
+   h[0] = emusuni_crc_mix(emusuni_crc_mix(emusuni_crc_mix(h[0], h[1]), h[2]), h[3]);
+   return (uint32_t)(h[0] ^ (h[0] >> 32));
+}
+
+/* For the frontend's log, since the last call (then counted again): "N saved, N loaded (...)". */
+RETRO_API const char *retro_emusuni_state_report(void)
+{
+   static char text[320];
+   snprintf(text, sizeof(text),
+            "%u saved, %u loaded (RDRAM pages put back: %.1f a load, most %u, with recompiled code %.1f; all the "
+            "recompiled code thrown away %u time(s)), %u refused%s%s",
+            emusuni_roll.saves, emusuni_roll.loads,
+            emusuni_roll.loads ? (double)emusuni_roll.pages / emusuni_roll.loads : 0.0, emusuni_roll.pages_most,
+            emusuni_roll.loads ? (double)emusuni_roll.code_pages / emusuni_roll.loads : 0.0,
+            emusuni_roll.full, emusuni_roll.refused, emusuni_roll.refused ? ", the last: " : "",
+            emusuni_roll.refused && emusuni_roll.why ? emusuni_roll.why : "");
+   memset(&emusuni_roll, 0, sizeof(emusuni_roll));
+   return text;
+}
+
+size_t retro_serialize_size (void)
+{
+''')
 for path, text in patched.items():
     full = root + '/' + path
     with open(full, encoding='utf-8') as f:
@@ -2355,7 +3235,9 @@ API="retro_set_environment retro_set_video_refresh retro_set_audio_sample
   retro_api_version retro_get_system_info retro_get_system_av_info retro_set_controller_port_device
   retro_reset retro_run retro_serialize_size retro_serialize retro_unserialize retro_cheat_reset
   retro_cheat_set retro_load_game retro_load_game_special retro_unload_game retro_get_region
-  retro_get_memory_data retro_get_memory_size"
+  retro_get_memory_data retro_get_memory_size
+  retro_emusuni_state_size retro_emusuni_state_save retro_emusuni_state_load retro_emusuni_state_report
+  retro_emusuni_memory_crc"
 {
   echo "// Generated by scripts/build-n64-core.sh: the mupen64plus core's libretro API, renamed."
   echo "#pragma once"

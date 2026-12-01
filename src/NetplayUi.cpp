@@ -38,6 +38,15 @@ void DrawBars(ImDrawList* dl, ImVec2 at, float h, int quality, int ping_ms, floa
   }
 }
 
+std::string PortsText(int first_port, int ports)
+{
+  if (ports <= 0 || first_port < 0)
+    return std::string();
+  const std::string letter = PS4Lang::T("P");
+  return ports == 1 ? letter + std::to_string(first_port + 1) :
+                      letter + std::to_string(first_port + 1) + "-" + letter + std::to_string(first_port + ports);
+}
+
 float DrawLatencyBar(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::vector<Netplay::PlayerView>& players,
                      ImVec2 corner, int delay, float alpha)
 {
@@ -56,6 +65,15 @@ float DrawLatencyBar(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::v
       continue;
     Line line{p.me ? PS4Lang::T(p.nick + " (you)") : p.nick,
               p.ping_ms >= 0 ? std::to_string(p.ping_ms) + " ms" : std::string("..."), &p};
+    // ((02.04, Gabriel: «colocar el número de player a la par del nombre») "Payin · P2"; a spectator's own row:
+    // "Ana (you) · Spectator". A spectator has no ping of the players other than the host (no_path): none said.)
+    const std::string number = PortsText(p.first_port, p.ports);
+    if (!number.empty())
+      line.name += " \xC2\xB7 " + number;
+    else if (p.spectator)
+      line.name += " \xC2\xB7 " + std::string(PS4Lang::T("Spectator"));
+    if (p.no_path)
+      line.ping.clear();
     if (p.relay && !p.me)
       line.ping += " (" + std::string(PS4Lang::T("relay")) + ")";
     // ((01.05, the owner) its country beside the ping: "CL  45 ms")
@@ -79,7 +97,8 @@ float DrawLatencyBar(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::v
   for (const Line& line : lines)
   {
     const Netplay::PlayerView& p = *line.p;
-    DrawBars(dl, ImVec2(p0.x + PAD, y + 5.0f), 20.0f, p.quality, p.ping_ms, alpha);
+    if (!p.no_path)  // ((02.04) a spectator's view of a player other than the host: no connection of ours to show)
+      DrawBars(dl, ImVec2(p0.x + PAD, y + 5.0f), 20.0f, p.quality, p.ping_ms, alpha);
     // (Who speaks in the voice chat: the nickname in green.)
     dl->AddText(bold, SIZE, ImVec2(p0.x + PAD + BARS + 10.0f, y),
                 p.talking ? Rgba(110, 230, 140, alpha) : Rgba(255, 255, 255, 0.92f * alpha), line.name.c_str());

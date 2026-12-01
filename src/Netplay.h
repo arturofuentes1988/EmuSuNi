@@ -89,6 +89,10 @@ struct Rules
   // (01.05) Spectators may watch its match ("Mirar"): the light consoles' (a spectator's state comes in seconds and
   // its frames cost little).
   bool watch = false;
+  // (02.00) The host loads the state it sends (the start's, a resync's; no late player then: LateRoom): every console
+  // goes on from a loaded state - a core whose state run on goes otherwise than loaded (Super Smash Bros. on the N64),
+  // the same loaded twice. Never every frame (reload_each_frame): the N64's state costs ~10 ms.
+  bool load_sent_state = false;
 };
 Rules RulesFor(const std::string& console_key);
 
@@ -106,11 +110,54 @@ bool GameCrc(const std::string& path, uint32_t* crc, uint64_t* size, const std::
 bool FileCrc(const std::string& path, uint32_t* crc, uint64_t* size);
 
 // (01.06) Whether this version plays a listed room's match: the same version, or the room's console's online level the
-// same in both (its host's, as the server says it: NetProto::RoomEntry::level) - never a Choose Together room or a link
-// cable's of another version. A room with no version said (an old public list's): as ever, yes.
+// same in both (its host's, as the server says it: NetProto::RoomEntry::level). A room with no version said (an old
+// public list's): as ever, yes. ((01.99, the owner's rule: a newer version always joins an older one's room) Choose
+// Together's and the link cables' too, by their levels: NetProto::CanJoinRoom.)
 bool CanJoinVersion(const NetProto::RoomEntry& room);
+// ((01.99) Why not, in plain words: its version, and which console's online play changed - who updates.)
+std::string CantJoinWhy(const NetProto::RoomEntry& room);
 // Who updates for a room this version can't play with: true the room's host (its version is older), false this one.
 bool RoomIsOlder(const std::string& room_version);
+// ((02.00) The list row's short line of such a room: who updates, "Testers only", or "From a modified EmuSuNi".)
+std::string CantJoinShort(const NetProto::RoomEntry& room);
+// (02.00, the owner: PS1 and N64 online for testers only in 2.00) Those consoles (TestersConsole) are played online
+// only with the file /data/EmuSuNi/online-testers (TestersOnline; on the PC EMUSUNI_ONLINE_TESTERS=1), or in the
+// testers' PKG (scripts/build.sh with-online-testers): RulesFor offers them then. PlaysOnline: RulesFor's online, or
+// Choose Together's.
+bool TestersConsole(const std::string& key);
+bool TestersOnline();
+// (02.00) What a state being loaded now is to the core (libretro's GET_SAVESTATE_CONTEXT): 1 this very instance's (a
+// rollback's ring, a frame's reload: SwanStation keeps its recompiler's code), 3 another console's (the host's); -1
+// not a load of online play's.
+int SavestateContext();
+bool PlaysOnline(const std::string& console);
+// ((02.02) Testers: "ps1-software=1" in the switch's file - the PS1's online matches on the software renderer
+// (Emulator.cpp's BuildPs1Variables).)
+bool TestersPs1Software();
+int TestersPs1Rollback();  // ((02.02) the PS1's rollback the testers chose: 0 delay-based)
+// ((02.07) The N64's rollback the testers chose ("n64-rollback=N", Test Options' N64 Rollback): 0 delay-based.
+// N64RollbackOn: the N64's matches this console hosts roll back - Emulator.cpp's BuildN64Variables sets the core's
+// emusuni-rdp-sync then, which tells every console of the match.)
+int TestersN64Rollback();
+bool N64RollbackOn();
+// ((02.02, the owner: "recuerda que los tester no tienen opción de enviar archivos por ftp a su consola, yo solo les
+// paso el pkg compilado tal cual me lo pasas tú") The testers' build's Test Options (Online Settings): the PS1's rollback
+// (0 off, 1, 2 frames), its software renderer for it, the frames a rollback runs again undrawn, a state every 1 or 2
+// frames - kept in netplay.ini (test_*), the switch's file over them. TestersBuild: this build is the testers' one.)
+// ((02.02, the owner: "quiero que en el pkg de testeadores venga todo tal cual como vamos a probar, la idea es que
+// prueben todo. así que deja todo activado") The factory values: everything on. save_every: the PS1's only - the
+// others' states save in microseconds, nothing gained there (SNES: a rollback a frame longer), every frame.)
+struct TestOptions
+{
+  int ps1_rollback = 2;  // (RollbackReach takes 1 if this console's load and frames don't fit)
+  bool ps1_software = true;
+  bool dark = true;  // (the same match, measured; less each rollback costs)
+  int save_every = 2;
+  int n64_rollback = 2;  // ((02.07) the N64's rollback: 0 off, 1, 2 frames)
+};
+bool TestersBuild();
+TestOptions GetTestOptions(const std::string& data_dir);
+void SetTestOptions(const std::string& data_dir, const TestOptions& options);
 
 // ---- The lobby (the menu) ----
 enum class Phase
@@ -132,6 +179,7 @@ struct PlayerView
   // room's game as the file's name says it ("USA, Rev 1"; "" none said) - `game` whether it has it (every player knows
   // every other's: GameVersion).
   std::string country, version;
+  std::string friend_code;  // ((02.02) its code for the friends: "" not said - a server before 02.02, an app before 01.92)
   bool me = false;
   int ping_ms = -1;      // -1: not known yet
   bool linked = false;   // packets come and go (directly or through a relay)
@@ -151,6 +199,9 @@ struct PlayerView
   int lost_pm = 0;
   int waits_pm = 0;
   int quality = -1;
+  // ((02.04) A spectator's view: a player other than the host - no path of ours to it, its ping not known here -
+  // (no_path), and this console's own row (spectator: it watches, no ports).)
+  bool no_path = false, spectator = false;
 };
 
 // (01.05) A line of the room's chat: a quick phrase (NetProto::ChatPhrase: shown in this console's language) or a line
@@ -223,6 +274,11 @@ struct View
   int asking_seconds = 0;
   uint32_t asking_serial = 0;
   bool waiting_host = false;
+  // ((02.15) Ring the Host, a player's view: it may ring now (a player of the room, the match not started), the host's
+  // app says it can be rung (Features: false until then, and from an app before 02.15), the seconds until the next ring
+  // may go, the rings left.)
+  bool buzz_offered = false, buzz_host_can = false;
+  int buzz_wait = 0, buzz_left = 0;
   // (00.95) A Game Boy link cable room (LinkRoom): the guest's own game for Game Boy 2 (the host's view: once it came; a
   // guest's: the one it chose), its title, whether the host has its file too (Looking: not said yet), whether the
   // guest's battery save came (the host's view).
@@ -346,6 +402,22 @@ struct JoinRequest
   uint32_t serial = 0;  // a new number for every request
 };
 JoinRequest GetJoinRequest();
+// ((02.15, Gabriel via the owner: «muchas veces crean la sala y la dejan esperando y no se dan cuenta cuando entras»)
+// Ring the Host: a player in a room whose match hasn't started rings the host - its PS4 sounds a bell and says who is
+// waiting, in any tab of the menu (over a game it plays alone too). NetProto::BUZZ_EVERY seconds apart, BUZZ_MOST a room;
+// a host of an app before 02.15 never says it can be rung (HostCant). *wait: the seconds until the next one may go.
+enum class BuzzResult
+{
+  Sent,
+  TooSoon,
+  NoMore,
+  HostCant,
+  NotNow,  // (not a player in a room waiting for its match)
+};
+BuzzResult Buzz(int* wait = nullptr);
+// The host's side: a ring that came (the player's nickname), taken once; false: none. The host keeps to the limits too
+// (an app that rings more often isn't heard).
+bool TakeBuzz(std::string* nick);
 // The last error, taken (the menu shows it once).
 std::string TakeError();
 
@@ -406,6 +478,18 @@ bool Active();
 bool IsHost();
 // The core with its controller devices kept: the host's are the guest's too, and neither changes them in the match.
 const CoreApi* WrapCore(const CoreApi* core);
+// ((02.07) A core's own rollback states, local only - Mupen64Plus-Next's (scripts/build-n64-core.sh: taken between two
+// frames without running any, ~8.4 MiB; the match's memory checksum without the pages the RDP drew). WrapCore sets
+// the N64's itself; a PC test's core sets them after it.
+struct FastStates
+{
+  size_t (*size)(void) = nullptr;
+  bool (*save)(void* data, size_t size) = nullptr;
+  bool (*load)(const void* data, size_t size) = nullptr;
+  uint32_t (*memory_crc)(void) = nullptr;
+  const char* (*report)(void) = nullptr;
+};
+void SetFastStates(const FastStates& fast);
 // The core options: the host's are sent (Done at once); a guest waits for them (Waiting) and gets them. Failed: the
 // match ended meanwhile (Ended()).
 enum class Wait
@@ -431,6 +515,8 @@ void RunFrame();
 bool Replaying();
 // ... and the core is told not to draw them (Rules::replay_video false).
 bool SkipVideo();
+// ((02.07) Testers' rollback-smooth, the PS1's: a rollback's frames run again unheard too (GET_AUDIO_VIDEO_ENABLE).)
+bool SkipAudio();
 // No frame runs now: the start, a resync, waiting for the other console's input.
 bool Waiting();
 // The match ended (the other left, the connection was lost): why. The game ends with it. (A Choose Together match the
@@ -559,6 +645,9 @@ PlayersList TopPlayers(int days);
 void WantTopPlayers(int days);  // asked while the Online tab lists the rooms (again every 10 minutes)
 bool Ranked(const std::string& data_dir);
 void SetRanked(const std::string& data_dir, bool on);
+// ((01.92) The friends - src/Friends.h -: who we are, netplay.ini's chat key in hex - made once when there is none -, the
+// world chat's and the ranking's. The menu's thread.)
+std::string ChatKeyHex(const std::string& data_dir);
 
 // ---- (01.91, the owner) The ELO ranking: the Online tab's "ELO Ranking", one page per game (src/Elo.h) ----
 // Each ranked player's rating in a game (ELO: NetProto::ELO_START at the first match), its wins and losses - the

@@ -172,6 +172,10 @@ struct LibraryFile
 {
   std::string key, path;  // the menu's game key and its file (a multi-disc game's first disc)
   SystemId system = SystemId::SNES;
+  // ((02.02, Biblioteca grande) that file's size and date as the library's read found them (Library::Game's file_size,
+  // file_time): compared with the hashes' records without asking the drive again; time 0: not known, the drive asked
+  uint64_t size = 0;
+  int64_t time = 0;
 };
 struct LibraryInfo
 {

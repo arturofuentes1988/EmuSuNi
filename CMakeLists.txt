@@ -88,6 +88,10 @@ set(VITA_KEYS_SHA256 "" CACHE STRING "The SHA-256 of the PS Vita's keys file, fo
 # mugen_go_*, built by scripts/build-mugen-core.sh into one object): in the app (EMUSUNI_MUGEN=1, its tab, Roms/mugen,
 # src/MugenGo.cpp) only when scripts/build.sh is told with-mugen. About 14 MiB of code and data.
 set(MUGEN_CORE_OBJECT "" CACHE FILEPATH "MUGEN (Ikemen GO) as one object (scripts/build-mugen-core.sh)")
+# The Nintendo GameCube (experimental: Dolphin, libretro/dolphin's core, built by scripts/build-gamecube-core.sh into one
+# object whose libretro API is dolphin_retro_*): in the app (EMUSUNI_GAMECUBE=1, its tab, Roms/gamecube) only when
+# scripts/build.sh is told with-gamecube. About 14 MiB more of the app's memory at load (23-11-2026's test link).
+set(GAMECUBE_CORE_OBJECT "" CACHE FILEPATH "Dolphin (GameCube) as one object (scripts/build-gamecube-core.sh)")
 # Atari's consoles (00.90: the 2600 on Stella, the 7800 on ProSystem, the Jaguar on Virtual Jaguar, built by
 # scripts/build-atari-cores.sh into one object each, their libretro APIs stella_retro_*, prosystem_retro_* and
 # vjaguar_retro_*): in the app (EMUSUNI_A2600, EMUSUNI_A7800, EMUSUNI_JAGUAR: their tabs) when scripts/build.sh passes
@@ -254,6 +258,15 @@ add_executable(emusuni
 add_dependencies(emusuni fceumm_core emusuni_shaders)
 # Star ratings under the covers (00.73): src/Ratings.h (LaunchBox's community ratings, downloaded by the app).
 target_sources(emusuni PRIVATE src/Ratings.cpp)
+# Game Pictures (02.10): src/GamePictures.h (a logo, a banner, a cartridge or a disc in place of each game's cover).
+target_sources(emusuni PRIVATE src/GamePictures.cpp)
+# The games' videos for the Wheel theme (02.12): src/GameVideos.h - played by the PS4's own player, libSceAvPlayer (its
+# module loaded when the first video is wanted; nothing over the network).
+target_sources(emusuni PRIVATE src/GameVideos.cpp src/GameVideosAvPlayer.cpp)
+target_link_libraries(emusuni PRIVATE SceAvPlayer)
+# The menu's music in Ogg Vorbis and MP3 (02.07): src/MenuMusic.h's decoders - stb_vorbis and minimp3, in
+# src/third_party (public domain / CC0; THIRD_PARTY_NOTICES.md).
+target_sources(emusuni PRIVATE src/MenuMusicCodecs.cpp)
 # The package's small files in one (00.90): src/AssetPack.h (xmb/assets.zip, scripts/make-asset-pack.py).
 target_sources(emusuni PRIVATE src/AssetPack.cpp)
 # Log reports (00.91): src/LogReport.h (Settings -> Send Log: the logs to EmuSuNi's server, server/emusuni-reports.py).
@@ -271,6 +284,11 @@ target_sources(emusuni PRIVATE src/GameDb.cpp)
 target_sources(emusuni PRIVATE src/GameDelete.cpp)
 # Rename Files With My Names (01.81): src/GameRename.h (a console's games' files named as the player named them).
 target_sources(emusuni PRIVATE src/GameRename.cpp)
+# JackSparrow inside EmuSuNi (phase 1, its logic; the tab is phase 2): src/jacksparrow/Service.h, namespace jsp.
+file(GLOB JACKSPARROW_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/jacksparrow/*.cpp)
+target_sources(emusuni PRIVATE ${JACKSPARROW_SOURCES})
+# Its tab in the menu (phase 2, «Descargas»): src/JackSparrowUi.h.
+target_sources(emusuni PRIVATE src/JackSparrowUi.cpp)
 # What a game has installed, from the game (01.22): src/GameExtras.h (the Arcade's patched romsets, the in-game menu's
 # asks for after the game).
 target_sources(emusuni PRIVATE src/GameExtras.cpp)
@@ -296,7 +314,15 @@ target_link_libraries(emusuni PRIVATE ${OPUS_DIR}/lib/libopus.a SceAudioIn)
 # Online play (00.23): src/Netplay.h (rooms on EmuSuNi's server - server/emusuni-netd.cpp -, the hole punch and the
 # relays, rollback; the voice chat's packets on its socket), its marks on the game's screen (src/NetplayUi.h), and the
 # anonymous statistics' heartbeat to its main server (src/UsageStats.h).
-target_sources(emusuni PRIVATE src/Netplay.cpp src/Elo.cpp src/NetplayLibrary.cpp src/NetplayUi.cpp src/UsageStats.cpp src/MyStats.cpp)
+target_sources(emusuni PRIVATE src/Netplay.cpp src/Elo.cpp src/Friends.cpp src/NetplayLibrary.cpp src/NetplayUi.cpp src/UsageStats.cpp src/MyStats.cpp)
+# (02.00, the owner: "La idea era que en esta versión adentro del pkg puedan venir los archivos para testear") The
+# testers' PKG (scripts/build.sh with-online-testers): PS1 and N64 online on in it, as if /data/EmuSuNi/online-testers
+# were there (src/Netplay.cpp's TestersOnline; the file still adds ps1-rollback=N). Only src/Netplay.cpp's define: one
+# file compiled again when it comes in or goes out. Off: the public build's, as ever.
+option(EMUSUNI_ONLINE_TESTERS "PS1 and N64 online on in this build, for testers (build.sh with-online-testers)" OFF)
+if(EMUSUNI_ONLINE_TESTERS)
+  set_source_files_properties(src/Netplay.cpp PROPERTIES COMPILE_DEFINITIONS EMUSUNI_ONLINE_TESTERS=1)
+endif()
 # The Game Boy link cable online's match (00.95: src/GbLink.h; its core only with GBLINK_CORE_OBJECT, below) and the
 # Game Boy Advance's (01.04: its core in GBA_CORE_OBJECT's).
 target_sources(emusuni PRIVATE src/GbLink.cpp)
@@ -473,6 +499,16 @@ if(MUGEN_CORE_OBJECT)
   target_sources(emusuni PRIVATE src/MugenGo.cpp)
   target_compile_definitions(emusuni PRIVATE EMUSUNI_MUGEN=1)
   target_link_libraries(emusuni PRIVATE ${MUGEN_CORE_OBJECT})
+endif()
+# The GameCube (with-gamecube): Dolphin's threads (its CPU thread, the DVD's, the shader compilers: their cores by name,
+# in the object), its recompiler's code in system flexible memory through the app's mmap (port/ps4_runtime.cpp), the
+# GameCube's RAM in direct memory (aliasing on, as for the PSP), its Vulkan on the app's device (src/Emulator.cpp).
+if(GAMECUBE_CORE_OBJECT)
+  if(NOT EXISTS "${GAMECUBE_CORE_OBJECT}")
+    message(FATAL_ERROR "GAMECUBE_CORE_OBJECT ${GAMECUBE_CORE_OBJECT} doesn't exist (scripts/build-gamecube-core.sh)")
+  endif()
+  target_compile_definitions(emusuni PRIVATE EMUSUNI_GAMECUBE=1)
+  target_link_libraries(emusuni PRIVATE ${GAMECUBE_CORE_OBJECT})
 endif()
 # Atari's consoles (00.90): plain cores (no threads, no recompiler, nothing of the app's but its heap).
 foreach(console A2600 A7800 JAGUAR)

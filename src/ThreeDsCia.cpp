@@ -25,6 +25,9 @@
 // reference: nothing is left for the PS4's loader to resolve.) The core's install reports its progress every 64 KiB
 // (the CIA's bytes done and its size), reads *cancel before each, puts back what was there when cancelled or failed,
 // and checks the free space too; its information and what is installed may be read from any thread.
+#ifdef __ORBIS__
+extern "C" int emusuni_disk_space_known(const char* path, int64_t* out);  // port/ps4_diskfree.c (Issue 112)
+#endif
 extern "C"
 {
 struct emusuni_3ds_cia_info
@@ -278,10 +281,17 @@ std::vector<File> List(const std::vector<std::string>& folders)
 
 int64_t FreeBytes(const std::string& folder)
 {
+#ifdef __ORBIS__
+  // (Issue 112) As port/ps4_diskfree.c reads it: the PS4 libc's statvfs returns 0 without filling its structure (a
+  // check with it read whatever the stack held). -1 when it can't be read: the menu says "not known" and lets it go on.
+  int64_t free = -1;
+  return emusuni_disk_space_known(folder.c_str(), &free) != 0 ? free : -1;
+#else
   struct statvfs fs;
   if (statvfs(folder.c_str(), &fs) != 0)
     return -1;
   return static_cast<int64_t>(fs.f_bavail) * static_cast<int64_t>(fs.f_frsize ? fs.f_frsize : fs.f_bsize);
+#endif
 }
 
 // ---- The install's thread ----

@@ -49,6 +49,7 @@ enum class Adapter
   FourWayPlay,   // EA 4 Way Play, in both ports
   Ps1Multitap,   // PlayStation Multitap in port 2
   SaturnTap,     // Saturn 6 Player Adaptor in both ports
+  Ps1MultitapPort1,  // ((02.04) PlayStation Multitap in port 1: the discs that look for it only there - SmackDown 2)
 };
 
 // What decides a game's adapter, read once as the game starts (the cartridge's bytes may be freed once it loaded).
@@ -79,8 +80,14 @@ struct Decision
   Adapter adapter = Adapter::None;
   std::string reason;  // why, for the log
 };
-// The adapter for the game with the setting's value ("auto", "off", "on").
-Decision Decide(const std::string& setting, const Game& game);
+// The adapter for the game with the setting's value ("auto", "off", "on"). ((02.05) The PlayStation: Multitap Port's
+// value too ("auto", "port1", "port2" - Settings: "ps1_multitap_port"): a port chosen plugs it in there, Off still
+// unplugs it.)
+Decision Decide(const std::string& setting, const Game& game, const std::string& ps1_port = "auto");
+// ((02.05) Online: the PlayStation's adapter for the Multitap mode the host's core options give - "Port1Only",
+// "Port2Only", "Disabled" - so each console's pads are plugged in where the match's core reads them; false for another
+// value.)
+bool Ps1AdapterForMode(const std::string& mode, Adapter* adapter);
 
 const char* Name(Adapter adapter);  // "Four Score", for the log
 int MaxPlayers(Adapter adapter);    // the players the console reads with it (2 without)

@@ -1,0 +1,412 @@
+Pieces of the PS4 port of Dolphin by iHaiDeeZ (https://github.com/iHaiDeeZ/DolphinPS4, branch release/v04.19,
+patches/dolphin-ps4.patch, GPL-2.0-or-later like Dolphin), taken unchanged for EmuSuNi's GameCube core
+(scripts/build-gamecube-core.sh applies them to libretro/dolphin before EmuSuNi's own changes):
+  - Common/MemArenaPS4.cpp, Common/MemArena.h: the emulated RAM in PS4 direct memory, its fastmem views mapped
+    into a reserved range (direct memory aliasing).
+  - Core/MemTools.cpp: the fastmem fault handler on the PS4 (FreeBSD's mcontext 0x40 bytes into the context,
+    SIGBUS too, no alternate stack).
+  - Common/Event.h: waits that check again every 100 ms (a wakeup lost to a signal froze a game).
+(MemArena.h's and MemTools.cpp's hunks have libretro/dolphin's context: its Switch 2 lines.)
+Lines before the first "diff --git" are notes.
+
+diff --git a/Source/Core/Common/MemArenaPS4.cpp b/Source/Core/Common/MemArenaPS4.cpp
+new file mode 100644
+index 0000000..49ed2ff
+--- /dev/null
++++ b/Source/Core/Common/MemArenaPS4.cpp
+@@ -0,0 +1,266 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// PS4 MemArena. The PS4 kernel can't reserve gigabytes with mmap(PROT_NONE), and apps have no
++// anonymous shared memory that can be mapped at fixed addresses. Instead:
++//   - the memory segment is a block of direct (physical) memory,
++//   - views of it are direct memory mappings, which can alias each other,
++//   - the fastmem region is a sceKernelReserveVirtualRange reservation that views are mapped
++//     into with MAP_FIXED.
++// All of this was verified on hardware (FW 12.00, GoldHEN). Mappings work at 16 KiB granularity.
++
++#include "Common/MemArena.h"
++
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++
++#include <sys/mman.h>
++#include <sys/types.h>
++
++#include <cstdio>
++
++#include "Common/Assert.h"
++#include "Common/CommonTypes.h"
++#include "Common/Logging/Log.h"
++#include "Common/MsgHandler.h"
++
++// Declared by hand: several OpenOrbis prototypes are wrong.
++extern "C" {
++size_t sceKernelGetDirectMemorySize();
++int32_t sceKernelAllocateDirectMemory(off_t search_start, off_t search_end, size_t length,
++                                      size_t alignment, int32_t memory_type, off_t* physical_out);
++int32_t sceKernelReleaseDirectMemory(off_t start, size_t length);
++int32_t sceKernelMapDirectMemory(void** address, size_t length, int32_t protection, int32_t flags,
++                                 off_t direct_memory_start, size_t alignment);
++int32_t sceKernelReserveVirtualRange(void** address, size_t length, int32_t flags,
++                                     size_t alignment);
++int32_t sceKernelMunmap(void* address, size_t length);
++int32_t sceKernelMprotect(const void* address, size_t length, int32_t protection);
++int32_t sceKernelEnableDmemAliasing();
++int32_t sceKernelEnableDmemAliasing2();
++void ps4_boot_trace(const char* line);  // DolphinPS4 port/ps4_crashlog.cpp
++}
++
++namespace
++{
++constexpr size_t PS4_PAGE_SIZE = 0x4000;
++constexpr size_t PS4_RESERVE_ALIGNMENT = 0x10000;
++constexpr int32_t SCE_KERNEL_WB_ONION = 0;
++constexpr int32_t SCE_KERNEL_MAP_FIXED = 0x10;
++constexpr int32_t SCE_KERNEL_PROT_CPU_READ = 0x1;
++constexpr int32_t SCE_KERNEL_PROT_CPU_RW = 0x3;
++
++size_t AlignUp(size_t value, size_t alignment)
++{
++  return (value + alignment - 1) & ~(alignment - 1);
++}
++
++int32_t Protection(bool writeable)
++{
++  return writeable ? SCE_KERNEL_PROT_CPU_RW : SCE_KERNEL_PROT_CPU_READ;
++}
++}  // namespace
++
++namespace Common
++{
++MemArena::MemArena() = default;
++MemArena::~MemArena() = default;
++
++void MemArena::GrabSHMSegment(size_t size, std::string_view base_name)
++{
++  // Fastmem maps the emulated RAM's direct memory a second time inside the fastmem region.
++  // Under the plain homebrew identity the kernel refuses that (EBUSY) until direct memory
++  // aliasing is enabled for the process.
++  static bool s_aliasing_enabled = false;
++  if (!s_aliasing_enabled)
++  {
++    s_aliasing_enabled = true;
++    const int32_t r1 = sceKernelEnableDmemAliasing();
++    const int32_t r2 = r1 == 0 ? 0 : sceKernelEnableDmemAliasing2();
++    char line[96];
++    snprintf(line, sizeof(line), "direct memory aliasing: %#x, aliasing2: %#x\n",
++             static_cast<u32>(r1), static_cast<u32>(r2));
++    ps4_boot_trace(line);
++  }
++
++  const size_t aligned_size = AlignUp(size, PS4_PAGE_SIZE);
++  off_t physical = 0;
++  const int32_t result =
++      sceKernelAllocateDirectMemory(0, static_cast<off_t>(sceKernelGetDirectMemorySize()),
++                                    aligned_size, PS4_RESERVE_ALIGNMENT, SCE_KERNEL_WB_ONION,
++                                    &physical);
++  if (result != 0)
++  {
++    ERROR_LOG_FMT(MEMMAP, "sceKernelAllocateDirectMemory({} bytes) for {} failed: {:#x}",
++                  aligned_size, base_name, static_cast<u32>(result));
++    return;
++  }
++  m_direct_memory = physical;
++  m_direct_memory_size = aligned_size;
++}
++
++void MemArena::ReleaseSHMSegment()
++{
++  if (m_direct_memory >= 0)
++    sceKernelReleaseDirectMemory(m_direct_memory, m_direct_memory_size);
++  m_direct_memory = -1;
++  m_direct_memory_size = 0;
++}
++
++void* MemArena::CreateView(s64 offset, size_t size)
++{
++  void* address = nullptr;
++  const int32_t result =
++      sceKernelMapDirectMemory(&address, AlignUp(size, PS4_PAGE_SIZE), SCE_KERNEL_PROT_CPU_RW, 0,
++                               m_direct_memory + offset, PS4_PAGE_SIZE);
++  if (result != 0)
++  {
++    NOTICE_LOG_FMT(MEMMAP, "sceKernelMapDirectMemory failed: {:#x}", static_cast<u32>(result));
++    return nullptr;
++  }
++  return address;
++}
++
++void MemArena::ReleaseView(void* view, size_t size)
++{
++  sceKernelMunmap(view, AlignUp(size, PS4_PAGE_SIZE));
++}
++
++u8* MemArena::ReserveMemoryRegion(size_t memory_size)
++{
++  void* base = nullptr;
++  const int32_t result =
++      sceKernelReserveVirtualRange(&base, memory_size, 0, PS4_RESERVE_ALIGNMENT);
++  if (result != 0)
++  {
++    PanicAlertFmt("Failed to reserve {} bytes of address space: {:#x}", memory_size,
++                  static_cast<u32>(result));
++    return nullptr;
++  }
++  m_reserved_region = base;
++  m_reserved_region_size = memory_size;
++  return static_cast<u8*>(base);
++}
++
++void MemArena::ReleaseMemoryRegion()
++{
++  if (m_reserved_region)
++  {
++    sceKernelMunmap(m_reserved_region, m_reserved_region_size);
++    m_reserved_region = nullptr;
++    m_reserved_region_size = 0;
++  }
++}
++
++// Port measurement: how much libkernel internal memory (the pool whose exhaustion crashes the
++// app) do fastmem mappings cost? Counted by DolphinNoGUI's monitor.
++extern "C" int sceKernelInternalMemoryGetAvailableSize(size_t* size);
++extern "C" long long ps4_map_count, ps4_unmap_count, ps4_map_internal_bytes;
++long long ps4_map_count = 0, ps4_unmap_count = 0, ps4_map_internal_bytes = 0;
++static long long PS4InternalFree()
++{
++  size_t size = 0;
++  sceKernelInternalMemoryGetAvailableSize(&size);
++  return static_cast<long long>(size);
++}
++
++void* MemArena::MapInMemoryRegion(s64 offset, size_t size, void* base, bool writeable)
++{
++  const long long ps4_free_before = PS4InternalFree();
++  ps4_map_count++;
++  void* address = base;
++  const int32_t result =
++      sceKernelMapDirectMemory(&address, AlignUp(size, PS4_PAGE_SIZE), Protection(writeable),
++                               SCE_KERNEL_MAP_FIXED, m_direct_memory + offset, PS4_PAGE_SIZE);
++  if (result != 0)
++  {
++    NOTICE_LOG_FMT(MEMMAP, "sceKernelMapDirectMemory at {} failed: {:#x}", base,
++                   static_cast<u32>(result));
++    return nullptr;
++  }
++  ps4_map_internal_bytes += ps4_free_before - PS4InternalFree();
++  return address;
++}
++
++bool MemArena::ChangeMappingProtection(void* view, size_t size, bool writeable)
++{
++  const int32_t result =
++      sceKernelMprotect(view, AlignUp(size, PS4_PAGE_SIZE), Protection(writeable));
++  if (result != 0)
++    NOTICE_LOG_FMT(MEMMAP, "sceKernelMprotect failed: {:#x}", static_cast<u32>(result));
++  return result == 0;
++}
++
++void MemArena::UnmapFromMemoryRegion(void* view, size_t size)
++{
++  const long long ps4_free_before = PS4InternalFree();
++  ps4_unmap_count++;
++  const size_t aligned_size = AlignUp(size, PS4_PAGE_SIZE);
++  sceKernelMunmap(view, aligned_size);
++  // Reserve the hole again so nothing else gets mapped inside the fastmem region.
++  void* address = view;
++  const int32_t result =
++      sceKernelReserveVirtualRange(&address, aligned_size, SCE_KERNEL_MAP_FIXED, PS4_PAGE_SIZE);
++  if (result != 0 || address != view)
++  {
++    NOTICE_LOG_FMT(MEMMAP, "re-reserving {} after unmapping failed: {:#x}", view,
++                   static_cast<u32>(result));
++  }
++  ps4_map_internal_bytes += ps4_free_before - PS4InternalFree();
++}
++
++size_t MemArena::GetPageSize() const
++{
++  return PS4_PAGE_SIZE;
++}
++
++// The PS4 has no MAP_NORESERVE, but anonymous mappings are committed on first touch (verified up
++// to 1 GiB). Larger requests fail, and callers fall back (e.g. the JIT's entry points map).
++LazyMemoryRegion::LazyMemoryRegion() = default;
++
++LazyMemoryRegion::~LazyMemoryRegion()
++{
++  Release();
++}
++
++void* LazyMemoryRegion::Create(size_t size)
++{
++  ASSERT(!m_memory);
++
++  if (size == 0)
++    return nullptr;
++
++  void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++  if (memory == MAP_FAILED)
++  {
++    NOTICE_LOG_FMT(MEMMAP, "Memory allocation of {} bytes failed.", size);
++    return nullptr;
++  }
++
++  m_memory = memory;
++  m_size = size;
++
++  return memory;
++}
++
++void LazyMemoryRegion::Clear()
++{
++  ASSERT(m_memory);
++
++  void* new_memory =
++      mmap(m_memory, m_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++  ASSERT(new_memory == m_memory);
++}
++
++void LazyMemoryRegion::Release()
++{
++  if (m_memory)
++  {
++    munmap(m_memory, m_size);
++    m_memory = nullptr;
++    m_size = 0;
++  }
++}
++
++}  // namespace Common
+diff --git a/Source/Core/Common/MemArena.h b/Source/Core/Common/MemArena.h
+index 1a3093c..24cbe83 100644
+--- a/Source/Core/Common/MemArena.h
++++ b/Source/Core/Common/MemArena.h
+@@ -148,6 +148,11 @@ private:
+ 
+   vm_address_t m_region_address = 0;
+   vm_size_t m_region_size = 0;
++#elif defined(__ORBIS__)
++  s64 m_direct_memory = -1;  // physical start of the segment (PS4 direct memory)
++  std::size_t m_direct_memory_size = 0;
++  void* m_reserved_region = nullptr;
++  std::size_t m_reserved_region_size = 0;
+ #else
+ #if defined(__LIBRETRO__) && defined(__SWITCH2__)
+   u8* m_backing = nullptr;
+diff --git a/Source/Core/Core/MemTools.cpp b/Source/Core/Core/MemTools.cpp
+index a7919fb..8de7f4d 100644
+--- a/Source/Core/Core/MemTools.cpp
++++ b/Source/Core/Core/MemTools.cpp
+@@ -259,14 +259,21 @@ bool IsExceptionHandlerSupported()
+ #elif defined(_POSIX_VERSION) && !defined(_M_GENERIC) && !(defined(__LIBRETRO__) && defined(__SWITCH2__)) && !(defined(TARGET_OS_TV) && TARGET_OS_TV)
+ 
+ static struct sigaction old_sa_segv;
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+ static struct sigaction old_sa_bus;
+ #endif
+ 
++#ifdef __ORBIS__
++extern "C" unsigned long long ps4_fault_count;  // DolphinPS4 port/ps4_runtime.cpp
++#endif
++
+ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+ {
++#ifdef __ORBIS__
++  ps4_fault_count++;
++#endif
+   if (sig != SIGSEGV
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+       && sig != SIGBUS
+ #endif
+   )
+@@ -286,6 +293,11 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+ // Get all the information we can out of the context.
+ #ifdef __OpenBSD__
+   SContext* const ctx = context;
++#elif defined(__ORBIS__)
++  // PS4: the registers are in FreeBSD's mcontext layout, but it starts 0x40 bytes into the
++  // context the kernel passes (measured on hardware; FreeBSD's own ucontext has it at 0x10).
++  (void)context;
++  SContext* const ctx = reinterpret_cast<SContext*>(static_cast<char*>(raw_context) + 0x40);
+ #elif defined(__APPLE__)
+   // `uc_mcontext` is already a pointer here.
+   SContext* const ctx = context->uc_mcontext;
+@@ -297,7 +309,7 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+ 
+   // If JIT didn't handle the signal, restore the original handler and invoke it.
+   const auto& old_sa =
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__ORBIS__)
+       (sig == SIGBUS) ? old_sa_bus :
+ #endif
+                         old_sa_segv;
+@@ -308,6 +320,7 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context)
+ 
+ void InstallExceptionHandler()
+ {
++#ifndef __ORBIS__  // PS4: not verified on hardware; JIT faults don't need an alternate stack.
+   stack_t signal_stack;
+ #ifdef __FreeBSD__
+   signal_stack.ss_sp = (char*)malloc(SIGSTKSZ);
+@@ -318,18 +331,20 @@ void InstallExceptionHandler()
+   signal_stack.ss_flags = 0;
+   if (sigaltstack(&signal_stack, nullptr) != 0)
+     PanicAlertFmt("sigaltstack failed: {}", Common::LastStrerrorString());
++#endif
+   struct sigaction sa{};
+   sa.sa_sigaction = &sigsegv_handler;
+   sa.sa_flags = SA_SIGINFO;
+   sigemptyset(&sa.sa_mask);
+   sigaction(SIGSEGV, &sa, &old_sa_segv);
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__ORBIS__)
+   sigaction(SIGBUS, &sa, &old_sa_bus);
+ #endif
+ }
+ 
+ void UninstallExceptionHandler()
+ {
++#ifndef __ORBIS__
+   stack_t signal_stack;
+   stack_t old_stack;
+   signal_stack.ss_flags = SS_DISABLE;
+@@ -337,8 +352,9 @@ void UninstallExceptionHandler()
+   {
+     free(old_stack.ss_sp);
+   }
++#endif
+   sigaction(SIGSEGV, &old_sa_segv, nullptr);
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__ORBIS__)
+   sigaction(SIGBUS, &old_sa_bus, nullptr);
+ #endif
+ }
+diff --git a/Source/Core/Common/Event.h b/Source/Core/Common/Event.h
+index 67dbd1e..3f5baed 100644
+--- a/Source/Core/Common/Event.h
++++ b/Source/Core/Common/Event.h
+@@ -48,7 +48,18 @@ public:
+       return;
+ 
+     std::unique_lock<std::mutex> lk(m_mutex);
++#ifdef __ORBIS__
++    // PS4: a notification can get lost when a signal interrupts the wait (the port's sampling
++    // profiler and hang watchdog use signals): SADX froze with the CPU thread waiting here for the
++    // GPU loop's "done" (BlockingLoop) that had already been set. Re-check every 100 ms rather
++    // than wait forever.
++    while (!m_condvar.wait_for(lk, std::chrono::milliseconds(100),
++                               [&] { return m_flag.TestAndClear(); }))
++    {
++    }
++#else
+     m_condvar.wait(lk, [&] { return m_flag.TestAndClear(); });
++#endif
+   }
+ 
+   template <class Rep, class Period>

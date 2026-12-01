@@ -13,8 +13,8 @@
 // address kept for the host thread the first time (every guest thread is a host thread of its own). A key out of
 // 0..0x100, or a thread not found, goes the ordinary way (its export).
 //
-// Switch: "fastids" of the port's table (ps4_vita_sys.h; 39, OFF): the empty file /data/EmuSuNi/vita-fastids-on (the
-// PC: EMUSUNI_VITA_FASTIDS=1), read at each game's start; a line "vita: fastids: ..." in the log says which.
+// Switch: "fastids" of the port's table (ps4_vita_sys.h; 39, ON since 00.26): the empty file /data/EmuSuNi/vita-fastids-off
+// turns it off, vita-fastids-on on (the PC: EMUSUNI_VITA_FASTIDS=0 or =1), read at each game's start; a line "vita: fastids: ..." in the log says which.
 
 #include <atomic>
 #include <cstdint>
@@ -74,7 +74,7 @@ extern "C" void emusuni_vita_ids_start(const char* (*name_of)(unsigned)) {
     s_name = name_of;
     s_on = SwitchOn();
     emusuni_vita_log("vita: fastids: sceKernelGetTLSAddr and sceKernelGetThreadId answered at once from the thread's own: %s",
-                     s_on ? "on (the file vita-fastids-on)" : "off (the file vita-fastids-on makes it on)");
+                     s_on ? "on (the file vita-fastids-off turns it off)" : "off (the file vita-fastids-on turns it on)");
 }
 
 extern "C" int emusuni_vita_ids_on(void) {

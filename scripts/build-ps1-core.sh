@@ -53,6 +53,21 @@
 #   - (00.90) The 00.81 interrupt change leaves the block early only outside a branch's delay slot (there it lost the
 #     branch: a game could jump to the wrong place); and any image of 2048-byte sectors (a .cue's MODE1/2048 track, a
 #     .chd made from an ISO, not only a lone .iso) is logged once, for the app to tell the player.
+#   - (01.95, the owner: "agregar cargar texturas para ps1") HD Textures: the core's own replacement of VRAM writes
+#     (vram-write-<XXH3-128>.png, DuckStation's packs of before its licence change: backgrounds, title screens, menus -
+#     not the 3D models' textures) with the PS4's limits: the game's folder in the app's folders (EmuSuNiFolders,
+#     named as the disc's code or the game's file: EmuSuNiName), never a whole pack at once, the pictures in memory
+#     48 MiB at most (the one used least lately let go), one picture 4096 a side and 20 MiB at most (its size read
+#     before it is decoded), a picture that can't be used left out once, nothing hashed without pictures, none drawn
+#     with MSAA (a blit can't write a multisampled image), the copies outside the VRAM's render pass (upstream made
+#     them inside it, and on a command buffer it might have just submitted), a 32 MiB upload buffer (not 64).
+#   - (02.07, the owner: "pasarla ya") Online play's rollback: states of the core's own, local only, between two
+#     retro_run (retro_emusuni_state_size / _save / _load / _report, retro_emusuni_memory_crc; the network's states
+#     are still retro_serialize's), with the software renderer: the RAM, the VRAM and the SPU's RAM copied straight
+#     (not through the state's stream, the BIOS not at all), the rest DoState's as a memory state's; loaded, only the
+#     4 KiB pages that differ put back and only those pages' recompiled code dropped (not the whole cache), the drawing
+#     thread's pending drawings of the frames undone dropped instead of drawn, the VRAM put back in place (not cleared,
+#     then sent through the command queue). Nothing of it runs unless the app calls it.
 # The object is checked at the end: only swanstation_retro_* defined globally, the C++ operator
 # new/delete it uses all EmuSuNi's own (port/ps4_new.cpp, on the app's heap) and none defined in
 # it, and every other symbol it needs found in what the app links (OpenOrbis' libc, libkernel,
@@ -592,6 +607,49 @@ patch('src/core/system.cpp',
       '  if (g_host_interface->GetBoolSettingValue("CDROM", "AllowBootingWithoutSBIFile", false))\n'
       '#endif\n')
 
+# --- (02.02, the owner: "Se puede mejorar el rollback de ps1?") A state of this very instance loaded (online play's
+# rollback: GET_SAVESTATE_CONTEXT's same instance - is_memory_state) with the running game's disc: the disc stays in its
+# drive. The load took it out and put it back each time - its region read from the disc again (a CHD's sectors
+# decompressed), the reader's thread told twice, two lines in the app's log -: about half of such a load's 2-3 ms on the
+# PC. The drive's own state comes from the state (CDROM::DoState), the disc is the same: the same frames after it
+# (local/trabajo-ps1n64/medir: np-measure). Any other load as before.
+patch('src/core/system.cpp',
+      '  std::unique_ptr<CDImage> media;\n'
+      '  if (media_path)\n',
+      '  std::unique_ptr<CDImage> media;\n'
+      '  bool emusuni_keep_media = false;  /* EmuSuNi 02.02: this instance\'s state, this disc: it stays in */\n'
+      '  if (media_path)\n')
+patch('src/core/system.cpp',
+      '    if (g_cdrom.HasMedia() && g_cdrom.GetMediaFileName() == media_filename)\n'
+      '    {\n'
+      '      Log_InfoPrintf("Re-using same media \'%s\'", media_filename.c_str());\n'
+      '      media = g_cdrom.RemoveMedia(false);\n'
+      '    }\n',
+      '    if (is_memory_state && g_cdrom.HasMedia() && g_cdrom.GetMediaFileName() == media_filename &&\n'
+      '        header.media_subimage_index ==\n'
+      '          (g_cdrom.GetMedia()->HasSubImages() ? g_cdrom.GetMedia()->GetCurrentSubImage() : 0u))\n'
+      '    {\n'
+      '      emusuni_keep_media = true;\n'
+      '    }\n'
+      '    else if (g_cdrom.HasMedia() && g_cdrom.GetMediaFileName() == media_filename)\n'
+      '    {\n'
+      '      Log_InfoPrintf("Re-using same media \'%s\'", media_filename.c_str());\n'
+      '      media = g_cdrom.RemoveMedia(false);\n'
+      '    }\n')
+patch('src/core/system.cpp',
+      '    g_cdrom.Reset();\n'
+      '    if (media)\n'
+      '      g_cdrom.InsertMedia(std::move(media));\n'
+      '    else\n'
+      '      g_cdrom.RemoveMedia(false);\n',
+      '    g_cdrom.Reset();\n'
+      '    if (emusuni_keep_media)\n'
+      '      ;  /* EmuSuNi 02.02: the disc stays in (its drive\'s state: DoState) */\n'
+      '    else if (media)\n'
+      '      g_cdrom.InsertMedia(std::move(media));\n'
+      '    else\n'
+      '      g_cdrom.RemoveMedia(false);\n')
+
 # --- (00.81) What the app's log needs to tell a PlayStation game's trouble (players' black screens and slow games):
 # the disc in the drive or none (an image the core couldn't open boots the BIOS without a disc: a black screen), the
 # disc's code, the BIOS (OpenBIOS, built in, when no BIOS file was found: it starts fewer games) and the CPU the game
@@ -940,6 +998,793 @@ patch('src/core/cdrom_async_reader.cpp',
       '#endif\n'
       '  t->owner->WorkerThread(t);\n')
 
+# --- (01.95) HD Textures: the replacement of VRAM writes with the PS4's limits (the header above).
+patch('src/core/settings.h',
+      '    bool preload_textures = false;\n',
+      '    bool preload_textures = false;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '    // EmuSuNi: the folders the app gives ("a|b"), each holding a folder per game - named as the disc\'s code or as\n'
+      '    // emusuni_name (the game\'s file).\n'
+      '    std::string emusuni_folders;\n'
+      '    std::string emusuni_name;\n'
+      '#endif\n')
+patch('src/core/settings.cpp',
+      '  texture_replacements.preload_textures = si.GetBoolValue("TextureReplacements", "PreloadTextures", false);\n',
+      '  texture_replacements.preload_textures = si.GetBoolValue("TextureReplacements", "PreloadTextures", false);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: never a whole pack at once (the PS4\'s memory), and where the app looks for it.\n'
+      '  texture_replacements.preload_textures = false;\n'
+      '  texture_replacements.emusuni_folders = si.GetStringValue("TextureReplacements", "EmuSuNiFolders", "");\n'
+      '  texture_replacements.emusuni_name = si.GetStringValue("TextureReplacements", "EmuSuNiName", "");\n'
+      '#endif\n')
+patch('src/core/host_interface.cpp',
+      '        g_settings.texture_replacements.preload_textures != old_settings.texture_replacements.preload_textures)\n',
+      '        g_settings.texture_replacements.preload_textures != old_settings.texture_replacements.preload_textures\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '        || g_settings.texture_replacements.emusuni_folders != old_settings.texture_replacements.emusuni_folders ||\n'
+      '        g_settings.texture_replacements.emusuni_name != old_settings.texture_replacements.emusuni_name\n'
+      '#endif\n'
+      '    )\n')
+patch('src/common/image.h',
+      'bool LoadImageFromFile(Common::RGBA8Image* image, const char* filename);\n',
+      'bool LoadImageFromFile(Common::RGBA8Image* image, const char* filename);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi: a picture of at most max_side pixels a side and max_bytes as RGBA8 (its size read before it is decoded),\n'
+      '// from a file of at most max_file bytes: 0 loaded, 1 the file can\'t be read, 2 not a picture, 3 too big (*width,\n'
+      '// *height: its size when known).\n'
+      'int EmuSuNiLoadImage(Common::RGBA8Image* image, const char* filename, uint32_t max_side, size_t max_bytes,\n'
+      '                     size_t max_file, int* width, int* height);\n'
+      '#endif\n')
+patch('src/common/image.cpp',
+      '#include "image.h"\n',
+      '#include "image.h"\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '#include <cstdio>\n'
+      '#endif\n')
+patch('src/common/image.cpp',
+      '  stbi_image_free(pixel_data);\n'
+      '  return true;\n'
+      '}\n',
+      '  stbi_image_free(pixel_data);\n'
+      '  return true;\n'
+      '}\n'
+      '\n'
+      '#ifdef EMUSUNI_PORT\n'
+      'int EmuSuNiLoadImage(Common::RGBA8Image* image, const char* filename, uint32_t max_side, size_t max_bytes,\n'
+      '                     size_t max_file, int* width, int* height)\n'
+      '{\n'
+      '  *width = *height = 0;\n'
+      '  std::FILE* f = std::fopen(filename, "rb");\n'
+      '  if (!f)\n'
+      '    return 1;\n'
+      '  long size = -1;\n'
+      '  if (std::fseek(f, 0, SEEK_END) == 0)\n'
+      '    size = std::ftell(f);\n'
+      '  if (size <= 0 || static_cast<size_t>(size) > max_file || std::fseek(f, 0, SEEK_SET) != 0)\n'
+      '  {\n'
+      '    std::fclose(f);\n'
+      '    return size > 0 && static_cast<size_t>(size) > max_file ? 3 : 1;\n'
+      '  }\n'
+      '  std::vector<uint8_t> data(static_cast<size_t>(size));\n'
+      '  const bool read = std::fread(data.data(), 1, data.size(), f) == data.size();\n'
+      '  std::fclose(f);\n'
+      '  if (!read)\n'
+      '    return 1;\n'
+      '  int channels = 0;\n'
+      '  if (!stbi_info_from_memory(data.data(), static_cast<int>(data.size()), width, height, &channels))\n'
+      '    return 2;\n'
+      '  if (*width <= 0 || *height <= 0 || static_cast<uint32_t>(*width) > max_side ||\n'
+      '      static_cast<uint32_t>(*height) > max_side ||\n'
+      '      static_cast<size_t>(*width) * static_cast<size_t>(*height) * 4 > max_bytes)\n'
+      '    return 3;\n'
+      '  int w = 0, h = 0;\n'
+      '  uint8_t* pixels = stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 4);\n'
+      '  std::vector<uint8_t>().swap(data);  // (the file\'s bytes let go before the copy below)\n'
+      '  if (!pixels)\n'
+      '    return 2;\n'
+      '  image->SetPixels(static_cast<uint32_t>(w), static_cast<uint32_t>(h), reinterpret_cast<const uint32_t*>(pixels));\n'
+      '  stbi_image_free(pixels);\n'
+      '  return 0;\n'
+      '}\n'
+      '#endif\n')
+patch('src/core/texture_replacements.h',
+      '#include <unordered_map>\n',
+      '#include <unordered_map>\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '#include <unordered_set>\n'
+      '#endif\n')
+patch('src/core/texture_replacements.h',
+      '  void Shutdown();\n',
+      '  void Shutdown();\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: whether the game has pictures (none: its VRAM writes aren\'t even hashed).\n'
+      '  bool EmuSuNiAny() const { return !m_vram_write_replacements.empty(); }\n'
+      '#endif\n')
+patch('src/core/texture_replacements.h',
+      '  VRAMWriteReplacementMap m_vram_write_replacements;\n',
+      '  VRAMWriteReplacementMap m_vram_write_replacements;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: the game\'s folder looked for in the app\'s folders; the pictures in memory kept to 48 MiB (the one\n'
+      '  // used least lately let go first, read again when it comes back: each one\'s last use); the files left out.\n'
+      '  void EmuSuNiFindTextures();\n'
+      '  void EmuSuNiCount();\n'
+      '  std::unordered_map<std::string, uint64_t> m_emusuni_used;\n'
+      '  std::unordered_set<std::string> m_emusuni_bad;\n'
+      '  size_t m_emusuni_bytes = 0;\n'
+      '  uint64_t m_emusuni_clock = 0;\n'
+      '  uint32_t m_emusuni_loads = 0, m_emusuni_let_go = 0;\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      '#include <cinttypes>\n',
+      '#include <cinttypes>\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '#include <chrono>\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      'TextureReplacements g_texture_replacements;\n',
+      'TextureReplacements g_texture_replacements;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi: the PS4\'s limits - the pictures in memory 48 MiB at most; one picture 4096 a side and 20 MiB as RGBA8\n'
+      '// at most (gpu_hw_vulkan.h\'s upload buffer: 32 MiB), from a file of 16 MiB at most.\n'
+      'static constexpr size_t EMUSUNI_CACHE_BYTES = size_t(48) << 20, EMUSUNI_PICTURE_BYTES = size_t(20) << 20,\n'
+      '                        EMUSUNI_FILE_BYTES = size_t(16) << 20;\n'
+      'static constexpr uint32_t EMUSUNI_PICTURE_SIDE = 4096;\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      '  const TextureReplacementHash hash = GetVRAMWriteHash(width, height, pixels);\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  if (m_vram_write_replacements.empty())\n'
+      '    return nullptr;  // (EmuSuNi: no pictures - HD Textures off -: the write isn\'t hashed)\n'
+      '#endif\n'
+      '  const TextureReplacementHash hash = GetVRAMWriteHash(width, height, pixels);\n')
+patch('src/core/texture_replacements.cpp',
+      '  m_vram_write_replacements.clear();\n'
+      '  m_game_id.clear();\n',
+      '  m_vram_write_replacements.clear();\n'
+      '  m_game_id.clear();\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  m_emusuni_used.clear();\n'
+      '  m_emusuni_bad.clear();\n'
+      '  m_emusuni_bytes = 0;\n'
+      '  m_emusuni_loads = 0;\n'
+      '  m_emusuni_let_go = 0;\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      '  if (g_settings.texture_replacements.AnyReplacementsEnabled())\n'
+      '    FindTextures(GetSourceDirectory());\n',
+      '  if (g_settings.texture_replacements.AnyReplacementsEnabled())\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '    EmuSuNiFindTextures();\n'
+      '#else\n'
+      '    FindTextures(GetSourceDirectory());\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      '      m_texture_cache[it.second] = std::move(it2->second);\n'
+      '      old_map.erase(it2);\n'
+      '    }\n'
+      '  }\n'
+      '}\n',
+      '      m_texture_cache[it.second] = std::move(it2->second);\n'
+      '      old_map.erase(it2);\n'
+      '    }\n'
+      '  }\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  EmuSuNiCount();\n'
+      '#endif\n'
+      '}\n')
+patch('src/core/texture_replacements.cpp',
+      '  auto it = m_texture_cache.find(filename);\n'
+      '  if (it != m_texture_cache.end())\n'
+      '    return &it->second;\n',
+      '  auto it = m_texture_cache.find(filename);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  if (it != m_texture_cache.end())\n'
+      '  {\n'
+      '    m_emusuni_used[filename] = ++m_emusuni_clock;\n'
+      '    return &it->second;\n'
+      '  }\n'
+      '  if (m_emusuni_bad.count(filename))\n'
+      '    return nullptr;\n'
+      '  const auto start = std::chrono::steady_clock::now();\n'
+      '  Common::RGBA8Image picture;\n'
+      '  int width = 0, height = 0;\n'
+      '  const int result = Common::EmuSuNiLoadImage(&picture, filename.c_str(), EMUSUNI_PICTURE_SIDE,\n'
+      '                                              EMUSUNI_PICTURE_BYTES, EMUSUNI_FILE_BYTES, &width, &height);\n'
+      '  if (result != 0)\n'
+      '  {\n'
+      '    m_emusuni_bad.insert(filename);  // (once: not read again at each write of it)\n'
+      '    Log_WarningPrintf("EmuSuNi: HD texture \'%s\' left out: %s (%dx%d)", filename.c_str(),\n'
+      '                      result == 1 ? "its file can\'t be read" :\n'
+      '                      result == 2 ? "not a picture (PNG, JPG, TGA or BMP)" :\n'
+      '                                    "too big (4096 a side, 20 MiB as RGBA8 and a file of 16 MiB at most)",\n'
+      '                      width, height);\n'
+      '    return nullptr;\n'
+      '  }\n'
+      '  const size_t bytes = static_cast<size_t>(picture.GetWidth()) * picture.GetHeight() * 4;\n'
+      '  // The ones used least lately let go until it fits (the others\' pointers stay good: unordered_map).\n'
+      '  while (!m_texture_cache.empty() && m_emusuni_bytes + bytes > EMUSUNI_CACHE_BYTES)\n'
+      '  {\n'
+      '    auto oldest = m_texture_cache.begin();\n'
+      '    uint64_t oldest_use = UINT64_MAX;\n'
+      '    for (auto c = m_texture_cache.begin(); c != m_texture_cache.end(); ++c)\n'
+      '    {\n'
+      '      const auto used = m_emusuni_used.find(c->first);\n'
+      '      const uint64_t use = used == m_emusuni_used.end() ? 0 : used->second;\n'
+      '      if (use < oldest_use)\n'
+      '      {\n'
+      '        oldest_use = use;\n'
+      '        oldest = c;\n'
+      '      }\n'
+      '    }\n'
+      '    const size_t freed = static_cast<size_t>(oldest->second.GetWidth()) * oldest->second.GetHeight() * 4;\n'
+      '    m_emusuni_bytes -= std::min(m_emusuni_bytes, freed);\n'
+      '    m_emusuni_used.erase(oldest->first);\n'
+      '    m_texture_cache.erase(oldest);\n'
+      '    m_emusuni_let_go++;\n'
+      '  }\n'
+      '  m_emusuni_bytes += bytes;\n'
+      '  m_emusuni_used[filename] = ++m_emusuni_clock;\n'
+      '  m_emusuni_loads++;\n'
+      '  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();\n'
+      '  if (m_emusuni_loads <= 40 || m_emusuni_loads % 100 == 0)\n'
+      '    Log_InfoPrintf("EmuSuNi: HD texture %u \'%s\': %ux%u in %.0f ms (in memory: %zu, %zu KiB; %u let go)",\n'
+      '                   m_emusuni_loads, filename.c_str(), picture.GetWidth(), picture.GetHeight(), ms,\n'
+      '                   m_texture_cache.size() + 1, m_emusuni_bytes >> 10, m_emusuni_let_go);\n'
+      '  it = m_texture_cache.emplace(filename, std::move(picture)).first;\n'
+      '  return &it->second;\n'
+      '#else\n'
+      '  if (it != m_texture_cache.end())\n'
+      '    return &it->second;\n'
+      '#endif\n')
+patch('src/core/texture_replacements.cpp',
+      '#undef UPDATE_PROGRESS\n'
+      '}\n',
+      '#undef UPDATE_PROGRESS\n'
+      '}\n'
+      '\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi: the bytes of the pictures in memory counted again (a new game keeps only its own pictures).\n'
+      'void TextureReplacements::EmuSuNiCount()\n'
+      '{\n'
+      '  m_emusuni_bytes = 0;\n'
+      '  for (const auto& it : m_texture_cache)\n'
+      '    m_emusuni_bytes += static_cast<size_t>(it.second.GetWidth()) * it.second.GetHeight() * 4;\n'
+      '  for (auto it = m_emusuni_used.begin(); it != m_emusuni_used.end();)\n'
+      '    it = m_texture_cache.count(it->first) ? std::next(it) : m_emusuni_used.erase(it);\n'
+      '}\n'
+      '\n'
+      '// EmuSuNi: the game\'s folder in the app\'s folders (EmuSuNiFolders, "a|b": the first one with pictures), named as the\n'
+      '// disc\'s code (DuckStation\'s packs: textures/SLUS-00421) or as the game\'s file (EmuSuNiName); without them, the core\'s\n'
+      '// own (<system>/textures/<code>). Nothing before the disc\'s code is known (a folder of every pack isn\'t looked\n'
+      '// through), and nothing with MSAA (the blit can\'t write a multisampled VRAM: gpu_hw_vulkan.cpp).\n'
+      'void TextureReplacements::EmuSuNiFindTextures()\n'
+      '{\n'
+      '  m_emusuni_bad.clear();\n'
+      '  if (m_game_id.empty())\n'
+      '    return;\n'
+      '  const std::string& folders = g_settings.texture_replacements.emusuni_folders;\n'
+      '  const std::string& name = g_settings.texture_replacements.emusuni_name;\n'
+      '  std::string looked;\n'
+      '  if (folders.empty())\n'
+      '  {\n'
+      '    FindTextures(GetSourceDirectory());\n'
+      '    looked = "\'" + GetSourceDirectory() + "\'";\n'
+      '  }\n'
+      '  size_t start = 0;\n'
+      '  while (m_vram_write_replacements.empty() && start < folders.size())\n'
+      '  {\n'
+      '    const size_t bar = folders.find(\'|\', start);\n'
+      '    const std::string base = folders.substr(start, bar == std::string::npos ? std::string::npos : bar - start);\n'
+      '    start = bar == std::string::npos ? folders.size() : bar + 1;\n'
+      '    const std::string* const names[] = {&m_game_id, &name};\n'
+      '    for (const std::string* folder : names)\n'
+      '    {\n'
+      '      if (base.empty() || folder->empty() || (folder == &name && name == m_game_id))\n'
+      '        continue;\n'
+      '      const std::string dir = base + "/" + *folder;\n'
+      '      FindTextures(dir);\n'
+      '      if (!m_vram_write_replacements.empty())\n'
+      '      {\n'
+      '        looked = "\'" + dir + "\'";\n'
+      '        break;\n'
+      '      }\n'
+      '      looked += (looked.empty() ? "\'" : ", \'") + dir + "\'";\n'
+      '    }\n'
+      '  }\n'
+      '  if (m_vram_write_replacements.empty())\n'
+      '  {\n'
+      '    Log_InfoPrintf("EmuSuNi: HD textures: none for \'%s\' (vram-write-*.png): looked in %s", m_game_id.c_str(),\n'
+      '                   looked.c_str());\n'
+      '    return;\n'
+      '  }\n'
+      '  if (g_settings.gpu_multisamples > 1)\n'
+      '  {\n'
+      '    Log_InfoPrintf("EmuSuNi: HD textures: %zu pictures for \'%s\' in %s, not used: antialiasing (MSAA x%u) is on",\n'
+      '                   m_vram_write_replacements.size(), m_game_id.c_str(), looked.c_str(), g_settings.gpu_multisamples);\n'
+      '    m_vram_write_replacements.clear();\n'
+      '    return;\n'
+      '  }\n'
+      '  Log_InfoPrintf("EmuSuNi: HD textures: %zu pictures for \'%s\' in %s (resolution x%u)", m_vram_write_replacements.size(),\n'
+      '                 m_game_id.c_str(), looked.c_str(), g_settings.gpu_resolution_scale);\n'
+      '}\n'
+      '#endif\n')
+patch('src/core/gpu_hw_vulkan.h',
+      '  static constexpr uint32_t MAX_PUSH_CONSTANTS_SIZE = 64, TEXTURE_REPLACEMENT_BUFFER_SIZE = 64 * 1024 * 1024;\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: 32 MiB of the GPU\'s memory (a picture is 20 MiB at most: texture_replacements.cpp), not 64.\n'
+      '  static constexpr uint32_t MAX_PUSH_CONSTANTS_SIZE = 64, TEXTURE_REPLACEMENT_BUFFER_SIZE = 32 * 1024 * 1024;\n'
+      '#else\n'
+      '  static constexpr uint32_t MAX_PUSH_CONSTANTS_SIZE = 64, TEXTURE_REPLACEMENT_BUFFER_SIZE = 64 * 1024 * 1024;\n'
+      '#endif\n')
+patch('src/core/gpu_hw_vulkan.cpp',
+      '  if (!check_mask)\n'
+      '  {\n'
+      '    const TextureReplacementTexture* rtex = g_texture_replacements.GetVRAMWriteReplacement(width, height, data);\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: none with MSAA (a blit can\'t write a multisampled image; texture_replacements.cpp has none then).\n'
+      '  if (!check_mask && m_multisamples <= 1)\n'
+      '#else\n'
+      '  if (!check_mask)\n'
+      '#endif\n'
+      '  {\n'
+      '    const TextureReplacementTexture* rtex = g_texture_replacements.GetVRAMWriteReplacement(width, height, data);\n')
+patch('src/core/gpu_hw_vulkan.cpp',
+      '  VkCommandBuffer cmdbuf = g_vulkan_context->GetCurrentCommandBuffer();\n'
+      '  if (!CreateTextureReplacementStreamBuffer())\n'
+      '    return false;\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: its copies outside the VRAM\'s render pass (Vulkan allows none inside one); the next draw begins it again.\n'
+      '  EndRenderPass();\n'
+      '#endif\n'
+      '  VkCommandBuffer cmdbuf = g_vulkan_context->GetCurrentCommandBuffer();\n'
+      '  if (!CreateTextureReplacementStreamBuffer())\n'
+      '    return false;\n')
+patch('src/core/gpu_hw_vulkan.cpp',
+      '  // upload to buffer\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi: the command buffer of now (a full upload buffer submitted the one before, just above).\n'
+      '  cmdbuf = g_vulkan_context->GetCurrentCommandBuffer();\n'
+      '#endif\n'
+      '  // upload to buffer\n')
+
+# --- (02.07) Online play's rollback: the core's own states (the header above). A flag tells DoState's devices to leave
+# out what the states copy themselves (the RAM and the BIOS, the VRAM, the SPU's RAM) and the whole cache's drop.
+# Every state (retro_serialize's too): an array of numbers in one copy, not a stream call for each byte (the memory
+# card's 128 KiB, the CD's sector buffers...) - the same bytes (Do writes a number as it is), only faster.
+patch('src/common/state_wrapper.h',
+      '  template<typename T>\n'
+      '  void DoArray(T* values, size_t count)\n'
+      '  {\n',
+      '  template<typename T>\n'
+      '  void DoArray(T* values, size_t count)\n'
+      '  {\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '    // EmuSuNi (02.07): numbers in one copy - the same bytes as one by one (Do writes each as it is), not a stream\n'
+      '    // call for each (a memory card\'s 128 KiB were 131072 of them); a failed read zeroes them all, as it would.\n'
+      '    if constexpr ((std::is_integral_v<T> || std::is_floating_point_v<T>) && !std::is_same_v<T, bool>)\n'
+      '    {\n'
+      '      DoBytes(values, count * sizeof(T));\n'
+      '      return;\n'
+      '    }\n'
+      '#endif\n')
+patch('src/core/system.h',
+      'void SetRunaheadReplayFlag();\n\n} // namespace System\n',
+      'void SetRunaheadReplayFlag();\n\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi (02.07): online play\'s rollback - states of the core\'s own, local only, taken and put back between two\n'
+      '// frames with the software renderer (the libretro API\'s retro_emusuni_state_*, retro_emusuni_memory_crc). While\n'
+      '// one is made or read, g_emusuni_fast_state: DoState\'s devices leave out what it copies itself.\n'
+      'extern bool g_emusuni_fast_state;\n'
+      'size_t EmuSuNiStateSize();\n'
+      'bool EmuSuNiStateSave(void* data, size_t size);\n'
+      'bool EmuSuNiStateLoad(const void* data, size_t size);\n'
+      'uint32_t EmuSuNiMemoryCrc();\n'
+      'const char* EmuSuNiStateReport();\n'
+      '#endif\n\n'
+      '} // namespace System\n')
+patch('src/core/system.cpp',
+      '    if (is_memory_state)\n'
+      '      CPU::CodeCache::InvalidateAll();\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '    if (g_emusuni_fast_state)\n'
+      '      ;  // (EmuSuNi: the rollback\'s own load dropped the recompiled code of the pages it put back, not all of it)\n'
+      '    else\n'
+      '#endif\n'
+      '    if (is_memory_state)\n'
+      '      CPU::CodeCache::InvalidateAll();\n')
+patch('src/core/system.cpp',
+      '  s_runahead_replay_pending = true;\n}\n\n} // namespace System\n',
+      '  s_runahead_replay_pending = true;\n}\n\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi (02.07, online play\'s rollback on the PS1): states of the core\'s own, between two retro_run, local only (a\n'
+      '// rollback goes back a few frames and runs them again; the network\'s states - a match\'s start, a resync, a\n'
+      '// spectator - are retro_serialize\'s). retro_serialize costs the PS4 5.5 ms and retro_unserialize 15 (02.06\'s log,\n'
+      '// SmackDown 2): the state\'s stream field by field, the BIOS too, the VRAM read after the drawing thread\'s work, put\n'
+      '// back cleared then sent through its command queue (three copies), the recompiler\'s whole cache dropped. Here, with\n'
+      '// the software renderer (the testers\' online one): the RAM, the VRAM and the SPU\'s RAM copied straight, the rest\n'
+      '// DoState\'s as a memory state\'s (g_emusuni_fast_state: its devices leave those out); loaded, only the 4 KiB pages\n'
+      '// that differ put back and only their recompiled code dropped, the drawing thread\'s pending drawings (the frames\n'
+      '// undone) dropped, the VRAM put back in place after the devices (GPU::Reset may finish a VRAM write of the frames\n'
+      '// undone). The layout: a header, the RAM, the VRAM, the SPU\'s RAM, the devices\' stream (1 MiB at most).\n'
+      'bool g_emusuni_fast_state = false;\n'
+      '\n'
+      'namespace {\n'
+      'struct EmuSuNiStateHeader\n'
+      '{\n'
+      '  uint32_t magic, version, ram_size, small_size;\n'
+      '  uint32_t ram_offset, vram_offset, spu_offset, small_offset;\n'
+      '  uint32_t total, reserved[3];\n'
+      '};\n'
+      'constexpr uint32_t EMUSUNI_STATE_MAGIC = 0x31535345u;  // "ESS1"\n'
+      'constexpr uint32_t EMUSUNI_STATE_VERSION = 1;\n'
+      'constexpr uint32_t EMUSUNI_PAGE = 4096;\n'
+      'constexpr uint32_t EMUSUNI_VRAM_BYTES = VRAM_WIDTH * VRAM_HEIGHT * sizeof(uint16_t);\n'
+      'constexpr uint32_t EMUSUNI_SMALL_MAX = 1024 * 1024;\n'
+      '\n'
+      'struct EmuSuNiStats\n'
+      '{\n'
+      '  uint32_t saves = 0, loads = 0, refused = 0, small_max = 0;\n'
+      '  double save_ms = 0, save_max = 0, wait_ms = 0, wait_max = 0, load_ms = 0, load_max = 0;\n'
+      '  double copy_ms = 0, devices_ms = 0, drop_ms = 0, ram_ms = 0, spu_ms = 0, read_ms = 0, vram_ms = 0;\n'
+      '  uint64_t ram_pages = 0, vram_pages = 0, spu_pages = 0, code_pages = 0;\n'
+      '  std::string why;\n'
+      '};\n'
+      'EmuSuNiStats s_emusuni_stats;\n'
+      'std::string s_emusuni_report;\n'
+      '\n'
+      'double EmuSuNiNowMs()\n'
+      '{\n'
+      '  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();\n'
+      '}\n'
+      '\n'
+      'uint32_t EmuSuNiAlign(uint32_t value)\n'
+      '{\n'
+      '  return (value + 63u) & ~63u;\n'
+      '}\n'
+      '\n'
+      '// The layout for the RAM there is now (2 MiB, or 8).\n'
+      'EmuSuNiStateHeader EmuSuNiLayout()\n'
+      '{\n'
+      '  EmuSuNiStateHeader h{};\n'
+      '  h.magic = EMUSUNI_STATE_MAGIC;\n'
+      '  h.version = EMUSUNI_STATE_VERSION;\n'
+      '  h.ram_size = Bus::g_ram_size;\n'
+      '  h.ram_offset = EmuSuNiAlign(sizeof(EmuSuNiStateHeader));\n'
+      '  h.vram_offset = EmuSuNiAlign(h.ram_offset + h.ram_size);\n'
+      '  h.spu_offset = EmuSuNiAlign(h.vram_offset + EMUSUNI_VRAM_BYTES);\n'
+      '  h.small_offset = EmuSuNiAlign(h.spu_offset + SPU::RAM_SIZE);\n'
+      '  h.total = h.small_offset + EMUSUNI_SMALL_MAX;\n'
+      '  return h;\n'
+      '}\n'
+      '\n'
+      'bool EmuSuNiRefuse(const char* why)\n'
+      '{\n'
+      '  s_emusuni_stats.refused++;\n'
+      '  s_emusuni_stats.why = why;\n'
+      '  return false;\n'
+      '}\n'
+      '\n'
+      '// The pages of `from` put into `to` where they differ (`changed` told of each); how many.\n'
+      'template<typename F>\n'
+      'uint32_t EmuSuNiPutBack(uint8_t* to, const uint8_t* from, uint32_t size, F&& changed)\n'
+      '{\n'
+      '  uint32_t count = 0;\n'
+      '  for (uint32_t at = 0; at < size; at += EMUSUNI_PAGE)\n'
+      '  {\n'
+      '    const uint32_t length = std::min(EMUSUNI_PAGE, size - at);\n'
+      '    if (std::memcmp(to + at, from + at, length) != 0)\n'
+      '    {\n'
+      '      std::memcpy(to + at, from + at, length);\n'
+      '      changed(at / EMUSUNI_PAGE);\n'
+      '      count++;\n'
+      '    }\n'
+      '  }\n'
+      '  return count;\n'
+      '}\n'
+      '} // namespace\n'
+      '\n'
+      'size_t EmuSuNiStateSize()\n'
+      '{\n'
+      '  return IsShutdown() ? 0 : EmuSuNiLayout().total;\n'
+      '}\n'
+      '\n'
+      'bool EmuSuNiStateSave(void* data, size_t size)\n'
+      '{\n'
+      '  const double start = EmuSuNiNowMs();\n'
+      '  if (IsShutdown() || !g_gpu || !data)\n'
+      '    return EmuSuNiRefuse("no game running");\n'
+      '  const EmuSuNiStateHeader layout = EmuSuNiLayout();\n'
+      '  if (size < layout.total)\n'
+      '    return EmuSuNiRefuse("the buffer is smaller than retro_emusuni_state_size");\n'
+      '  // The VRAM as the frame left it: the drawing thread\'s work done (it is the CPU\'s with the software renderer).\n'
+      '  if (!g_gpu->EmuSuNiSyncVRAM(false))\n'
+      '    return EmuSuNiRefuse("the hardware renderer (its VRAM is on the GPU): retro_serialize instead");\n'
+      '  const double waited = EmuSuNiNowMs() - start;\n'
+      '  uint8_t* base = static_cast<uint8_t*>(data);\n'
+      '  std::memcpy(base + layout.ram_offset, Bus::g_ram, layout.ram_size);\n'
+      '  std::memcpy(base + layout.vram_offset, g_gpu->EmuSuNiVRAM(), EMUSUNI_VRAM_BYTES);\n'
+      '  std::memcpy(base + layout.spu_offset, g_spu.EmuSuNiRAM(), SPU::RAM_SIZE);\n'
+      '  const double copied = EmuSuNiNowMs();\n'
+      '  std::unique_ptr<ByteStream> stream = ByteStream_CreateMemoryStream(base + layout.small_offset, EMUSUNI_SMALL_MAX);\n'
+      '  bool ok = false;\n'
+      '  g_emusuni_fast_state = true;\n'
+      '  {\n'
+      '    StateWrapper sw(stream.get(), StateWrapper::Mode::Write, SAVE_STATE_VERSION);\n'
+      '    g_gpu->RestoreGraphicsAPIState();\n'
+      '    ok = DoState(sw, nullptr, false, true);\n'
+      '    g_gpu->ResetGraphicsAPIState();\n'
+      '  }\n'
+      '  g_emusuni_fast_state = false;\n'
+      '  if (!ok)\n'
+      '    return EmuSuNiRefuse("its devices\' state didn\'t fit in 1 MiB");\n'
+      '  EmuSuNiStateHeader header = layout;\n'
+      '  header.small_size = static_cast<uint32_t>(stream->GetPosition());\n'
+      '  std::memcpy(base, &header, sizeof(header));\n'
+      '  EmuSuNiStats& s = s_emusuni_stats;\n'
+      '  const double ms = EmuSuNiNowMs() - start;\n'
+      '  s.saves++;\n'
+      '  s.copy_ms += copied - start - waited;\n'
+      '  s.devices_ms += EmuSuNiNowMs() - copied;\n'
+      '  s.save_ms += ms;\n'
+      '  s.save_max = std::max(s.save_max, ms);\n'
+      '  s.wait_ms += waited;\n'
+      '  s.wait_max = std::max(s.wait_max, waited);\n'
+      '  s.small_max = std::max(s.small_max, header.small_size);\n'
+      '  return true;\n'
+      '}\n'
+      '\n'
+      'bool EmuSuNiStateLoad(const void* data, size_t size)\n'
+      '{\n'
+      '  const double start = EmuSuNiNowMs();\n'
+      '  if (IsShutdown() || !g_gpu || !data || size < sizeof(EmuSuNiStateHeader))\n'
+      '    return EmuSuNiRefuse("no game running, or no state");\n'
+      '  EmuSuNiStateHeader h;\n'
+      '  std::memcpy(&h, data, sizeof(h));\n'
+      '  const EmuSuNiStateHeader layout = EmuSuNiLayout();\n'
+      '  if (h.magic != EMUSUNI_STATE_MAGIC || h.version != EMUSUNI_STATE_VERSION || h.ram_size != layout.ram_size ||\n'
+      '      h.ram_offset != layout.ram_offset || h.vram_offset != layout.vram_offset ||\n'
+      '      h.spu_offset != layout.spu_offset || h.small_offset != layout.small_offset || h.small_size == 0 ||\n'
+      '      h.small_size > EMUSUNI_SMALL_MAX || size < static_cast<size_t>(h.small_offset) + h.small_size)\n'
+      '    return EmuSuNiRefuse("not a retro_emusuni_state_save state of this game");\n'
+      '  // The drawings still pending are the frames being undone\'s: dropped, not drawn (the thread waits no longer).\n'
+      '  if (!g_gpu->EmuSuNiSyncVRAM(true))\n'
+      '    return EmuSuNiRefuse("the hardware renderer (its VRAM is on the GPU): retro_unserialize instead");\n'
+      '  EmuSuNiStats& s = s_emusuni_stats;\n'
+      '  const uint8_t* base = static_cast<const uint8_t*>(data);\n'
+      '  const double dropped = EmuSuNiNowMs();\n'
+      '  // The RAM\'s pages that differ, and the code recompiled from those pages (the rest of the cache stays good).\n'
+      '  s.ram_pages += EmuSuNiPutBack(Bus::g_ram, base + h.ram_offset, h.ram_size, [&](uint32_t page) {\n'
+      '    if (page < Bus::m_ram_code_bits.size() && Bus::m_ram_code_bits[page])\n'
+      '    {\n'
+      '      CPU::CodeCache::InvalidateBlocksWithPageIndex(page);\n'
+      '      s.code_pages++;\n'
+      '    }\n'
+      '  });\n'
+      '  const double ram_done = EmuSuNiNowMs();\n'
+      '  s.spu_pages += EmuSuNiPutBack(g_spu.EmuSuNiRAM(), base + h.spu_offset, SPU::RAM_SIZE, [](uint32_t) {});\n'
+      '  const double spu_done = EmuSuNiNowMs();\n'
+      '  // The devices, as a memory state\'s load (DoLoadState: the drive reset first).\n'
+      '  g_cdrom.Reset();\n'
+      '  std::unique_ptr<ByteStream> stream = ByteStream_CreateReadOnlyMemoryStream(base + h.small_offset, h.small_size);\n'
+      '  bool ok = false;\n'
+      '  g_emusuni_fast_state = true;\n'
+      '  {\n'
+      '    StateWrapper sw(stream.get(), StateWrapper::Mode::Read, SAVE_STATE_VERSION);\n'
+      '    g_gpu->RestoreGraphicsAPIState();\n'
+      '    ok = DoState(sw, nullptr, false, true);\n'
+      '    g_gpu->ResetGraphicsAPIState();\n'
+      '  }\n'
+      '  g_emusuni_fast_state = false;\n'
+      '  if (!ok)\n'
+      '  {\n'
+      '    Reset();  // (as LoadState: a state rejected part way through leaves nothing half loaded)\n'
+      '    return EmuSuNiRefuse("its devices\' state couldn\'t be read: the console was reset");\n'
+      '  }\n'
+      '  // The VRAM last: GPU::Reset (in DoState) may have finished a VRAM write of the frames undone - dropped too.\n'
+      '  const double read_done = EmuSuNiNowMs();\n'
+      '  g_gpu->EmuSuNiSyncVRAM(true);\n'
+      '  s.vram_pages += EmuSuNiPutBack(reinterpret_cast<uint8_t*>(g_gpu->EmuSuNiVRAM()), base + h.vram_offset,\n'
+      '                                 EMUSUNI_VRAM_BYTES, [](uint32_t) {});\n'
+      '  const double ms = EmuSuNiNowMs() - start;\n'
+      '  s.loads++;\n'
+      '  s.drop_ms += dropped - start;\n'
+      '  s.ram_ms += ram_done - dropped;\n'
+      '  s.spu_ms += spu_done - ram_done;\n'
+      '  s.read_ms += read_done - spu_done;\n'
+      '  s.vram_ms += EmuSuNiNowMs() - read_done;\n'
+      '  s.load_ms += ms;\n'
+      '  s.load_max = std::max(s.load_max, ms);\n'
+      '  return true;\n'
+      '}\n'
+      '\n'
+      '// The match\'s memory: the RAM and the scratchpad (the game\'s logic; not the VRAM, the pictures).\n'
+      'uint32_t EmuSuNiMemoryCrc()\n'
+      '{\n'
+      '  if (IsShutdown())\n'
+      '    return 0;\n'
+      '  const XXH64_hash_t ram = XXH3_64bits(Bus::g_ram, Bus::g_ram_size);\n'
+      '  const XXH64_hash_t all = XXH3_64bits_withSeed(CPU::g_state.dcache.data(), CPU::g_state.dcache.size(), ram);\n'
+      '  return static_cast<uint32_t>(all ^ (all >> 32));\n'
+      '}\n'
+      '\n'
+      '// What the states cost since the last report, for the log; its counts start again.\n'
+      'const char* EmuSuNiStateReport()\n'
+      '{\n'
+      '  const EmuSuNiStats& s = s_emusuni_stats;\n'
+      '  const double saves = s.saves ? s.saves : 1, loads = s.loads ? s.loads : 1;\n'
+      '  char text[768];\n'
+      '  std::snprintf(text, sizeof(text),\n'
+      '                "rollback states: %u saved (%.2f ms, %.2f at most; the drawing thread waited for %.2f ms, %.2f at "\n'
+      '                "most; copies %.2f, devices %.2f), %u loaded (%.2f ms, %.2f at most; drawings dropped %.2f, RAM %.2f, "\n'
+      '                "SPU %.2f, devices %.2f, VRAM %.2f; put back a load: RAM %.1f pages, VRAM %.1f, the SPU\'s %.1f; "\n'
+      '                "recompiled code dropped in %.1f); the devices\' part %u KiB at most; %u refused%s%s",\n'
+      '                s.saves, s.save_ms / saves, s.save_max, s.wait_ms / saves, s.wait_max, s.copy_ms / saves,\n'
+      '                s.devices_ms / saves, s.loads, s.load_ms / loads, s.load_max, s.drop_ms / loads, s.ram_ms / loads,\n'
+      '                s.spu_ms / loads, s.read_ms / loads, s.vram_ms / loads, s.ram_pages / loads, s.vram_pages / loads,\n'
+      '                s.spu_pages / loads, s.code_pages / loads, s.small_max / 1024u, s.refused, s.refused ? ": " : "",\n'
+      '                s.refused ? s.why.c_str() : "");\n'
+      '  s_emusuni_report = text;\n'
+      '  s_emusuni_stats = {};\n'
+      '  return s_emusuni_report.c_str();\n'
+      '}\n'
+      '#endif\n'
+      '\n'
+      '} // namespace System\n')
+patch('src/core/system.cpp',
+      '#include "xxhash.h"\n',
+      '#include "xxhash.h"\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '#include <chrono>\n'
+      '#endif\n')
+patch('src/core/bus.cpp',
+      '  sw.DoBytes(g_ram, g_ram_size);\n'
+      '  sw.DoBytes(g_bios, BIOS_SIZE);\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  if (!System::g_emusuni_fast_state)  // (EmuSuNi: the rollback\'s states copy the RAM themselves; the BIOS never changes)\n'
+      '#endif\n'
+      '  {\n'
+      '    sw.DoBytes(g_ram, g_ram_size);\n'
+      '    sw.DoBytes(g_bios, BIOS_SIZE);\n'
+      '  }\n')
+patch('src/core/bus.cpp',
+      '#include "bus.h"\n',
+      '#include "bus.h"\n'
+      '#ifdef EMUSUNI_PORT\n'
+      'namespace System {\n'
+      'extern bool g_emusuni_fast_state;  // (system.h: the rollback\'s own states)\n'
+      '}\n'
+      '#endif\n')
+patch('src/core/spu.h',
+      '  static constexpr uint32_t RAM_SIZE = 512 * 1024, RAM_MASK = RAM_SIZE - 1;\n',
+      '  static constexpr uint32_t RAM_SIZE = 512 * 1024, RAM_MASK = RAM_SIZE - 1;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  uint8_t* EmuSuNiRAM() { return m_ram.data(); }  // (EmuSuNi: the rollback\'s own states, system.cpp)\n'
+      '#endif\n')
+patch('src/core/spu.cpp',
+      '  sw.DoBytes(m_ram.data(), RAM_SIZE);\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  if (!System::g_emusuni_fast_state)  // (EmuSuNi: the rollback\'s states copy it themselves)\n'
+      '#endif\n'
+      '  sw.DoBytes(m_ram.data(), RAM_SIZE);\n')
+patch('src/core/gpu.h',
+      '  virtual void RestoreGraphicsAPIState();\n',
+      '  virtual void RestoreGraphicsAPIState();\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi (02.07): the rollback\'s own states (system.cpp) - the VRAM as the CPU has it, the drawing thread\'s work\n'
+      '  // done (discard: its pending drawings dropped instead); false: a hardware renderer\'s VRAM is on the GPU.\n'
+      '  virtual bool EmuSuNiSyncVRAM(bool discard) { return false; }\n'
+      '  uint16_t* EmuSuNiVRAM() const { return m_vram_ptr; }\n'
+      '#endif\n')
+patch('src/core/gpu.cpp',
+      '    Reset(host_texture == nullptr);\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '    // (EmuSuNi: the rollback\'s own load puts the VRAM back itself - not cleared here)\n'
+      '    Reset(host_texture == nullptr && !System::g_emusuni_fast_state);\n'
+      '#else\n'
+      '    Reset(host_texture == nullptr);\n'
+      '#endif\n')
+patch('src/core/gpu.cpp',
+      '  if (!host_texture)\n'
+      '  {\n'
+      '    if (!sw.DoMarker("GPU-VRAM"))\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '  if (!host_texture && !System::g_emusuni_fast_state)  // (EmuSuNi: the rollback\'s states copy it themselves)\n'
+      '#else\n'
+      '  if (!host_texture)\n'
+      '#endif\n'
+      '  {\n'
+      '    if (!sw.DoMarker("GPU-VRAM"))\n')
+patch('src/core/gpu_sw.h',
+      '  void UpdateSettings() override;\n',
+      '  void UpdateSettings() override;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  bool EmuSuNiSyncVRAM(bool discard) override\n'
+      '  {\n'
+      '    m_backend.EmuSuNiSync(discard);\n'
+      '    return true;\n'
+      '  }\n'
+      '#endif\n')
+patch('src/core/gpu_backend.h',
+      '  void Sync(bool allow_sleep);\n',
+      '  void Sync(bool allow_sleep);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  // EmuSuNi (02.07): Sync, the pending commands dropped instead of drawn when `discard` (a rollback\'s load).\n'
+      '  void EmuSuNiSync(bool discard);\n'
+      '#endif\n')
+patch('src/core/gpu_backend.cpp',
+      '    retro_atomic_int_init(&syncs_done, 0);\n',
+      '    retro_atomic_int_init(&syncs_done, 0);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '    retro_atomic_int_init(&emusuni_discard, 0);\n'
+      '#endif\n')
+patch('src/core/gpu_backend.cpp',
+      '  retro_atomic_int_t syncs_done;\n',
+      '  retro_atomic_int_t syncs_done;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '  retro_atomic_int_t emusuni_discard;  // (EmuSuNi: commands dropped, not drawn - EmuSuNiSync)\n'
+      '#endif\n')
+patch('src/core/gpu_backend.cpp',
+      '        default:\n'
+      '          HandleCommand(cmd);\n'
+      '          break;\n',
+      '        default:\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '          if (retro_atomic_load_acquire_int(&t->emusuni_discard))\n'
+      '            break;  // (EmuSuNi: a rollback\'s load - the frames undone\'s drawings dropped)\n'
+      '#endif\n'
+      '          HandleCommand(cmd);\n'
+      '          break;\n')
+patch('src/core/gpu_backend.cpp',
+      'void GPUBackend::GPUThreadEntryPoint(void* userdata)\n',
+      '#ifdef EMUSUNI_PORT\n'
+      'void GPUBackend::EmuSuNiSync(bool discard)\n'
+      '{\n'
+      '  if (!m_use_gpu_thread)\n'
+      '    return;  // (every command was drawn as it came)\n'
+      '  if (discard)\n'
+      '    retro_atomic_store_release_int(&m_thread->emusuni_discard, 1);\n'
+      '  Sync(false);\n'
+      '  if (discard)\n'
+      '    retro_atomic_store_release_int(&m_thread->emusuni_discard, 0);\n'
+      '}\n'
+      '\n'
+      '#endif\n'
+      'void GPUBackend::GPUThreadEntryPoint(void* userdata)\n')
+patch('src/libretro/libretro_host_interface.cpp',
+      'RETRO_API void retro_cheat_reset(void)\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi (02.07): online play\'s rollback - the core\'s own states (core/system.cpp: System::EmuSuNiState*), local\n'
+      '// only (the network\'s are retro_serialize\'s), called between two retro_run by the thread that calls it.\n'
+      'extern "C" {\n'
+      'RETRO_API size_t retro_emusuni_state_size(void)\n'
+      '{\n'
+      '  return System::EmuSuNiStateSize();\n'
+      '}\n'
+      '\n'
+      'RETRO_API bool retro_emusuni_state_save(void* data, size_t size)\n'
+      '{\n'
+      '  return System::EmuSuNiStateSave(data, size);\n'
+      '}\n'
+      '\n'
+      'RETRO_API bool retro_emusuni_state_load(const void* data, size_t size)\n'
+      '{\n'
+      '  return System::EmuSuNiStateLoad(data, size);\n'
+      '}\n'
+      '\n'
+      'RETRO_API uint32_t retro_emusuni_memory_crc(void)\n'
+      '{\n'
+      '  return System::EmuSuNiMemoryCrc();\n'
+      '}\n'
+      '\n'
+      'RETRO_API const char* retro_emusuni_state_report(void)\n'
+      '{\n'
+      '  return System::EmuSuNiStateReport();\n'
+      '}\n'
+      '}\n'
+      '\n'
+      '#endif\n'
+      'RETRO_API void retro_cheat_reset(void)\n')
+
 for path, text in patched.items():
     full = root + '/' + path
     with open(full, encoding='utf-8') as f:
@@ -955,7 +1800,9 @@ API="retro_set_environment retro_set_video_refresh retro_set_audio_sample
   retro_api_version retro_get_system_info retro_get_system_av_info retro_set_controller_port_device
   retro_reset retro_run retro_serialize_size retro_serialize retro_unserialize retro_cheat_reset
   retro_cheat_set retro_load_game retro_load_game_special retro_unload_game retro_get_region
-  retro_get_memory_data retro_get_memory_size"
+  retro_get_memory_data retro_get_memory_size
+  retro_emusuni_state_size retro_emusuni_state_save retro_emusuni_state_load retro_emusuni_memory_crc
+  retro_emusuni_state_report"
 {
   echo "// Generated by scripts/build-ps1-core.sh: the swanstation core's libretro API, renamed."
   echo "#pragma once"

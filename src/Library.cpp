@@ -411,7 +411,7 @@ int TrackNumber(const std::string& name, std::string* base)
 
 // FileFacts::looked: what was looked at of the file.
 constexpr unsigned LOOKED_ZIP = 1, LOOKED_CD = 2, LOOKED_DREAMCAST = 4, LOOKED_PSP = 8, LOOKED_NAOMI = 16,
-                   LOOKED_LISTED = 32, LOOKED_SATURN = 64;
+                   LOOKED_LISTED = 32, LOOKED_SATURN = 64, LOOKED_DOLPHIN = 128;
 
 // One read of the folders (ScanAll's, Scan's, CountGames'): each folder's entries read once, each file's size and date
 // asked once, and what is inside a file looked at once, whichever console asks - a folder shared by several consoles
@@ -475,6 +475,12 @@ public:
   {
     const Stat& stat = StatOf(path);
     return stat.regular ? stat.size : static_cast<uint64_t>(-1);
+  }
+  // ((02.02) Its date, from the same look; 0 when it isn't a regular file.)
+  int64_t Time(const std::string& path)
+  {
+    const Stat& stat = StatOf(path);
+    return stat.regular ? stat.time : 0;
   }
 
   // Does the file exist (as FileExists says)? Answered from its folder's entries when they say it surely: its name
@@ -616,6 +622,22 @@ public:
     return facts->saturn;
   }
 #endif
+  // ((02.02, Biblioteca grande) with-gamecube) A disc image's header as Dolphin's (IsGameOf's DolphinDiscKind, `look`:
+  // 0 neither, 1 a GameCube disc's, 2 a Wii disc's), looked at once and kept in the cache, as the others here. 02.01
+  // opened the file itself: each .iso of a folder the disc consoles share once for each of them (4-5) on every read,
+  // and every GameCube image on every read - ~3000 opens a start for 740 .iso in the PC test, 0 with this.
+  int DolphinKind(const std::string& path, int (*look)(const std::string&))
+  {
+    FileFacts* facts = Facts(path);
+    if (!facts)
+      return look(path);
+    if (!(facts->looked & LOOKED_DOLPHIN))
+    {
+      facts->dolphin = static_cast<int8_t>(look(path));
+      facts->looked |= LOOKED_DOLPHIN;
+    }
+    return facts->dolphin;
+  }
   bool NaomiImage(const std::string& path, Naomi::Image* image)
   {
     FileFacts* facts = Facts(path);
@@ -790,9 +812,86 @@ std::set<std::string> CueTracks(Reader& reader, const std::filesystem::path& fol
 // So for a .iso, .chd or .pbp in the PlayStation's or the PSP's own folder; in a shared folder
 // what is inside it says.
 // (00.85: what is inside a file through the read's Reader, looked at once whichever console asks.)
+#ifdef EMUSUNI_GAMECUBE
+// (with-gamecube) A Wii disc: not a GameCube game here (the core refuses it - scripts/build-gamecube-core.sh: no Wii
+// keys -, and a folder of Dolphin's, Roms/Dolphin, often holds both). Told by its header: a plain image's (ISO,
+// GCM, NKit) Wii magic word at 0x18; RVZ's and WIA's disc type at 0x48 (big-endian: 1 GameCube, 2 Wii); GCZ's
+// sub-type after its magic (1: Wii, as Dolphin writes it); CISO's image after its 32 KiB header. Unreadable or
+// unknown: not a Wii disc (the core says what it is).
+// (Discos GameCube) The same header says a GameCube disc: its magic word at 0x1C (0xC2339F3D), RVZ's and WIA's disc
+// type 1, GCZ's sub-type 0 - for a .iso in a folder the PlayStation's or the PSP's games share.
+enum class DolphinDisc
+{
+  Unknown,
+  GameCube,
+  Wii
+};
+DolphinDisc DolphinDiscKind(const std::string& path)
+{
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f)
+    return DolphinDisc::Unknown;
+  unsigned char h[0x80] = {};
+  const size_t n = std::fread(h, 1, sizeof(h), f);
+  const auto be32 = [](const unsigned char* p) {
+    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
+  };
+  constexpr uint32_t WII_MAGIC = 0x5D1C9EA3, GAMECUBE_MAGIC = 0xC2339F3D;
+  const auto plain = [&be32](const unsigned char* p) {
+    return be32(p + 0x18) == WII_MAGIC      ? DolphinDisc::Wii :
+           be32(p + 0x1C) == GAMECUBE_MAGIC ? DolphinDisc::GameCube :
+                                              DolphinDisc::Unknown;
+  };
+  DolphinDisc kind = DolphinDisc::Unknown;
+  if (n >= 0x4C && (std::memcmp(h, "RVZ\x01", 4) == 0 || std::memcmp(h, "WIA\x01", 4) == 0))
+    kind = be32(h + 0x48) == 2 ? DolphinDisc::Wii : be32(h + 0x48) == 1 ? DolphinDisc::GameCube : DolphinDisc::Unknown;
+  else if (n >= 8 && be32(h) == 0x0BB10BB1)  // GCZ: 0xB10BB10B, little-endian
+    kind = h[4] > 1 || h[5] != 0 || h[6] != 0 || h[7] != 0 ? DolphinDisc::Unknown :
+           h[4] == 1                                        ? DolphinDisc::Wii :
+                                                              DolphinDisc::GameCube;
+  else if (n >= 4 && std::memcmp(h, "CISO", 4) == 0)
+  {
+    unsigned char d[0x20] = {};
+    if (std::fseek(f, 0x8000, SEEK_SET) == 0 && std::fread(d, 1, sizeof(d), f) == sizeof(d))
+      kind = plain(d);
+  }
+  else if (n >= 0x20)
+    kind = plain(h);
+  std::fclose(f);
+  return kind;
+}
+#endif
+
 bool IsGameOf(Reader& reader, const std::filesystem::path& path, const System& system, bool open_zips = true)
 {
   const std::string name = path.filename().string();
+#ifdef EMUSUNI_GAMECUBE
+  if (IsGameCube(system.id) && HasOwnExtension(system, name))
+  {
+    // (Discos GameCube) An .m3u of a game on several discs: the GameCube's when its first disc is (a PlayStation's or a
+    // Dreamcast's .m3u in a folder they share is theirs).
+    if (HasExtension(name, {".m3u"}))
+    {
+      const std::vector<std::string>& discs = reader.Listed(path.string());
+      return !discs.empty() && !HasExtension(discs.front(), {".m3u"}) &&
+             IsGameOf(reader, std::filesystem::path(discs.front()), system, open_zips);
+    }
+    const bool image = HasExtension(name, {".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wia"});
+    // ((02.02) through the Reader: looked at once, kept in the cache)
+    const DolphinDisc kind =
+        image ? static_cast<DolphinDisc>(reader.DolphinKind(
+                    path.string(), [](const std::string& file) { return static_cast<int>(DolphinDiscKind(file)); })) :
+                DolphinDisc::Unknown;
+    if (kind == DolphinDisc::Wii)
+      return false;
+    // A .iso is the PlayStation's and the PSP's too: in the GameCube's own folder (Roms/gamecube, Roms/Dolphin) the
+    // GameCube's - until now the PlayStation's extension list, read first, kept it out -; in a folder it shares, one
+    // whose header says GameCube. The others are the GameCube's alone.
+    if (HasExtension(name, {".iso"}))
+      return !open_zips || kind == DolphinDisc::GameCube;
+    return true;
+  }
+#endif
   if (system.id == SystemId::ARCADE)
   {
     // A romset: a .zip or .7z named after one of FinalBurn Neo's arcade drivers (mslug.zip), never
@@ -867,6 +966,12 @@ bool IsGameOf(Reader& reader, const std::filesystem::path& path, const System& s
     int owners = 0;
     for (SystemId id : {SystemId::PS1, SystemId::PSP, SystemId::DC, SystemId::SATURN})
       owners += HasSystem(id) && HasOwnExtension(GetSystem(id), name) ? 1 : 0;
+#ifdef EMUSUNI_GAMECUBE
+    // (Discos GameCube) In a folder the GameCube shares with them, its .iso or .m3u (its disc's header says) isn't theirs.
+    if (open_zips && HasSystem(SystemId::GAMECUBE) && HasOwnExtension(GetSystem(SystemId::GAMECUBE), name) &&
+        IsGameOf(reader, path, GetSystem(SystemId::GAMECUBE), open_zips))
+      return false;
+#endif
     if (owners < 2 || !open_zips)
       return true;
     SystemId disc = HasSystem(SystemId::DC) && reader.Dreamcast(path.string()) ? SystemId::DC :
@@ -1015,6 +1120,8 @@ void ScanFolder(Reader& reader, const std::filesystem::path& folder, int depth, 
       game.system = system.id;
       game.key = system.prefix + game.id;
       game.size = reader.Size(game.path);
+      game.file_size = game.size;  // ((02.02) its own size and date, for the other passes over the library)
+      game.file_time = reader.Time(game.path);
       ParseName(game.id, &game.title, &game.region, &game.tags);
       games->push_back(std::move(game));
       reader.GameFound();
@@ -1051,6 +1158,12 @@ void ScanFolder(Reader& reader, const std::filesystem::path& folder, int depth, 
       // ((01.22, src/GameExtras.h) The Arcade's "patched" folder holds patched romsets to install from the game's
       // Triangle - named as their sets, not games of their own: as the 3DS's "cia" folder, never listed.)
       if (depth == 0 && system.id == SystemId::ARCADE && strcasecmp(name.c_str(), "patched") == 0)
+        continue;
+      // ((01.99, the master) A "textures" folder holds texture packs - Roms/ps1/textures, Roms/psp/textures,
+      // Roms/3ds/textures and the like, their thousands of pictures (src/GameTextures.h, src/ThreeDsTextures.h) -, never
+      // games: not looked into, at any depth, for any console. (01.99) Nor a "fondos" folder: the menu's backgrounds,
+      // src/MenuBackgrounds.h.)
+      if (strcasecmp(name.c_str(), "textures") == 0 || strcasecmp(name.c_str(), "fondos") == 0)
         continue;
       if (depth < 4)
         ScanFolder(reader, path, depth + 1, system, open_zips, games);
@@ -1106,6 +1219,8 @@ void ScanFolder(Reader& reader, const std::filesystem::path& folder, int depth, 
     game.system = system.id;
     game.key = system.prefix + game.id;
     game.size = reader.Size(game.path);
+    game.file_size = game.size;  // ((02.02) its own size and date, for the other passes over the library)
+    game.file_time = reader.Time(game.path);
     ParseName(game.id, &game.title, &game.region, &game.tags);
     // ((01.91) The console's folder this scan started in: `depth` folders up.)
     std::filesystem::path root = folder;
@@ -1672,7 +1787,8 @@ std::vector<Game> ScanWith(Reader& reader, const std::string& folder, SystemId s
 {
   std::vector<Game> games;
   ScanFolder(reader, folder, 0, GetSystem(system), open_zips, &games);
-  if (system == SystemId::PS1 || system == SystemId::DC)
+  // ((Discos GameCube) The GameCube's too: Resident Evil's four games on 2 discs each, "(Disc 1)" and "(Disc 2)".)
+  if (system == SystemId::PS1 || system == SystemId::DC || IsGameCube(system))
     GroupDiscs(GetSystem(system), folder, &games);
   // (What is sorted holds a string, as a Game does: libc++'s std::sort works the same way on both - it sorts longer
   // runs by insertion for a type cheap to copy -, so two games alike in both, one title and one file name found in two
@@ -1907,7 +2023,8 @@ Places FindPlaces(const std::string& data_dir, const std::vector<std::string>& d
         const std::string lower = Lower(name);
         for (const System& system : Systems())
         {
-          if (lower == system.key)
+          // (with-gamecube: Dolphin's own name for its folder too, Roms/Dolphin - its Wii discs left out: IsGameOf.)
+          if (lower == system.key || (IsGameCube(system.id) && lower == "dolphin"))
             places.folders[system.key].push_back(JoinPath(roms, name));
         }
       }
@@ -2019,7 +2136,7 @@ std::vector<std::string> FoldersAbove(const std::string& folder, const std::stri
 }
 
 Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places& places, ScanProgress* progress,
-              Contents* contents)
+              Contents* contents, int only)
 {
   // (00.85) One Reader for every console: a folder two consoles share is read once, what is inside a file looked at
   // once; the contents an earlier read learnt come in, this read's go out.
@@ -2055,6 +2172,11 @@ Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places&
   for (const System& system : Systems())
   {
     const size_t id = static_cast<size_t>(system.id);
+    if (only >= 0 && static_cast<int>(id) != only)
+    {
+      found.found_in[id].assign(found.folders[id].size(), 0);  // ((02.04) another console's: not read)
+      continue;
+    }
     std::set<std::string> seen;
     for (size_t f = 0; f < found.folders[id].size(); f++)
     {
@@ -2075,7 +2197,7 @@ Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places&
     }
   }
   if (contents)
-    reader.Finish(found.stopped);
+    reader.Finish(found.stopped || only >= 0);  // ((02.04) one console's: the others' files as they were learnt)
   found.missing = reader.MissingCount();
   found.missing_first = reader.MissingFirst();
   return found;
@@ -2354,6 +2476,8 @@ uint64_t Fingerprint(const Found& found)
     for (const std::string* field : {&game.path, &game.id, &game.title, &game.region, &game.tags, &game.key})
       Mix(&sum, *field);
     Mix(&sum, std::to_string(game.size) + (game.custom_title ? "+" : "-"));
+    // ((02.02) a file changed with its size the same: the menu takes the read's games, their new dates with them)
+    Mix(&sum, std::to_string(game.file_size) + "@" + std::to_string(game.file_time));
     for (const std::vector<std::string>* list : {&game.discs, &game.cover_names, &game.missing})
     {
       Mix(&sum, std::to_string(list->size()));
@@ -2388,6 +2512,10 @@ bool SaveCache(const std::string& path, const std::string& version, const std::a
   FILE* file = std::fopen(temp.c_str(), "wb");
   if (!file)
     return false;
+  // ((02.02, Biblioteca grande) In 1 MiB pieces: the PS4's C library (musl) buffers a file 1 KiB at a time, and each
+  // piece was a write to the drive - Gabriel's 20 844 games' cache on a USB drive (portable data) took 114 s to write.)
+  std::vector<char> buffer(1 << 20);
+  setvbuf(file, buffer.data(), _IOFBF, buffer.size());
   bool ok = true;
   std::string line;
   auto put = [&]() {
@@ -2453,6 +2581,8 @@ bool SaveCache(const std::string& path, const std::string& version, const std::a
     PutList(&line, drive.empty() ? game.discs : stored_list(game.discs));
     PutList(&line, game.cover_names);
     PutList(&line, game.missing);
+    // ((02.02) the file's own size and date: an older version reading this file stops at the list before)
+    line += "\t" + std::to_string(game.file_size) + "\t" + std::to_string(game.file_time);
     put();
   }
   for (const auto& [file_path, facts] : contents)
@@ -2462,7 +2592,8 @@ bool SaveCache(const std::string& path, const std::string& version, const std::a
     line += "\t" + std::to_string(facts.size) + "\t" + std::to_string(facts.time) + "\t" + std::to_string(facts.looked) +
             "\t" + std::to_string(facts.zip) + "\t" + (facts.cd_data ? "d" : "-") + (facts.cd_playstation ? "p" : "-") +
             (facts.dreamcast ? "g" : "-") + (facts.psp ? "u" : "-") + (facts.naomi ? "n" : "-") +
-            (facts.naomi_vertical ? "v" : "-") + (facts.saturn ? "s" : "-");
+            (facts.naomi_vertical ? "v" : "-") + (facts.saturn ? "s" : "-") +
+            (facts.dolphin == 2 ? "w" : facts.dolphin == 1 ? "c" : "-");  // ((02.02) Dolphin's: Wii, GameCube)
     PutField(&line, facts.naomi_japan);
     PutField(&line, facts.naomi_usa);
     PutField(&line, facts.naomi_export);
@@ -2563,6 +2694,11 @@ bool LoadCache(const std::string& path, Cache* cache, const std::string& drive)
       game.custom_title = f[9] == "1";
       if (!ListOf(f[10], &game.discs) || !ListOf(f[11], &game.cover_names) || !ListOf(f[12], &game.missing))
         return false;
+      if (f.size() >= 15)  // ((02.02) the file's own size and date; an older version's line has none: 0, not known)
+      {
+        game.file_size = std::strtoull(f[13].c_str(), nullptr, 10);
+        game.file_time = std::strtoll(f[14].c_str(), nullptr, 10);
+      }
       resolve(&game.discs);
       cache->found.games.push_back(std::move(game));
     }
@@ -2584,6 +2720,10 @@ bool LoadCache(const std::string& path, Cache* cache, const std::string& drive)
       facts.naomi = flag(4, 'n');
       facts.naomi_vertical = flag(5, 'v');
       facts.saturn = flag(6, 's');
+      // ((02.02) Dolphin's look: an older version's line - no 8th flag, though it may have kept the bit - looks again)
+      facts.dolphin = static_cast<int8_t>(flag(7, 'w') ? 2 : flag(7, 'c') ? 1 : 0);
+      if (flags.size() < 8)
+        facts.looked &= ~LOOKED_DOLPHIN;
       facts.naomi_japan = TextOf(f[7]);
       facts.naomi_usa = TextOf(f[8]);
       facts.naomi_export = TextOf(f[9]);

@@ -67,6 +67,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -209,6 +210,17 @@ enum class Type : uint8_t
   EloTop = 53,
   EloCounted = 54,
   EloList = 55,
+  // (01.92, the owner: "un sistema de amigos ... desafiarlos o invitarlos a jugar, que diga si está online o no") The
+  // friends (FRIENDS below): console -> main server, the presence and its news (FriendPing), a list (FriendList), an
+  // action (FriendAct); main server -> console, their answers and the news sent at once (FriendPush). A server before
+  // it drops them; an app before it sends none.
+  FriendPing = 56,
+  FriendPong = 57,
+  FriendList = 58,
+  FriendListAnswer = 59,
+  FriendAct = 60,
+  FriendActAnswer = 61,
+  FriendPush = 62,
 };
 
 // Why the server refused a request.
@@ -310,7 +322,25 @@ enum class ControlKind : uint8_t
   // controller port left), 0 not any more. The spectator may then join it as a player - a Join, as any player late. An
   // app before it acknowledges it and does nothing (OnControl's default); a host before it never sends it.
   Seat = 22,
+  // (02.04, Gabriel: «al entrar como en modo espectador ... sigo sin ver los nombres de los jugadores») The host to its
+  // spectators: the match's players - U8 count, then each one's member, first port, ports, Str nickname (MAX_NICK),
+  // Str country (COUNTRY_SIZE; "" not shown) -, whenever they change (one joining, one leaving). The server lists a
+  // spectator only the host and itself (emusuni-netd's SendMembers): until 02.04 it knew no other player's nickname -
+  // its latency bar had the host alone. An app before it acknowledges it and does nothing (OnControl's default); a
+  // host before it never sends it (its spectators still see the host alone).
+  WatchPlayers = 23,
+  // ((02.15, Gabriel via the owner: «poder avisar de alguna forma al usuario que creó la sala que entre ... algo así como
+  // los viejos zumbidos de Messenger») The host to each other member it sees: U32 FEATURE_* bits - what its app does. A
+  // host before it never sends it: its players' Ring the Host says it can't be rung.
+  Features = 24,
+  // (02.15) A player to the host: a ring - the host's PS4 sounds a bell and says who waits in its room
+  // (Netplay::TakeBuzz), in any tab of the menu, over a game it plays alone too. BUZZ_EVERY seconds apart and BUZZ_MOST
+  // a room at most from each player, both sides keeping to it. An app before it acknowledges it and does nothing.
+  Buzz = 25,
 };
+constexpr uint32_t FEATURE_BUZZ = 1;  // (ControlKind::Features) the host can be rung (Buzz)
+constexpr double BUZZ_EVERY = 25.0;
+constexpr int BUZZ_MOST = 5;
 constexpr uint8_t JOIN_NONE = 0xFF;
 
 constexpr uint8_t CHAT_PHRASE = 1, CHAT_TEXT = 2;
@@ -700,6 +730,9 @@ struct Member
   std::string app_version;
   uint8_t caps = 0;
   bool caps_known = false;
+  // (02.02) Its code for the friends (PLAYER_CODE_SIZE letters; "": an app before 01.92, a server before 02.02) - the
+  // room's players may send it a friend request ("Played Recently" says it after a match already).
+  std::string friend_code;
 };
 
 // ---- The game a room plays ----
@@ -759,6 +792,9 @@ struct RoomEntry
   // (01.06, AllRooms' second extra) Its host's online level of its console (NetLevel; 0: not known) and caps
   // (CAP_*, CAPS_KNOWN with them known): a server before it says neither - the room plays with its own version only.
   uint8_t level = 0, host_caps = 0;
+  // ((02.15, AllRooms' third extra) Its host's player code - the friends' mark on the list -: "" none, or a server
+  // before it.)
+  std::string host_code;
 };
 
 // (01.05) What follows Members' members and AllRooms' rooms - an app before it reads neither (a datagram's end is never
@@ -798,18 +834,110 @@ constexpr uint8_t CAPS_KNOWN = 0x80;    // (a caps byte of EXTRA2's: what follow
 //    the GBA link cable's first.
 //  - 2 (01.04): the Atari 2600 (Stella's paddles moved by the stick or the mouse); the Game Boy link cable (its own
 //    rules: rollback 4 - v00.23 played it with the Game Boy's).
+//  - (01.99) Choose Together (TOGETHER) has one too: its room's own messages (the games' lists, the common games, the
+//    pick) - 1: v00.24's and v00.25's. Its match is then the chosen game's console's, whose levels must agree too
+//    (Netplay.cpp's SendGames and ShareCommon offer only those games).
+//  - (02.00, the owner: "intentemos con ps1 en la siguiente version, pero estará solo para testeadores en la 2.00, al
+//    igual que para N64") 1: the PlayStation's (SwanStation) and the Nintendo 64's (Mupen64Plus-Next, ParaLLEl-RDP) -
+//    for testers (Netplay.cpp's TestersOnline): delay-based, the measures in RulesFor.
+//  - (02.02) 2: the N64's - a match starts after one frame on every console (Emulator.cpp: before it Mupen64Plus-Next
+//    can neither save nor load its state - 02.01's N64 match never started) and its core's end of a game that never
+//    ran (scripts/build-n64-core.sh): a 02.01 and a 02.02 can't start an N64 match together, so they don't meet in one.
+//  - (02.07, the owner's "Si" to the N64's rollback) 3: the N64's - its rollback for testers, with the core's own states
+//    and its option emusuni-rdp-sync (the RDP's dither noise, the pages it draws), the checksum without those pages: a
+//    02.06's console would draw other noise and sum other memory in a 02.07's match.
+// (01.99, the owner: "quisiera que las últimas versiones de emusuni sean retrocompatibles con las versiones anteriores,
+// me refiero a que pueda entrar a una sala de una versión inferior, que siempre sea esa la regla") A newer version
+// joins an older one's room whenever the match is the same - never refused by its number alone: the level, and the
+// level only, says it. So: a change to a console's core (its source's commit, its build script, its options), to
+// RulesFor, or to a link cable's or Choose Together's messages RAISES ITS LEVEL and adds its line to NET_LEVEL_HISTORY
+// (scripts/preflight.py checks both against scripts/netlevels.txt's fingerprints at every build).
 inline int NetLevel(const std::string& console)
 {
+  if (console == "n64")
+    return 3;
   if (console == "atari2600" || console == GBLINK)
     return 2;
   if (console == "nes" || console == "snes" || console == "md" || console == "sms" || console == "gg" ||
-      console == "sg1000" || console == "pce" || console == "atari7800" || console == "arcade" || console == GBALINK)
+      console == "sg1000" || console == "pce" || console == "atari7800" || console == "arcade" || console == GBALINK ||
+      console == TOGETHER || console == "ps1")
     return 1;
   return 0;
 }
-// The consoles an app says its level of (NetLevel's).
+// The consoles an app says its level of (NetLevel's). ((01.99) Choose Together's too: an app before it says none - its
+// level is NET_LEVEL_HISTORY's, LevelIn.)
 constexpr const char* NET_CONSOLES[] = {"nes",       "snes",      "md",     "sms",  "gg",   "sg1000",
-                                        "pce",       "atari2600", "atari7800", "arcade", GBLINK, GBALINK};
+                                        "pce",       "atari2600", "atari7800", "arcade", GBLINK, GBALINK,
+                                        TOGETHER,    "ps1",       "n64"};
+
+// "00.23" before "01.06", by their numbers (one that isn't "NN.NN": never before).
+inline bool VersionBefore(const std::string& a, const std::string& b)
+{
+  int am = 0, an = 0, bm = 0, bn = 0;
+  if (std::sscanf(a.c_str(), "%d.%d", &am, &an) != 2 || std::sscanf(b.c_str(), "%d.%d", &bm, &bn) != 2)
+    return false;
+  return am != bm ? am < bm : an < bn;
+}
+// (01.99) Each level since when: the first published version with it and the first test build ("01.NN"; a published
+// one is "00.NN" under 00.80 - the test builds before 01.00 were 00.80 to 00.99). What an app doesn't say (Choose
+// Together's before 01.99), or what the guest of a Choose Together room isn't told (its host's level of each console),
+// comes from here: LevelIn. In each console's order; its last line is NetLevel's (scripts/preflight.py).
+struct NetLevelSince
+{
+  const char* console;
+  int level;
+  const char* published;
+  const char* test;
+};
+constexpr NetLevelSince NET_LEVEL_HISTORY[] = {
+    {"nes", 1, "00.23", "01.03"},       {"snes", 1, "00.23", "01.03"},      {"md", 1, "00.23", "01.03"},
+    {"sms", 1, "00.23", "01.03"},       {"gg", 1, "00.23", "01.03"},        {"sg1000", 1, "00.23", "01.03"},
+    {"pce", 1, "00.23", "01.03"},       {"atari2600", 1, "00.23", "01.03"}, {"atari2600", 2, "00.24", "01.04"},
+    {"atari7800", 1, "00.23", "01.03"}, {"arcade", 1, "00.23", "01.03"},    {GBLINK, 1, "00.23", "01.03"},
+    {GBLINK, 2, "00.24", "01.04"},      {GBALINK, 1, "00.24", "01.04"},
+    // (Choose Together: v00.24's and v00.25's messages are 01.99's - their Netplay.cpp's room code, compared.)
+    {TOGETHER, 1, "00.24", "01.91"},
+    // ((02.00) For testers first: the published version after v00.25 that carries them.)
+    {"ps1", 1, "00.26", "02.00"},       {"n64", 1, "00.26", "02.00"},
+    // ((02.02) The N64's match starts after a frame - 02.01's never started: published first with it as well.)
+    {"n64", 2, "00.26", "02.02"},
+    // ((02.07) The N64's rollback for testers: its core's states and option, its checksum.)
+    {"n64", 3, "00.26", "02.07"},
+};
+inline bool PublishedVersion(const std::string& version)
+{
+  int major = 0, minor = 0;
+  return std::sscanf(version.c_str(), "%d.%d", &major, &minor) == 2 && major == 0 && minor < 80;
+}
+// A version's level of a console by the history (0: not known - not played online by it, or not a version's).
+inline int LevelIn(const std::string& console, const std::string& version)
+{
+  const bool published = PublishedVersion(version);
+  int level = 0;
+  for (const NetLevelSince& e : NET_LEVEL_HISTORY)
+  {
+    if (console == e.console && !VersionBefore(version, published ? e.published : e.test))
+      level = e.level;
+  }
+  return level;
+}
+// (02.00) A version from before a console's online play (its history's first line - "00.25" for the PS1, whose first
+// is "00.26"): its app has no match of that console, so a room of it, or a level of it said, comes from a modified app
+// (23-11: "Gab"'s PS1 rooms of Crash Bash "of v00.24" and "of v00.25" - the official apps of that version listed them,
+// and might have joined them). Never Choose Together's (v00.23 had one before its history's first line), nor a test
+// build's before 01.03 (whose levels the history doesn't say).
+inline bool ConsoleAfter(const std::string& console, const std::string& version)
+{
+  if (console == TOGETHER || (!PublishedVersion(version) && VersionBefore(version, "01.03")))
+    return false;
+  const bool published = PublishedVersion(version);
+  for (const NetLevelSince& e : NET_LEVEL_HISTORY)
+  {
+    if (console == e.console)
+      return VersionBefore(version, published ? e.published : e.test);  // (its first line)
+  }
+  return false;
+}
 constexpr size_t MAX_NET_CONSOLES = 32;
 
 // An app as online play knows it: its caps and its consoles' levels.
@@ -900,28 +1028,58 @@ inline bool ReadNetCaps(Reader& r, NetCaps* c)
   return true;
 }
 
+// (01.99) An app's level of a console: what it says, else its version's by the history (Choose Together's of an app
+// before 01.99).
+inline int LevelOf(const std::string& console, const std::string& version, const NetCaps& c)
+{
+  if (ConsoleAfter(console, version))
+    return 0;  // ((02.00) whatever it says)
+  const int said = c.known ? c.Level(console) : 0;
+  return said > 0 ? said : LevelIn(console, version);
+}
 // Whether consoles of the app versions a and b play a room's match of that console together: the same version always;
-// else both known, and that console's level the same in both - never a Choose Together room (its players' libraries
-// are compared by their own CRC32s) nor a link cable's (its own messages, LinkGame and LinkSave).
+// else both known, and that console's level the same in both. ((01.99, the owner's rule: a newer version always joins
+// an older one's room) Choose Together's and the link cables' too - until 01.98 never with another version, though
+// their messages and cores were v00.25's: their levels say it now, NetLevel.)
 inline bool PlayTogether(const std::string& console, const std::string& a, const NetCaps& ca, const std::string& b,
                          const NetCaps& cb)
 {
   if (a == b)
     return true;
-  if (console == TOGETHER || console == GBLINK || console == GBALINK || !ca.known || !cb.known)
+  if (!ca.known || !cb.known)
     return false;
-  const int level = ca.Level(console);
-  return level > 0 && level == cb.Level(console);
+  const int level = LevelOf(console, a, ca);
+  return level > 0 && level == LevelOf(console, b, cb);
+}
+// (01.99) The same for a listed room, as this app sees it (Netplay::CanJoinVersion): its version, its console and its
+// host's level of it as the server says it (0: not said - the history's then); ours: ThisNetCaps. A room with no
+// version said (an old public list's): as ever, yes.
+inline bool CanJoinRoom(const std::string& room_version, const std::string& console, int room_level,
+                        const std::string& our_version)
+{
+  if (ConsoleAfter(console, room_version))
+    return false;  // ((02.00) a modified app's room: Netplay::CantJoinWhy says so)
+  if (room_version.empty() || room_version == our_version)
+    return true;
+  const int theirs = room_level > 0 ? room_level : LevelIn(console, room_version);
+  return theirs > 0 && theirs == NetLevel(console);
+}
+// (02.00) Whether the server makes a room of that console for that app (its Create): not one from before the console's
+// online play (ConsoleAfter); not one no version plays online (not in the history) unless the app says its level of it
+// (a newer app's console, which this server doesn't know yet). Everything an official app made before is made still:
+// v00.23's Choose Together (no level said, none in the history for it), an app that says nothing (its version's).
+inline bool CanCreateRoom(const std::string& console, const std::string& version, const NetCaps& c)
+{
+  if (ConsoleAfter(console, version))
+    return false;
+  for (const NetLevelSince& e : NET_LEVEL_HISTORY)
+  {
+    if (console == e.console)
+      return true;
+  }
+  return !c.known || c.Level(console) > 0;
 }
 
-// "00.23" before "01.06", by their numbers (one that isn't "NN.NN": never before).
-inline bool VersionBefore(const std::string& a, const std::string& b)
-{
-  int am = 0, an = 0, bm = 0, bn = 0;
-  if (std::sscanf(a.c_str(), "%d.%d", &am, &an) != 2 || std::sscanf(b.c_str(), "%d.%d", &bm, &bn) != 2)
-    return false;
-  return am != bm ? am < bm : an < bn;
-}
 
 // A Version refusal's detail for an app that says its levels (01.06 on): the room's version and console ("00.23
 // atari2600"), so that it says who updates and for what; an app before it gets the room's version alone, as ever.
@@ -942,9 +1100,13 @@ inline void ReadVersionDetail(const std::string& detail, std::string* version, s
 // not known) and caps (U8), in the rooms' order.
 constexpr uint8_t EXTRA2_VERSION = 2;
 // (01.07) And after Members' second extra: EXTRA3_VERSION, then U8 the server's ROOM_* flags (an app of 01.06 reads to
-// the second's end).
+// the second's end). ((02.15) And after AllRooms' second extra: EXTRA3_VERSION, then each room's host's player code (Str,
+// PLAYER_CODE_SIZE; "" none) in the rooms' order - an app before it reads to the second's end.)
 constexpr uint8_t EXTRA3_VERSION = 3;
 constexpr uint8_t ROOM_CHAT_STORED = 1;  // the server keeps the room's chat (RoomChatCopy) 30 days: its notice shows
+// (02.02) And after Members' third extra: EXTRA4_VERSION, then each listed member's friends code (Str, PLAYER_CODE_SIZE;
+// "" none) in the list's order - an app of 01.07 to 02.01 reads to the third's end.
+constexpr uint8_t EXTRA4_VERSION = 4;
 
 // ---- WORLD CHAT (01.07, the owner: "un chat mundial (general)") ----
 // Every console on the Online tab, through the main server: no session - the console asks for the lines since the last
@@ -1101,6 +1263,311 @@ inline bool IsEloGame(const std::string& key)
       return true;
   }
   return false;
+}
+
+// ---- (01.92, the owner: "crear un sistema de amigos, enviar solicitudes de amistad a los que voy jugando en línea y
+// poder desafiarlos o invitarlos a jugar, que diga si está online o no") The friends ----
+// A player is its code (PLAYER_CODE_SIZE letters: the server's HMAC of its chat key - the world chat's, the ranking's),
+// never an address. Its app's own thread (src/Friends.h), on its own socket, tells the main server it is on every
+// FRIEND_PING_EVERY seconds while it has friends, or appears in Connected (FRIEND_SHOW_CONNECTED: every player online
+// now, the owner's "una subpestaña de online a todos los conectados"), or the Online tab's friends' pages show
+// (FRIEND_PING_IDLE else); the server keeps that in memory only - its friends, and Connected, see it online for
+// FRIEND_ONLINE_SECONDS after -, and sends a player's news at once to the address of its last ping (FriendPush: a
+// request, an answer, an invitation to a room).
+//   FriendPing(FRIENDS_VERSION, U32 nonce, the chat key (WORLD_KEY_SIZE), U32 the push token (random, this run's: a
+//              push carries it back), U8 FRIEND_* flags, Str nickname, U8 FriendActivity, Str console (MAX_CONSOLE),
+//              Str game's title (MAX_TOP_TITLE; "" none or hidden)), padded to FRIEND_PING_SIZE ->
+//              FriendPong(U32 nonce, Str our code, U8 friends, U8 of them online, U8 requests for us, U8 invitations
+//              for us, U32 news: one more each time our lists change - a request, an answer, a friend gone).
+//   FriendList(cookie, nonce, the chat key, U8 FriendListKind, U8 page; (01.99) U8 FRIEND_LIST_* flags - an app before
+//              it says none) -> FriendListAnswer(U32 nonce, U8 kind, U8 page, U8 pages, U8 count, each WriteFriendEntry)
+//              - FRIENDS_PER_PAGE at most a page. (01.99) Connected asked with FRIEND_LIST_OLDER: the answer's kind
+//              with FRIEND_KIND_OLDER (a server before it: without - nothing of it), each entry with its app's version,
+//              and after the entries U16 how many more players are online with versions without the friends
+//              (FRIEND_OLDER_UNKNOWN: not counted - a server without the statistics).
+//   FriendAct(cookie, nonce, the chat key, U8 FriendAction, Str the other's code; Invite: Str the room's code
+//              (CODE_LENGTH), Str console, Str game's title; InviteAnswer: U32 the invitation's number, U8 1 yes / 0 no) ->
+//              FriendActAnswer(U32 nonce, U8 the action, U8 FriendResult, Str the other's code).
+//   FriendPush(U32 the push token, U8 FriendPushKind, Str the other's code, Str nickname, Str country ("" not shown);
+//              Invite: U32 its number, Str the room's code, Str console, Str game's title, U16 seconds left; Answered:
+//              U8 1 accepted / 0 declined).
+// A request goes to a code the server knows (a player seen on it with an app of 01.92 or later); the other's request
+// to us already there: both friends at once. Friends: FRIENDS_MOST each; a request waits FRIEND_REQUEST_DAYS days, one
+// declined isn't sent again for FRIEND_DECLINED_DAYS. "Played recently": each match's other players (the main
+// server's rooms), FRIEND_RECENT_DAYS days, FRIEND_RECENT_MOST each. An invitation to a room lasts FRIEND_INVITE_SECONDS
+// and goes to a friend online that shows it (FRIEND_SHOW_STATUS) or to anyone in Connected (FRIEND_SHOW_CONNECTED:
+// nickname and what it plays only - no country -, FRIEND_CONNECTED_MOST at most, those in a room first).
+constexpr uint8_t FRIENDS_VERSION = 1;
+constexpr size_t FRIEND_PING_SIZE = 128;
+constexpr double FRIEND_PING_EVERY = 30.0, FRIEND_PING_IDLE = 300.0, FRIEND_ONLINE_SECONDS = 75.0;
+constexpr int FRIENDS_MOST = 100, FRIEND_REQUESTS_MOST = 30, FRIEND_RECENT_MOST = 30, FRIENDS_PER_PAGE = 10;
+constexpr int FRIEND_CONNECTED_MOST = 100;
+constexpr int FRIEND_REQUEST_DAYS = 30, FRIEND_DECLINED_DAYS = 7, FRIEND_RECENT_DAYS = 30;
+constexpr double FRIEND_INVITE_SECONDS = 300.0;
+constexpr uint8_t FRIEND_SHOW_STATUS = 1;  // (FriendPing's flags) our friends see us online, and what we play
+constexpr uint8_t FRIEND_NO_COUNTRY = 2;   // our country not shown (Show My Country: No)
+constexpr uint8_t FRIEND_SHOW_CONNECTED = 4;  // we appear in Connected (every player online now)
+// (02.02, the owner's 24-11 list: "en amigos que pueda iniciar un chat directo con él", "un buscador de usuarios para agregar a amigos", "que en la misma sala haya una opción para agregar de amigo a los que están") A message to a friend: FriendAct Message (Str its text, MAX_FRIEND_MESSAGE letters) - to a
+// friend online whose app takes them (FRIEND_TAKES_MESSAGES: 02.02 on), at once (FriendPush Message: Str the text after
+// the country); the server keeps none of it, and an app keeps them only while it runs. The search: FriendList Search,
+// after its flags Str what is looked for (FRIEND_SEARCH_MIN letters at least) - the players whose nickname has it among
+// those who show themselves (online in Connected, or in the players' ranking), FRIEND_SEARCH_MOST at most, one page; each
+// entry: U8 online, U8 FriendActivity, Str console, Str game, U8 relation.
+constexpr uint8_t FRIEND_TAKES_MESSAGES = 8;  // (FriendPing's flags) our app shows a friend's messages
+constexpr size_t MAX_FRIEND_MESSAGE = 100;
+constexpr size_t FRIEND_SEARCH_MIN = 3;
+constexpr int FRIEND_SEARCH_MOST = 10;
+// (01.99, the owner's 01.98: "en la pestaña en línea conectados se supone que debería mostrar a los jugadores
+// conectados. Pero no veo a ninguno siendo que hay salas abiertas") The players of a version without the friends (v00.25
+// and before) never ping: Connected asked with FRIEND_LIST_OLDER says them too - the hosts of the rooms (their nickname
+// and game: the rooms' list shows them already), after the others, as FRIEND_RELATION_OLDER entries without a code
+// (neither an invitation nor a request reaches them) with their version -, and how many more are online (the anonymous
+// statistics' heartbeats of those versions).
+constexpr uint8_t FRIEND_LIST_OLDER = 1;       // (FriendList's flags)
+constexpr uint8_t FRIEND_RELATION_OLDER = 4;   // (a Connected entry's relation) a version without the friends
+constexpr uint16_t FRIEND_OLDER_UNKNOWN = 0xFFFF;
+constexpr uint8_t FRIEND_KIND_OLDER = 0x80;    // (FriendListAnswer's kind byte) the versions and the count are in it
+// Whether an EmuSuNi version has the friends: the test builds from 01.92 on, the published ones after 00.25 (the last
+// without them); a version not readable ("?") as without.
+inline bool HasFriends(const std::string& version)
+{
+  int major = 0, minor = 0;
+  if (std::sscanf(version.c_str(), "%d.%d", &major, &minor) != 2)
+    return false;
+  return major == 0 ? minor >= 26 : major > 1 || minor >= 92;
+}
+// ((02.15, Gabriel via the owner: «poder cambiar el nombre y usar el mismo que otro usuario») A nickname is the first
+// player code's that uses it - compared by NickKey: without its case, accents, spaces or signs - until NICK_KEEP_DAYS
+// after that code last used it; each code keeps one (a new one lets the one before go), and "Player" (no name chosen) is
+// everyone's. The main server shows another code with it as NickMarked(nick, three letters of its own code) - in the
+// rooms, the chats, Connected, the rankings - and tells it after FriendPong's fields: PONG_NICK, U8 NICK_TAKEN (or 0),
+// Str the nickname it shows (MAX_NICK) - an app before it reads no further. An app without a code (before 01.92: 00.25's)
+// with a kept nickname is shown NickMarked(nick, "2"). Without the statistics' store the server keeps none.
+constexpr uint8_t PONG_NICK = 1;
+constexpr uint8_t NICK_TAKEN = 1;
+constexpr int NICK_KEEP_DAYS = 60;
+inline std::string NickKey(const std::string& nick)
+{
+  // Latin-1's letters (U+00C0 to U+00FF, "\xC3" + 0x80..0xBF) without their accents; "" a sign (x, /).
+  static const char* const LATIN[64] = {
+      "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e", "i", "i", "i", "i", "d", "n", "o", "o", "o", "o",
+      "o", "", "o", "u", "u", "u", "u", "y", "th", "ss", "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e",
+      "i", "i", "i", "i", "d", "n", "o", "o", "o", "o", "o", "", "o", "u", "u", "u", "u", "y", "th", "y"};
+  std::string key;
+  for (size_t i = 0; i < nick.size();)
+  {
+    const unsigned char c = static_cast<unsigned char>(nick[i]);
+    if (c < 0x80)
+    {
+      if (std::isalnum(c))
+        key += static_cast<char>(std::tolower(c));
+      i++;
+      continue;
+    }
+    const size_t length = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (c == 0xC3 && i + 1 < nick.size())
+      key += LATIN[static_cast<unsigned char>(nick[i + 1]) & 0x3F];
+    else if (c != 0xC2 && length > 1)
+      key += nick.substr(i, length);  // (another script's letter as it is; Latin-1's signs, "\xC2..", left out)
+    i += length;
+  }
+  return key;
+}
+// A nickname with a mark after it ("Gabriel·QXK"): cut to fit NICK_LETTERS letters and MAX_NICK bytes with it.
+inline std::string NickMarked(const std::string& nick, const std::string& mark)
+{
+  const size_t mark_bytes = 2 + mark.size(), letters_left = NICK_LETTERS > mark.size() + 1 ? NICK_LETTERS - 1 - mark.size() : 0;
+  std::string cut;
+  size_t letters = 0;
+  for (size_t i = 0; i < nick.size() && letters < letters_left;)
+  {
+    const unsigned char c = static_cast<unsigned char>(nick[i]);
+    const size_t length = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (cut.size() + length + mark_bytes > MAX_NICK)
+      break;
+    cut += nick.substr(i, length);
+    i += length;
+    letters++;
+  }
+  while (!cut.empty() && cut.back() == ' ')
+    cut.pop_back();
+  return cut + "\xC2\xB7" + mark;
+}
+enum class FriendActivity : uint8_t
+{
+  Menu = 0,
+  Room = 1,     // in a room (its menu)
+  Playing = 2,  // a game alone
+  Online = 3,   // a match online
+  Watching = 4,
+};
+enum class FriendListKind : uint8_t
+{
+  Friends = 0,
+  Incoming = 1,  // requests for us
+  Outgoing = 2,  // ours, waiting
+  Recent = 3,    // played with recently
+  Invites = 4,   // invitations for us
+  Connected = 5,  // every player online now that appears there (not us)
+  Search = 6,     // (02.02) the players found by their nickname
+};
+enum class FriendAction : uint8_t
+{
+  Request = 1,
+  Accept = 2,
+  Decline = 3,
+  Remove = 4,
+  Cancel = 5,  // our request
+  Invite = 6,
+  InviteAnswer = 7,
+  Message = 8,  // (02.02) to a friend online
+};
+enum class FriendResult : uint8_t
+{
+  Done = 0,
+  Unknown = 1,     // no player with that code (or not a request / invitation now)
+  TooMany = 2,     // FRIENDS_MOST, FRIEND_REQUESTS_MOST, or too many at once
+  NotFriends = 3,  // (an invitation: only to a friend)
+  Already = 4,     // friends already / the request sent already
+  Offline = 5,     // (an invitation: the friend isn't online, or doesn't show it)
+  Declined = 6,    // (a request: declined lately)
+  Self = 7,
+};
+enum class FriendPushKind : uint8_t
+{
+  Request = 1,   // a request for us
+  Accepted = 2,  // ours accepted
+  Invite = 3,    // an invitation to a room
+  Answered = 4,  // our invitation answered
+  Removed = 5,   // a friend no more
+  Message = 6,   // (02.02) a friend's message
+};
+// A list's entry: Str code, Str nickname, Str country, then by kind - Friends: U8 online, U8 FriendActivity, Str console,
+// Str game, U32 seconds since its last ping (online: 0); Incoming / Outgoing: U32 seconds since; Recent: U32 seconds
+// since, Str console, Str game, U8 relation (0 none, 1 friends, 2 our request, 3 theirs); Invites: U32 its number, Str
+// the room's code, Str console, Str game, U16 seconds left; Connected: U8 FriendActivity, Str console, Str game, U8
+// relation (its country "": never shown there; (01.99) FRIEND_RELATION_OLDER: a version without the friends), then
+// (asked with FRIEND_LIST_OLDER) Str its app's version ("": one with the friends).
+struct FriendEntry
+{
+  std::string code, nick, country;
+  bool online = false;
+  uint8_t activity = 0, relation = 0;
+  std::string console, game, room;
+  uint32_t seconds = 0, id = 0;
+  uint16_t left = 0;
+  std::string version;  // (01.99, Connected with FRIEND_LIST_OLDER) a version without the friends' ("" one with them)
+};
+inline void WriteFriendEntry(Writer& w, FriendListKind kind, const FriendEntry& e, bool with_version = false)
+{
+  w.Str(e.code, PLAYER_CODE_SIZE);
+  w.Str(e.nick, MAX_NICK);
+  w.Str(e.country, COUNTRY_SIZE);
+  switch (kind)
+  {
+  case FriendListKind::Friends:
+    w.U8(e.online ? 1 : 0);
+    w.U8(e.activity);
+    w.Str(e.console, MAX_CONSOLE);
+    w.Str(e.game, MAX_TOP_TITLE);
+    w.U32(e.seconds);
+    break;
+  case FriendListKind::Incoming:
+  case FriendListKind::Outgoing:
+    w.U32(e.seconds);
+    break;
+  case FriendListKind::Recent:
+    w.U32(e.seconds);
+    w.Str(e.console, MAX_CONSOLE);
+    w.Str(e.game, MAX_TOP_TITLE);
+    w.U8(e.relation);
+    break;
+  case FriendListKind::Invites:
+    w.U32(e.id);
+    w.Str(e.room, CODE_LENGTH);
+    w.Str(e.console, MAX_CONSOLE);
+    w.Str(e.game, MAX_TOP_TITLE);
+    w.U16(e.left);
+    break;
+  case FriendListKind::Connected:
+    w.U8(e.activity);
+    w.Str(e.console, MAX_CONSOLE);
+    w.Str(e.game, MAX_TOP_TITLE);
+    w.U8(e.relation);
+    if (with_version)
+      w.Str(e.version, MAX_APP_VERSION);
+    break;
+  case FriendListKind::Search:  // (02.02)
+    w.U8(e.online ? 1 : 0);
+    w.U8(e.activity);
+    w.Str(e.console, MAX_CONSOLE);
+    w.Str(e.game, MAX_TOP_TITLE);
+    w.U8(e.relation);
+    break;
+  }
+}
+inline FriendEntry ReadFriendEntry(Reader& r, FriendListKind kind, bool with_version = false)
+{
+  FriendEntry e;
+  e.code = r.Str(PLAYER_CODE_SIZE);
+  e.nick = CleanNick(r.Str(MAX_NICK));
+  e.country = CleanCountry(r.Str(COUNTRY_SIZE));
+  switch (kind)
+  {
+  case FriendListKind::Friends:
+    e.online = r.U8() != 0;
+    e.activity = r.U8();
+    e.console = r.Str(MAX_CONSOLE);
+    e.game = CleanText(r.Str(MAX_TOP_TITLE), MAX_TOP_TITLE, "");
+    e.seconds = r.U32();
+    break;
+  case FriendListKind::Incoming:
+  case FriendListKind::Outgoing:
+    e.seconds = r.U32();
+    break;
+  case FriendListKind::Recent:
+    e.seconds = r.U32();
+    e.console = r.Str(MAX_CONSOLE);
+    e.game = CleanText(r.Str(MAX_TOP_TITLE), MAX_TOP_TITLE, "");
+    e.relation = r.U8();
+    break;
+  case FriendListKind::Invites:
+    e.id = r.U32();
+    e.room = r.Str(CODE_LENGTH);
+    e.console = r.Str(MAX_CONSOLE);
+    e.game = CleanText(r.Str(MAX_TOP_TITLE), MAX_TOP_TITLE, "");
+    e.left = r.U16();
+    break;
+  case FriendListKind::Connected:
+    e.online = true;
+    e.activity = r.U8();
+    e.console = r.Str(MAX_CONSOLE);
+    e.game = CleanText(r.Str(MAX_TOP_TITLE), MAX_TOP_TITLE, "");
+    e.relation = r.U8();
+    if (with_version)
+      e.version = CleanText(r.Str(MAX_APP_VERSION), MAX_APP_VERSION, "");
+    break;
+  case FriendListKind::Search:  // (02.02)
+    e.online = r.U8() != 0;
+    e.activity = r.U8();
+    e.console = r.Str(MAX_CONSOLE);
+    e.game = CleanText(r.Str(MAX_TOP_TITLE), MAX_TOP_TITLE, "");
+    e.relation = r.U8();
+    break;
+  }
+  return e;
+}
+// A code as the server makes them (PLAYER_CODE_SIZE letters of CODE_ALPHABET).
+inline bool IsPlayerCode(const std::string& code)
+{
+  if (code.size() != PLAYER_CODE_SIZE)
+    return false;
+  for (const char c : code)
+  {
+    if (!std::strchr(CODE_ALPHABET, c))
+      return false;
+  }
+  return true;
 }
 
 // AllRooms' rooms: their flags, then the code when it is public. (01.05) Watchable, and its spectators' count in the

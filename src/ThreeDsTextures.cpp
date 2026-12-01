@@ -33,6 +33,9 @@
 extern "C" int32_t emusuni_tex_direct_available(off_t start, off_t end, size_t align, off_t* phys, size_t* size)
     __asm__("sceKernelAvailableDirectMemorySize");
 extern "C" size_t emusuni_tex_direct_size(void) __asm__("sceKernelGetDirectMemorySize");
+// (Issue 112) The free space as port/ps4_diskfree.c reads it: the PS4 libc's statvfs returns 0 without filling its
+// structure, so a check with it read whatever the stack held - "Not enough free space" with 100 GB free.
+extern "C" int emusuni_disk_space_known(const char* path, int64_t* out);
 #endif
 
 namespace ThreeDsTextures
@@ -153,10 +156,16 @@ bool IsFolder(const std::string& path)
 
 int64_t FreeBytes(const std::string& folder)
 {
+#ifdef __ORBIS__
+  // (Issue 112) -1 when it can't be read: the install goes on (a full drive then fails at a write, said).
+  int64_t free = -1;
+  return emusuni_disk_space_known(folder.c_str(), &free) != 0 ? free : -1;
+#else
   struct statvfs info;
   if (statvfs(folder.c_str(), &info) != 0)
     return -1;
   return static_cast<int64_t>(info.f_bavail) * static_cast<int64_t>(info.f_frsize ? info.f_frsize : info.f_bsize);
+#endif
 }
 
 pthread_t StartThread(void* (*main)(void*), bool* made)
@@ -508,9 +517,16 @@ void* InstallMain(void*)
   const std::string parent = fs::path(to).parent_path().string();
   MakeDirs(parent);
   const int64_t free = FreeBytes(parent);
-  if (free >= 0 && static_cast<uint64_t>(free) < bytes + SPARE_BYTES)
+  const uint64_t room_needed = bytes + SPARE_BYTES;
+  if (free < 0)
+    LogF("3ds textures: %s: its free space can't be read: the copy goes on (%s needed)", parent.c_str(),
+         SizeText(room_needed).c_str());
+  if (free >= 0 && static_cast<uint64_t>(free) < room_needed)
   {
-    Finish(NO_ROOM, SizeText(static_cast<uint64_t>(free)) + " free, " + SizeText(bytes + SPARE_BYTES) + " needed");
+    LogF("3ds textures: %s: not enough free space: %s free, %s needed", parent.c_str(),
+         SizeText(static_cast<uint64_t>(free)).c_str(), SizeText(room_needed).c_str());
+    // (Issue 112) Its numbers on the screen too, in the menu's own words (the menu translates each line).
+    Finish(NO_ROOM, "Free space: " + SizeText(static_cast<uint64_t>(free)) + "\nIt takes: " + SizeText(room_needed));
     return nullptr;
   }
   // Into a folder of its own first: the installed one is replaced only by a whole copy.

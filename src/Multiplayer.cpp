@@ -301,6 +301,26 @@ bool Ps1MultitapDisc(const std::string& code)
   return code.size() >= 4 && std::strstr(PS1_MULTITAP_DISCS, (" " + code + " ").c_str()) != nullptr;
 }
 
+// ((02.04, the owner: "¿por qué no me dejó jugar de 4 online en la ps1 el smackdown?") The Multitap discs that look
+// for it in port 1 only: with it in port 2 they leave players out. Players 1 to 4 on its pads A to D (SwanStation's
+// ports 0 to 3, as before), player 5 on port 2's pad. Each game's codes are its DuckStation database entries' (every
+// region); where each one's port comes from:
+//   - WWF SmackDown! 2 - Know Your Role (USA SLUS-01234, Europe SLES-03251, Japan's Exciting Pro Wres 2 SLPS-03122):
+//     tried on the PC (02.04), the USA disc - in port 2 its Tag's "1P-2P vs 3P-4P" rows dim; in port 1 they are
+//     chosen and the four pads move their cursors.
+//   - ((02.05) the owner's pendrive's Multitap games) Crash Bash (Europe SCES-02834, USA SCUS-94570, Japan's Crash
+//     Bandicoot Carnival SCPS-10140 and SCPS-45511): tried on the PC, the Europe disc - in port 2 Battle Mode offers 1
+//     player only (2 too dim: the Multitap in port 2 cost it player 2 since 00.23); in port 1 it offers 1 to 4, and
+//     pads 2 to 4 move their cursors and choose their characters. (RetroPie's forum said the same of it and of CTR.)
+// (Twisted Metal III and 4 read it in port 2 - RetroPie's forum -: Auto's port 2, as for every other disc.)
+const char* const PS1_MULTITAP_PORT1_DISCS =
+    " SLUS-01234 SLES-03251 SLPS-03122 SCES-02834 SCUS-94570 SCPS-10140 SCPS-45511 ";
+
+bool Ps1MultitapPort1Disc(const std::string& code)
+{
+  return code.size() >= 4 && std::strstr(PS1_MULTITAP_PORT1_DISCS, (" " + code + " ").c_str()) != nullptr;
+}
+
 // A name's "(...)" or "[...]" tag says this ("(Japan)", "(J)", "(USA, Japan)").
 bool HasTag(const std::string& name, const char* const* tags, size_t count)
 {
@@ -510,7 +530,7 @@ bool HasAdapter(SystemId system)
          system == SystemId::SATURN;
 }
 
-Decision Decide(const std::string& setting, const Game& game)
+Decision Decide(const std::string& setting, const Game& game, const std::string& ps1_port)
 {
   const bool on = setting == "on", off = setting == "off";
   const std::string mode = on ? "On: " : "Auto: ";  // (On with a game the lists know: their adapter for it)
@@ -570,6 +590,14 @@ Decision Decide(const std::string& setting, const Game& game)
   case SystemId::PS1:
     if (off)
       return none;
+    // ((02.05, the owner: "Multitap: Automático / Puerto 1 / Puerto 2") Multitap Port chosen: plugged in there, the
+    // lists or not - for a game that doesn't see players 3 and 4 where Auto puts it.)
+    if (ps1_port == "port1")
+      return {Adapter::Ps1MultitapPort1, "Multitap Port: Port 1"};
+    if (ps1_port == "port2")
+      return {Adapter::Ps1Multitap, "Multitap Port: Port 2"};
+    if (Ps1MultitapPort1Disc(game.disc_code))  // ((02.04) On too: where the game reads it)
+      return {Adapter::Ps1MultitapPort1, mode + "a Multitap disc that reads it in port 1 (" + game.disc_code + ")"};
     if (on)
       return {Adapter::Ps1Multitap, "On"};
     if (Ps1MultitapDisc(game.disc_code))
@@ -583,6 +611,19 @@ Decision Decide(const std::string& setting, const Game& game)
   default:
     return {Adapter::None, "no adapter for this console"};
   }
+}
+
+bool Ps1AdapterForMode(const std::string& mode, Adapter* adapter)
+{
+  if (mode == "Port1Only")
+    *adapter = Adapter::Ps1MultitapPort1;
+  else if (mode == "Port2Only")
+    *adapter = Adapter::Ps1Multitap;
+  else if (mode == "Disabled")
+    *adapter = Adapter::None;
+  else
+    return false;
+  return true;
 }
 
 const char* Name(Adapter adapter)
@@ -605,6 +646,8 @@ const char* Name(Adapter adapter)
     return "EA 4 Way Play";
   case Adapter::Ps1Multitap:
     return "Multitap";
+  case Adapter::Ps1MultitapPort1:
+    return "Multitap in port 1";
   case Adapter::SaturnTap:
     return "6 Player Adaptor";
   }
@@ -618,6 +661,7 @@ int MaxPlayers(Adapter adapter)
   case Adapter::SnesMultitap:
   case Adapter::TeamPlayer:  // (and port 2's pad)
   case Adapter::Ps1Multitap:
+  case Adapter::Ps1MultitapPort1:  // (port 2's pad the fifth)
     return 5;
   case Adapter::Cartridge:
   case Adapter::FourScore:
@@ -677,11 +721,15 @@ std::vector<std::pair<unsigned, unsigned>> PortDevices(const Game& game, Adapter
     }
     break;
   case SystemId::PS1:
-    // The Multitap in port 2: SwanStation's ports 1 to 4 are its pads A to D (DualShocks, as ports 0 and 1).
-    if (adapter == Adapter::Ps1Multitap || before == Adapter::Ps1Multitap)
+    // The Multitap in port 2: SwanStation's ports 1 to 4 are its pads A to D (DualShocks, as ports 0 and 1). ((02.04) In
+    // port 1: its ports 0 to 3 are its pads A to D, port 4 port 2's pad - the same five.)
     {
-      for (unsigned port = 2; port <= 4; port++)
-        calls.emplace_back(port, adapter == Adapter::Ps1Multitap ? PS1_DUALSHOCK : DEVICE_NONE);
+      const bool tap = adapter == Adapter::Ps1Multitap || adapter == Adapter::Ps1MultitapPort1;
+      if (tap || before == Adapter::Ps1Multitap || before == Adapter::Ps1MultitapPort1)
+      {
+        for (unsigned port = 2; port <= 4; port++)
+          calls.emplace_back(port, tap ? PS1_DUALSHOCK : DEVICE_NONE);
+      }
     }
     break;
   default:
@@ -694,8 +742,9 @@ void AddVariables(SystemId system, Adapter adapter, std::map<std::string, std::s
 {
   if (system == SystemId::PS1)
   {
-    const bool tap = adapter == Adapter::Ps1Multitap;
-    (*variables)["swanstation_ControllerPorts_MultitapMode"] = tap ? "Port2Only" : "Disabled";
+    const bool tap = adapter == Adapter::Ps1Multitap || adapter == Adapter::Ps1MultitapPort1;
+    (*variables)["swanstation_ControllerPorts_MultitapMode"] =
+        adapter == Adapter::Ps1MultitapPort1 ? "Port1Only" : tap ? "Port2Only" : "Disabled";
     // Players 2 to 5's DualShocks as player 1's (PS1 Controller: analog or not; the left stick as the D-Pad in digital
     // mode): with the Multitap only, so that two players play as before 00.23.
     for (int n = 2; tap && n <= 5; n++)

@@ -105,6 +105,9 @@ DECLARE_CORE(vita3k)
 #ifdef EMUSUNI_MUGEN
 DECLARE_CORE(mugen)
 #endif
+#ifdef EMUSUNI_GAMECUBE
+DECLARE_CORE(dolphin)
+#endif
 
 namespace Cores
 {
@@ -166,5 +169,8 @@ const CoreApi VITA3K = CORE_TABLE(vita3k, "Vita3K");
 #endif
 #ifdef EMUSUNI_MUGEN
 const CoreApi IKEMEN = CORE_TABLE(mugen, "Ikemen GO");
+#endif
+#ifdef EMUSUNI_GAMECUBE
+const CoreApi DOLPHIN = CORE_TABLE(dolphin, "Dolphin");
 #endif
 }  // namespace Cores

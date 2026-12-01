@@ -529,7 +529,7 @@ void OnWorldSay(Reader& r, const sockaddr_in& from, size_t size, AddressState& s
   player.minute.Take(now, WORLD_MINUTE / 60.0, WORLD_MINUTE);
   state.world_every.Take(now, 1.0 / WORLD_EVERY, 1.0);
   state.world_minute.Take(now, WORLD_MINUTE / 60.0, WORLD_MINUTE);
-  line.nick = nick;
+  line.nick = ShownNick(line.code, nick);  // ((02.15) another's kept nickname: marked)
   NetCaps shows;
   shows.caps = CAP_COUNTRY;  // (an app of the world chat has "Show My Country")
   line.country = ShownCountry(from, flags, shows);

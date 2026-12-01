@@ -68,6 +68,14 @@ inline int ColdMiB(const std::string& console)
   if (console == "mugen")
     return 8;
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  // The GameCube (with-gamecube; not measured on the PS4 yet): Dolphin's threads at the default size - the CPU thread,
+  // the DVD thread, the shader compilers (up to 4), the memory card's and the play time's - about eight, each 2 MiB +
+  // 16 KiB and kept for the next game, and a margin. Its JIT's code (~64 MiB) is system flexible memory and the
+  // GameCube's RAM direct memory (scripts/build-gamecube-core.sh): not counted here.
+  if (console == "gamecube")
+    return 20;
+#endif
   // The PC Engine (00.82: Beetle PCE Fast): no threads of its own: the others' 3.
   if (console == "pce")
     return 3;

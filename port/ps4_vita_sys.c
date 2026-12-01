@@ -1152,9 +1152,11 @@ static const struct
      * its fast memory to those faults, as only the first of a session did. A profile of Mortal Kombat on the PC, a
      * first game: 42% of its threads' time in memory accesses through calls.) */
     [EMUSUNI_VITA_KEEPFASTMEM] = {"keepfastmem", "a protected page's fault doesn't cost the instruction its fast memory", 1},
-    /* (OFF in the first set that has them, 01.65: written and compiled, not yet measured one against the other.) */
-    [EMUSUNI_VITA_NATIVELIB] = {"nativelib", "the library's long routines done by the PS4 itself", 0},
-    [EMUSUNI_VITA_FASTCALLS] = {"fastcalls", "the simplest system calls answered inside the recompiler", 0},
+    /* (OFF from 01.65, when they came, until the console had run them; ON since 00.26, as the 16 speed switches
+     * below whose default is 1 for the same reason: the owner's console ran each one by its file from its version to
+     * 00.25 with no crash or broken picture of its own. Each one's file vita-<name>-off turns it off.) */
+    [EMUSUNI_VITA_NATIVELIB] = {"nativelib", "the library's long routines done by the PS4 itself", 1},
+    [EMUSUNI_VITA_FASTCALLS] = {"fastcalls", "the simplest system calls answered inside the recompiler", 1},
     [EMUSUNI_VITA_CPUOPT] = {"cpuopt", "the recompiler's optimizations and fast memory", 1},
     [EMUSUNI_VITA_NGSDEFER] = {"ngsdefer", "a keyed-off voice's callback runs at the next sound update, not inside the key-off", 1},
     [EMUSUNI_VITA_OFFLINE] = {"offline", "the game is told the console has no network (it has none here)", 0},
@@ -1172,42 +1174,48 @@ static const struct
     /* (OFF here: switches_look() turns it ON for the one game that needs it, God of War Collection.) */
     [EMUSUNI_VITA_CORETURNS] = {"coreturns", "the threads a game ties to one of the Vita's cores run one at a time", 0},
     [EMUSUNI_VITA_MONITOR64] = {"monitor64", "the 64-bit exclusive stores through the monitor with fast atomics too", 1},
-    [EMUSUNI_VITA_LWFAST] = {"lwfast", "lightweight mutexes answered inside the recompiler", 0},
+    [EMUSUNI_VITA_LWFAST] = {"lwfast", "lightweight mutexes answered inside the recompiler", 1},
     [EMUSUNI_VITA_QUEUELIMITS] = {"queuelimits", "the queue of images as long as the game asks for", 1},
     [EMUSUNI_VITA_NEGP2] = {"negp2", "shader instructions on not p2 keep their condition", 1},
     [EMUSUNI_VITA_LOOPCAP] = {"loopcap", "a shader's loop ends after 4096 turns", 1},
     [EMUSUNI_VITA_INTCLAMP] = {"intclamp", "numbers held in range before they are made small integers", 1},
-    [EMUSUNI_VITA_FASTGXM] = {"fastgxm", "the graphics library's setters answered inside the recompiler", 0},
-    [EMUSUNI_VITA_NGSRESAMPLE] = {"ngsresample", "the sound's voices through the port's own resampler", 0},
+    [EMUSUNI_VITA_FASTGXM] = {"fastgxm", "the graphics library's setters answered inside the recompiler", 1},
+    [EMUSUNI_VITA_NGSRESAMPLE] = {"ngsresample", "the sound's voices through the port's own resampler", 1},
     [EMUSUNI_VITA_RES2X] = {"res2x", "the picture made at twice the PS Vita's size", 0},
     /* (ON: on the bench LittleBigPlanet gets past its "Connecting..." screen with it, the one game of the six that
      * binds a socket; nothing is bound - local/herramientas/prueba-vita/nonettest checks the socket has no port.) */
     [EMUSUNI_VITA_NETBIND] = {"netbind", "a socket's bind answered done, nothing bound", 1},
-    [EMUSUNI_VITA_FASTIDS] = {"fastids", "a thread's id and TLS address answered from the thread's own", 0},
+    [EMUSUNI_VITA_FASTIDS] = {"fastids", "a thread's id and TLS address answered from the thread's own", 1},
     /* (OFF: none of the bench's six games opens a message dialog, so the answering has not been seen at work.) */
     [EMUSUNI_VITA_MSGAUTO] = {"msgauto", "the system's message dialog answers itself", 0},
     [EMUSUNI_VITA_SURFACEPICK] = {"surfacepick", "a texture on painted surfaces that share memory: the one laid out as it", 1},
     [EMUSUNI_VITA_GXMFAST] = {"gxmfast", "the GPU library's getters and uniform setter answered inside the recompiler", 0},
     [EMUSUNI_VITA_RAWHALVES] = {"rawhalves", "64 bits of raw output on a surface of four half floats written as they are", 1},
     [EMUSUNI_VITA_MOVPCLR] = {"movpclr", "MOV PC, LR (the end of every import stub) ends its block as a return", 0},
-    [EMUSUNI_VITA_NZCVWORD] = {"nzcvword", "the guest's N, Z (and C) flags written as the whole flags word", 0},
-    [EMUSUNI_VITA_VFP64] = {"vfp64", "a double register loaded or stored with one 64-bit access", 0},
-    [EMUSUNI_VITA_GAMEFN] = {"gamefn", "a game's hot function done natively (Uncharted's tree search)", 0},
-    [EMUSUNI_VITA_GXMRING] = {"gxmring", "the GPU library's commands from a ring of the emulator's own, own arenas", 0},
+    [EMUSUNI_VITA_NZCVWORD] = {"nzcvword", "the guest's N, Z (and C) flags written as the whole flags word", 1},
+    [EMUSUNI_VITA_VFP64] = {"vfp64", "a double register loaded or stored with one 64-bit access", 1},
+    [EMUSUNI_VITA_GAMEFN] = {"gamefn", "a game's hot function done natively (Uncharted's tree search)", 1},
+    [EMUSUNI_VITA_GXMRING] = {"gxmring", "the GPU library's commands from a ring of the emulator's own, own arenas", 1},
     [EMUSUNI_VITA_GXMRINGCOUNT] = {"gxmringcount", "the GPU library's commands counted: game's ring or new", 0},
-    [EMUSUNI_VITA_GXMPACKET] = {"gxmpacket", "a draw's commands to the renderer as one packet, its highest index found there", 0},
+    [EMUSUNI_VITA_GXMPACKET] = {"gxmpacket", "a draw's commands to the renderer as one packet, its highest index found there", 1},
     [EMUSUNI_VITA_STUBCALL] = {"stubcall", "an import stub made into one direct call of its function when translated", 0},
     [EMUSUNI_VITA_CALLSTATS] = {"callstats", "the time of the calls made so measured on one call in 16", 0},
     [EMUSUNI_VITA_IOLOCK] = {"iolock", "the open files' tables behind a lock while they change (threads opening files at once)", 1},
     [EMUSUNI_VITA_UNIFORMCOPY] = {"uniformcopy", "a draw's default uniform buffer copied as it is asked for (GXM's ring reuses it)", 0},
     [EMUSUNI_VITA_STUBGXM] = {"stubgxm", "with stubcall, 97 more GPU setters and getters answered inside", 0},
-    [EMUSUNI_VITA_SIXCORES] = {"sixcores", "the core's threads on the PS4's cores 0-5, never the seventh (the system's too)", 0},
-    [EMUSUNI_VITA_TEXBATCH] = {"texbatch", "a hashed texture looked at once a command list, not at each bind", 0},
+    [EMUSUNI_VITA_SIXCORES] = {"sixcores", "the core's threads on the PS4's cores 0-5, never the seventh (the system's too)", 1},
+    [EMUSUNI_VITA_TEXBATCH] = {"texbatch", "a hashed texture looked at once a command list, not at each bind", 1},
     [EMUSUNI_VITA_VERTEXRANGE] = {"vertexrange", "a draw's vertices copied from its lowest index, not from vertex 0", 0},
-    [EMUSUNI_VITA_TEXVIEWPORT] = {"texviewport", "texture viewports: a part of a painted surface sampled in place, not copied", 0},
-    [EMUSUNI_VITA_SUBMITTHREAD] = {"submitthread", "the core's submissions to the GPU made on a thread of their own, in order", 0},
-    [EMUSUNI_VITA_PRESENTNOWAIT] = {"presentnowait", "a picture's copy for the frontend not waited for on the CPU", 0},
+    [EMUSUNI_VITA_TEXVIEWPORT] = {"texviewport", "texture viewports: a part of a painted surface sampled in place, not copied", 1},
+    [EMUSUNI_VITA_SUBMITTHREAD] = {"submitthread", "the core's submissions to the GPU made on a thread of their own, in order", 1},
+    [EMUSUNI_VITA_PRESENTNOWAIT] = {"presentnowait", "a picture's copy for the frontend not waited for on the CPU", 1},
     [EMUSUNI_VITA_SURFACEWATCH] = {"surfacewatch", "a surface made again replaces its own memory watch, not piles another (fix)", 1},
+    [EMUSUNI_VITA_RELAYFAST] = {"relayfast", "a draw with a stream laid out anew copied from its lowest vertex, vertex by vertex (fix)", 1},
+    [EMUSUNI_VITA_TYPEDALIGN] = {"typedalign", "a typed vertex load at an offset its alignment doesn't divide: its stream laid out anew (fix)", 1},
+    [EMUSUNI_VITA_SKINMAX] = {"skinmax", "a skinned shader's bone palette (a uniform named Joint) taken for 256 bones (fix)", 1},
+    [EMUSUNI_VITA_RINGWAIT] = {"ringwait", "a ring of copied draw data never written over what an earlier submission has yet to draw (test)", 0},
+    [EMUSUNI_VITA_SAEXACT] = {"saexact", "a shader's uniform blocks preloaded with exactly their floats, none past their end (fix)", 1},
+    [EMUSUNI_VITA_SAFEMEM] = {"safemem", "a safe memory read before it was ever written: zeros, as a fresh PS Vita's (fix)", 1},
 };
 /* (The game being loaded: emusuni_vita_game().) */
 static char s_game_title[16];
@@ -1241,6 +1249,14 @@ static void switches_look(void)
     /* (01.81) MotorStorm RC gets ahead of the renderer with the longer queue: ps4_vita_sys.h, queuelimits. */
     if (i == EMUSUNI_VITA_QUEUELIMITS && strcmp(s_game_title, "PCSC00014") == 0)
       usual = 0;
+    /* (01.99) Gravity Rush copied ~100 MB of vertices a picture from vertex 0: ps4_vita_sys.h, vertexrange. */
+    if (i == EMUSUNI_VITA_VERTEXRANGE && s_game_title[0] != '\0')
+    {
+      char key[24];
+      snprintf(key, sizeof(key), " %s ", s_game_title);
+      if (strstr(" PCSA00011 PCSF00024 PCSC00002 PCSD00003 PCSD00035 PCSA00032 PCSD00002 PCSC90001 PCSF00067 ", key) != NULL)
+        usual = 1;
+    }
     int on = usual;
 #if defined(__ORBIS__)
     snprintf(path, sizeof(path), "/data/EmuSuNi/vita-%s-on", SWITCHES[i].name);

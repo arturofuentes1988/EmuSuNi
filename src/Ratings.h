@@ -55,6 +55,9 @@ struct Rating
   uint32_t genres = 0;
   uint8_t players = 0;
   bool coop = false, adult = false;
+  // ((02.10) Game Pictures, src/GamePictures.h) The game's LaunchBox id (0: none) - its logo, banner, cartridge or
+  // disc are looked for by it in ImagesPath's list.
+  uint32_t id = 0;
 };
 
 // Where the ratings come from (Information says it).
@@ -77,9 +80,20 @@ Copy ReadCopy(const std::string& data_dir);
 // No copy yet, one older than 60 days, one made for fewer consoles (00.80: before the Sega CD and the 32X; a copy made
 // for more - 00.80's to 00.82's - is kept in 00.83), or (01.18) one without the genres and players.
 bool CopyOld(const Copy& copy);
+// ((02.10) Game Pictures, src/GamePictures.h) Beside the copy, from the same pass over Metadata.xml (its GameImage lines,
+// after the games): data_dir/cache/ratings/launchbox-images.tsv, the copy's games' Clear Logo, Banner, Arcade - Marquee,
+// Cart - Front and Disc pictures - "id<TAB>L|B|M|C|D<TAB>U|E|J or nothing (the region: North America, Europe,
+// Japan, any other)<TAB>file name" (on images.launchbox-app.com), the first of each kind and region, in LaunchBox's order
+// (by id). A copy made before 02.10 has none: Game Pictures asks for the download again.
+std::string ImagesPath(const std::string& data_dir);
+// ((02.10) «Diapositivas y descripción») The pictures' list also has each game's screenshots: S (Screenshot - Gameplay,
+// the first 4) and T (Screenshot - Game Title, the first); ((02.12) the Wheel theme's) X (Box - 3D: a list made before
+// says so in its first line, GamePictures::LaunchBoxHas3D). Beside it, launchbox-overviews.tsv: the copy's games' Overview
+// (LaunchBox's description, in English), "id<TAB>text" by id, its line breaks written "\n" and its backslashes "\\".
+std::string OverviewsPath(const std::string& data_dir);
 // LaunchBox's Metadata.zip (its Metadata.xml, read as it is unpacked, a line at a time) into the copy at `path`: the
 // rated games of the app's consoles' platforms. False with *error (for the log) when the zip can't be read or holds
-// no such game. `cancel` stops it; while `pause` is set it waits.
+// no such game. `cancel` stops it; while `pause` is set it waits. ((02.10) The pictures' list too, beside it.)
 bool Extract(const std::string& zip, const std::string& path, std::string* error, int* games,
              const std::atomic<bool>* cancel = nullptr, const std::atomic<bool>* pause = nullptr);
 

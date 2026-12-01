@@ -14,6 +14,78 @@ version 00.23.
 
 **Public release v00.25 (2026-11-22)** gathers the test builds 01.24 to 01.93 (the section below), packaged as version 00.25.
 
+**Public release v00.26 (2026-12-01)** gathers the test builds 01.94 to 02.15 (the section below), packaged as version 00.26.
+
+## 00.26 (public release, 2026-12-01)
+
+The first public release since 00.25: **the test builds 01.94 to 02.15** (01.94 to 01.97: friends and Connected, the
+Downloads tab, every console's loading screen, PS1 and PSP texture packs, the Vita's speed switches on, the GameCube;
+01.98 to 02.00: Gravity Rush, FIFA 15, menu backgrounds, a newer version in an older one's room, the GameCube's PAL
+speed, shaders and discs; 02.02 to 02.06: Showcase, Collection, turbo, huge libraries, music per console, friends'
+chats, the PS1's Multitap Port, Donations; 02.08 to 02.11: icons, the player's own music, MotorStorm RC, Game Pictures,
+slideshow and description, the logo's entrance, inverted sticks, #112; 02.12 to 02.15: the Wheel theme, game videos,
+Ring the Host, unique nicknames). Built with `with-saturn`, `with-gblink`, `with-openbor`, `with-vita-nokeys` and
+`with-gamecube`, without `with-online-testers` (the testers' online tests stay off). No online level of a console
+v00.25 plays online changed: v00.26 plays with v00.25 wherever v00.25 played online, and now joins v00.25's Choose
+Together and link cable rooms too (01.99); a v00.25 still refuses those two kinds of v00.26 room.
+
+- **Nintendo GameCube (experimental), new** (01.96 to 02.00; libretro/dolphin at e0f0bfe, Dolphin 2609, with pieces
+  of DolphinPS4; scripts/build-gamecube-core.sh). Disc images in `Roms/gamecube` or `Roms/Dolphin` (`.rvz`, `.iso`,
+  `.gcm`, `.gcz`, `.ciso`, `.wia`, `.tgc`, homebrew `.dol`; not in a `.zip`), Wii discs left out; no BIOS (HLE boot,
+  Dolphin's free Sys files zipped in the package: 47 MB less); no Wii key inside. 2x by default; PAL games at 50 Hz
+  (they ran 20 % fast) and asynchronous shaders (01.99); the core stopped in any state at the game's end (01.97); a
+  game on two discs is one game ("(Disc N)" side by side or an `.m3u`), In-game menu -> Disc, a state keeps its disc
+  (02.00).
+- **Menu styles and Appearance** (02.02 to 02.15; new src/MenuShowcase.h, src/MenuWheel.h, src/MenuIntro.h):
+  Settings -> Appearance in pages; Frontend Look's **Showcase** (3D boxes, the game's panel, Home), **Collection** (a
+  shelf of spines, L2 / R2 a letter) and **Wheel** (a curved wheel of logos, the game's video, slideshow or cover, its
+  3D box, the player's own pictures from `EmuSuNi-Apariencia/rueda`, Save the Template to USB); Home's Cross continues
+  from the last state, Square plays from the start. Menu Backgrounds per console, Home and Favorites; ten EmuSuNi
+  backgrounds; Choose a Picture from a USB drive or the PS4; Background Effect (waves, aurora, network, retro grid,
+  circuit); Icons per Console; Letters, Sound Pack, Import From USB; the Logo Entrance Circles Joining (02.10).
+- **Music** (02.04 to 02.11; src/MenuMusic.h, new src/MenuMusicCodecs.cpp): Menu Music, an original song for each
+  console (27 Opus files), after the logo; Music per Console; My Music Folder (Ogg Vorbis and MP3, in order or
+  shuffled); menu sounds in WAV, OGG or MP3; hold R2: R1 next, L1 previous, Square pause; Song Name on Screen.
+- **Game Pictures** (02.10 to 02.12; new src/GamePictures.h, .cpp, src/GameVideos.h, .cpp): Box, Logo, Banner,
+  Cartridge or Disc, for every console or each one, from libretro's Named_Logos and LaunchBox, downloaded in the
+  background with their progress; Import Game Pictures reads EmuMovies' packs (pictures and the Wheel's videos, played
+  by the PS4's AvPlayer); Find Cover and Cover From a File with Picture Type; Game Slideshow and Game Description
+  (LaunchBox's overview, translated on the PS4 by MyMemory; Triangle -> Full Description).
+- **Friends** (01.95 to 02.06; new src/Friends.h, .cpp, server/emusuni-netd-friends.h): a friend request to a player
+  played with, from the room or by code; invite or challenge; **Connected** (the players online now); messages to a
+  friend online (the server keeps none); Search Players; the Friends page's Chats, Friends, Recent and Requests, the
+  last 200 messages with each friend kept on the PS4.
+- **Online** (01.99 to 02.15; src/Netplay.cpp, src/NetplayProtocol.h, server/): a room refused only by its console's
+  NetLevel, with the reason in words (scripts/netlevels.txt, preflight check 6; 01.99); a running match goes on when a
+  guest leaves, when all have 00.26 (02.02); each player's number in the latency bar, the players' names for a
+  spectator (02.04); **Ring the Host**, console to console, once every 25 s, 5 times a room (02.15); unique nicknames,
+  each one its first player code's for 60 days, another's shown "Name·QXK", and a friend mark (02.15).
+- **Downloads tab** (01.95 to 02.07): a download manager for the entries of the player's own web or of an
+  `enlaces.txt` on a USB drive, into each console's folder; a queue, pause, the background with a notice. No link,
+  address or key inside. On by default (Settings -> Consoles and Games -> Downloads Tab).
+- **PS Vita** (01.94 to 02.10; scripts/build-vita-core.sh, port/ps4_vita_sys.c, .h): its speed switches on by default
+  (0026b, each with its `vita-<name>-off`); a second Vita game after another no longer crashes (0026a); Astro Aqua
+  Kitty past its title (0026c); Gravity Rush's colours and stretched polygons (0026d, 0026e); FIFA 15's spiked players
+  (0026f: skin palettes of 256 bones); MotorStorm RC's stripes (0027a) and its speed (0028a).
+- **3DS** (01.94 to 02.10; scripts/3ds-jit-patches.py, scripts/build-3ds-core.sh): Super Mario 3D Land started again
+  in a session no longer crashes (01.94); a game ended early no longer leaves its process alive (01.97); the loading screen counts the
+  texture pack and the mods, and an odd `pack.json` no longer stops the game (02.02); "Not enough free space" with space
+  free (port/ps4_diskfree.c for textures and CIA files; #112, 02.10).
+- **PS1 and PSP texture packs** (01.95, 01.99; new src/Ps1Textures.h, src/PspTextures.h, src/GameTextures.h): Texture
+  Pack per game, the PS1's `vram-write-*.png` (DuckStation's) and the PSP's PPSSPP packs; Triangle -> Updates, DLC and
+  Mods -> Install Textures from `Roms/<ps1|psp>/textures/<file or disc code>` on a USB drive.
+- **Controls** (02.02 to 02.10; src/Controls.cpp): **Turbo** per button, 5 to 30 presses a second, per console or
+  game; each stick's up/down and left/right inverted, the N64's Swap the Sticks (02.04); the PlayStation's Multitap
+  Port per game (Auto / Port 1 / Port 2; 02.05).
+- **Library** (01.94 to 02.06): every console's loading screen (OpenBOR with its per cent); a progress bar for
+  installs (02.02); huge libraries (20 000 games: the list's cache written in 1 MiB pieces, 114 s -> about 1 s; 02.02);
+  Square reads the current console alone (02.04); each console's Files row (02.02); Import Cheats takes FinalBurn Neo's
+  `.ini`, the Arcade's cheats kept on the USB drive in portable mode and new ones in at once (02.04); Settings ->
+  Donations (02.06).
+- **Other**: the heap's overflow given back when a game ends (port/ps4_runtime.cpp; 01.97); the N64's FIFA 99 always
+  Accurate (02.04); bezels for the PS Vita and the GameCube (02.04). THIRD_PARTY_NOTICES.md: Dolphin, stb_vorbis,
+  minimp3, EmuSuNi's backgrounds and music, the logo entrance's sound.
+
 ## 00.25 (public release, 2026-11-22)
 
 The first public release since 00.24: **the test builds 01.24 to 01.93** (01.24: Room Settings during a match, the 3DS

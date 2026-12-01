@@ -509,6 +509,96 @@ void GetReader(rc_hash_cdreader* reader)
   reader->open_track_iterator = OpenTrackIterator;
 }
 
+std::string Ps1DiscCode(const std::string& game_path)
+{
+  const std::string path = HashPath(game_path);
+  const std::string extension = Extension(path);
+  if (extension == "pbp" || extension == "ecm" || extension == "m3u" || extension == "exe" || extension == "psexe")
+    return {};  // (not a disc image this reader reads: the core's code, once it loaded, as before)
+  rc_hash_iterator_t iterator;
+  rc_hash_initialize_iterator(&iterator, path.c_str(), nullptr, 0);
+  GetReader(&iterator.callbacks.cdreader);
+  rc_hash_cdreader_t& reader = iterator.callbacks.cdreader;
+  void* track = reader.open_track_iterator(path.c_str(), 1, &iterator);
+  std::string code;
+  if (track)
+  {
+    // As rc_hash finds a file (rc_cd_find_file_sector): the volume descriptor 16 sectors into track 1, the root
+    // directory where its record says; SYSTEM.CNF among the root's records.
+    std::vector<uint8_t> sector(2048);
+    auto read = [&](uint32_t at) { return reader.read_sector(track, at, sector.data(), 2048) == 2048; };
+    auto le32 = [&](size_t at) {
+      return static_cast<uint32_t>(sector[at]) | static_cast<uint32_t>(sector[at + 1]) << 8 |
+             static_cast<uint32_t>(sector[at + 2]) << 16 | static_cast<uint32_t>(sector[at + 3]) << 24;
+    };
+    uint32_t cnf_at = 0, cnf_size = 0;
+    if (read(reader.first_track_sector(track) + 16) && std::memcmp(sector.data() + 1, "CD001", 5) == 0)
+    {
+      const uint32_t root_at = le32(156 + 2), root_size = std::min<uint32_t>(le32(156 + 10), 8 * 2048);
+      for (uint32_t done = 0; cnf_size == 0 && done < root_size && read(root_at + done / 2048); done += 2048)
+      {
+        for (size_t at = 0; at + 33 < 2048 && sector[at] != 0; at += sector[at])
+        {
+          const size_t length = sector[at + 32];
+          std::string name(reinterpret_cast<const char*>(sector.data() + at + 33),
+                           std::min(length, 2048 - at - 33));
+          name = name.substr(0, name.find(';'));
+          if (Lower(name) == "system.cnf")
+          {
+            cnf_at = le32(at + 2);
+            cnf_size = std::min<uint32_t>(le32(at + 10), 2048);
+            break;
+          }
+        }
+      }
+    }
+    // SwanStation's own reading of it (src/core/system.cpp, GetExecutableNameForImage and GetGameCodeForImage): the
+    // BOOT line's value without spaces, after its last '\' (or ':'), up to its ';' - "cdrom:\SLUS_012.34;1" -
+    // then the dot out, '_' as '-', in capitals: "SLUS-01234".
+    if (cnf_size > 0 && read(cnf_at))
+    {
+      std::string key, value;
+      bool in_value = false, found = false;
+      for (uint32_t i = 0; i <= cnf_size && !found; i++)
+      {
+        const char ch = i < cnf_size ? static_cast<char>(sector[i]) : '\n';
+        if (ch == '\r' || ch == '\n' || ch == '\0')
+        {
+          found = !key.empty() && Lower(key) == "boot";
+          if (!found)
+            key.clear(), value.clear();
+          in_value = false;
+          if (ch == '\0')
+            break;
+        }
+        else if (ch == ' ' || (ch >= 0x09 && ch <= 0x0D))
+          continue;
+        else if (ch == '=' && !in_value)
+          in_value = true;
+        else
+          (in_value ? value : key).push_back(ch);
+      }
+      if (found)
+      {
+        size_t cut = value.rfind('\\');
+        if (cut == std::string::npos)
+          cut = value.rfind(':');
+        if (cut != std::string::npos)
+          value.erase(0, cut + 1);
+        value = value.substr(0, value.find(';'));
+        for (const char ch : value)
+        {
+          if (ch != '.')
+            code.push_back(ch == '_' ? '-' : static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+        }
+      }
+    }
+    reader.close_track(track);
+  }
+  rc_hash_destroy_iterator(&iterator);
+  return code;
+}
+
 std::string HashPath(const std::string& path)
 {
   const std::string extension = Extension(path);

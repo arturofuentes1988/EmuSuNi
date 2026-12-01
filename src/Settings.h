@@ -56,9 +56,14 @@ constexpr uint32_t FOR_PCE = 1u << static_cast<int>(SystemId::PCE);
 constexpr uint32_t FOR_A2600 = 1u << static_cast<int>(SystemId::A2600);
 constexpr uint32_t FOR_A7800 = 1u << static_cast<int>(SystemId::A7800);
 constexpr uint32_t FOR_JAGUAR = 1u << static_cast<int>(SystemId::JAGUAR);
-constexpr uint32_t FOR_OPENBOR = 1u << static_cast<int>(SystemId::OPENBOR);  // ((01.82) its Bezel)
+#ifdef EMUSUNI_OPENBOR
+constexpr uint32_t FOR_OPENBOR = 1u << static_cast<int>(SystemId::OPENBOR);  // ((01.82) its Bezel; with-openbor)
+#endif
 #ifdef EMUSUNI_VITA
 constexpr uint32_t FOR_VITA = 1u << static_cast<int>(SystemId::VITA);  // ((01.72) with-vita)
+#endif
+#ifdef EMUSUNI_GAMECUBE
+constexpr uint32_t FOR_GAMECUBE = 1u << static_cast<int>(SystemId::GAMECUBE);  // ((02.04) its Bezel; with-gamecube)
 #endif
 static_assert(SYSTEM_COUNT <= 32, "the consoles' masks are 32-bit");
 // Atari's consoles (00.90): the 2600, the 7800 and the Jaguar.

@@ -357,6 +357,9 @@ std::string CorePart(SystemId system, const std::string& library_version)
 #ifdef EMUSUNI_MUGEN
   case SystemId::MUGEN: break;  // (with-mugen: no achievements, ConsoleId 0)
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  case SystemId::GAMECUBE: break;  // (with-gamecube: no achievements yet, ConsoleId 0)
+#endif
   }
   if (!name)
     return {};
@@ -4112,11 +4115,18 @@ void LibraryRun(const std::vector<LibraryFile>& files, unsigned serial, bool for
       unchanged++;
       continue;
     }
-    struct stat st;
-    if (stat(file.path.c_str(), &st) != 0)
-      continue;
-    const uint64_t size = static_cast<uint64_t>(st.st_size);
-    const int64_t mtime = static_cast<int64_t>(st.st_mtime);
+    // ((02.02, Biblioteca grande) The file's size and date from the library's read when the menu gave them (it looked
+    // at every file already): this look at the drive was Gabriel's 20 844 games' 167 s; else the drive is asked.)
+    uint64_t size = file.size;
+    int64_t mtime = file.time;
+    if (mtime == 0)
+    {
+      struct stat st;
+      if (stat(file.path.c_str(), &st) != 0)
+        continue;
+      size = static_cast<uint64_t>(st.st_size);
+      mtime = static_cast<int64_t>(st.st_mtime);
+    }
     {
       std::lock_guard lock(s_mutex);
       const auto it = s_lib_hashes.find(file.path);
@@ -4802,6 +4812,10 @@ uint32_t ConsoleId(SystemId system)
 #ifdef EMUSUNI_MUGEN
   // (with-mugen) RetroAchievements has no MUGEN: its games are never identified nor hashed.
   case SystemId::MUGEN: return 0;
+#endif
+#ifdef EMUSUNI_GAMECUBE
+  // (with-gamecube) Not yet: RetroAchievements has the GameCube (console 16), but its discs' hash is for later.
+  case SystemId::GAMECUBE: return 0;
 #endif
   }
   return 0;

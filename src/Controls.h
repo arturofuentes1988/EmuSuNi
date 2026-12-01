@@ -93,8 +93,16 @@ struct StickSetting
 {
   const char* key;    // controls.ini key
   const char* label;  // its row
-  int fallback, low, high, step;  // percent
+  int fallback, low, high, step;  // percent (0..1: Off / On)
+  bool n64_only = false;  // (02.04) the N64's sticks only (its rows on the N64's Controls pages)
+  // ((02.10) the consoles whose games read sticks only - AnalogConsole -: their Controls pages' rows)
+  bool analog_only = false;
 };
+// ((02.10) Does a console's Controls page show the setting? The N64's only, or the consoles whose games read sticks: the
+// N64, the PlayStation, the PSP, the Dreamcast, the Saturn, the DS (its stylus), the 3DS, the GameCube, the PS Vita,
+// the Arcade, the NAOMI, the Atomiswave.)
+bool AnalogConsole(SystemId system);
+bool StickShown(const StickSetting& setting, SystemId system);
 const std::vector<StickSetting>& StickSettings();
 int GetStick(const StickSetting& setting, const std::string& game_key, SystemId system);
 void SetStick(const StickSetting& setting, int value, const std::string& game_key, SystemId system);
@@ -102,11 +110,35 @@ int StepStick(const StickSetting& setting, int value, int direction);
 std::string StickText(const StickSetting& setting, int value);  // "100%", "Off" (a dead zone of 0)
 std::string StickHelp(size_t index);  // its row's help (English, for PS4Lang::T)
 
+// (02.02, the owner: «en controles que salga un check box para los botones que no son cruceta ni stick, para dejarlo
+// como turbo o no») Turbo: a console button marked so is pressed again and again while its DualShock 4 control is held
+// - a shooting game's fire held instead of tapped quickly -, for every game of the console or for one game as the
+// other rows (the same controls.ini sections, the same Apply To: <key>_turbo=on), at its Turbo Speed (turbo_rate,
+// presses a second: 5, 6, 10, 15 - the default - or 30; at 60 passes a second 15 is down 2 passes, up 2). The D-pad,
+// the sticks, the macros and the rows that aren't one of the console's buttons (Fast Forward, Tap the Screen, Gun
+// Reload, the NES's and the Game Boy's own Turbo A and B) have none (CanTurbo). In a game PadButtons makes it, before
+// online play sends the buttons (src/Emulator.cpp): every console of a match sees the same presses.
+// RetroAchievements' hardcore allows it (its rules: "Turbo is allowed").
+bool CanTurbo(const Binding& binding);
+bool GetTurbo(const Binding& binding, const std::string& game_key, SystemId system);
+void SetTurbo(const Binding& binding, bool on, const std::string& game_key, SystemId system);
+int GetTurboRate(const std::string& game_key, SystemId system);
+void SetTurboRate(int rate, const std::string& game_key, SystemId system);
+int StepTurboRate(int rate, int direction);  // the next speed (Right: faster), round
+std::string TurboRateText(int rate);         // "15 presses a second" (English, for PS4Lang::T)
+
 // While a game runs: the console's buttons (libretro RETRO_DEVICE_ID_JOYPAD_* bits) for a pad.
 struct Layout
 {
   int sensitivity[2] = {100, 100};  // (01.27) the left and the right stick's, percent
   int dead_zone = 0;                // (01.27) percent
+  // (02.04, the owner) The N64's sticks (src/Emulator.cpp): the DS4's left and right swapped. Off everywhere else.
+  bool swap_sticks = false;
+  // ((02.10, the owner: «invertir ... por stick izquierdo y derecho») The DS4's sticks turned over, [0] the left one, [1]
+  // the right one, each [0] left/right and [1] up/down - before anything reads them (TuneSticks): the core's analog
+  // values, the D-pad's Left Stick, the stylus, the PS Vita's pointer; before the N64's Swap the Sticks too. The
+  // consoles whose games read sticks only (AnalogConsole).
+  bool invert[2][2] = {};
   uint32_t button_mask[16] = {};  // per libretro joypad id: the DS4 button bits that press it
   bool dpad = true, left_stick = true;
   uint32_t fast_forward = 0;
@@ -117,10 +149,19 @@ struct Layout
     uint32_t trigger = 0, presses = 0;  // DS4 button bits: held, the presses instead (PadButtons)
   };
   Macro macros[3];
+  uint32_t turbo_mask[16] = {};  // (02.02) per libretro joypad id: those of its DS4 button bits held in turbo
+  int turbo_frames = 2;          // (02.02) a turbo press: down this many passes, then up as many
 };
 Layout LayoutFor(const std::string& game_key, SystemId system);
-uint16_t PadButtons(const Layout& layout, const OrbisPadData& data);
-// (01.27) The pad's sticks as the layout's sensitivity and dead zone make them (nothing changed at 100% and Off).
+// pass: the game's passes so far, for turbo (TurboDown: its buttons down then).
+uint16_t PadButtons(const Layout& layout, const OrbisPadData& data, uint32_t pass = 0);
+inline bool TurboDown(const Layout& layout, uint32_t pass)
+{
+  const uint32_t frames = layout.turbo_frames > 0 ? static_cast<uint32_t>(layout.turbo_frames) : 1u;
+  return (pass / frames) % 2 == 0;
+}
+// (01.27) The pad's sticks as the layout's sensitivity and dead zone make them (nothing changed at 100% and Off);
+// ((02.10) then each one's inverts.)
 void TuneSticks(const Layout& layout, OrbisPadData* data);
 void TuneStick(uint8_t* x, uint8_t* y, int sensitivity, int dead_zone);
 

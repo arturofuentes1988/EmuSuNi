@@ -49,9 +49,10 @@ Result Download(const std::vector<Library::Game>& games, const std::string& cove
                 const std::atomic<bool>& pause, const std::atomic<bool>& cancel, bool closest = false);
 
 // ---- One game's cover, chosen by hand (Triangle on a game -> Find Cover) ----
-// A console's picture names: box art, or title screens (the list kept in covers/, else the
-// server's). Empty when it can't be read (*error says why).
-std::vector<std::string> PictureNames(SystemId system, bool title_screens, const std::string& covers_dir,
+// A console's picture names: box art (kind 0), title screens (1), ((02.01) the Showcase style's) screenshots (2) or
+// ((02.10) Game Pictures') logos (3) - the list kept in covers/, else the server's. Empty when it can't be read (*error
+// says why).
+std::vector<std::string> PictureNames(SystemId system, int kind, const std::string& covers_dir,
                                       const std::string& ca_file, std::string* error);
 // The names most like a text, best first: its words, then close spellings.
 std::vector<std::string> Search(const std::vector<std::string>& names, const std::string& text, size_t max);
@@ -73,6 +74,6 @@ const std::string* Match(const Prepared& list, const Library::Game& game, std::s
 // ratings, src/Ratings.cpp, keep one name of each).
 std::string NameKey(const std::string& name);
 // One picture into a PNG file, made smaller to max_w x max_h when it is bigger.
-bool DownloadPicture(SystemId system, bool title_screen, const std::string& name, const std::string& path,
+bool DownloadPicture(SystemId system, int kind, const std::string& name, const std::string& path,
                      uint32_t max_w, uint32_t max_h, const std::string& ca_file, std::string* error);
 }  // namespace CoverDownload

@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <b>Twenty-four classic consoles and arcade boards, and OpenBOR's games, in one app for jailbroken PS4 consoles.</b><br>
+  <b>Twenty-five classic consoles and arcade boards, and OpenBOR's games, in one app for jailbroken PS4 consoles.</b><br>
   Super Nintendo · NES · Nintendo 64 · Game Boy · Game Boy Color · Game Boy Advance · PlayStation ·
   Nintendo DS · Nintendo 3DS · PSP · Dreamcast · NAOMI · Atomiswave · SG-1000 · Master System ·
-  Game Gear · Genesis · Saturn · PC Engine · Atari 2600 · Atari 7800 · Atari Jaguar · PS Vita · Arcade · OpenBOR
+  Game Gear · Genesis · Saturn · PC Engine · Atari 2600 · Atari 7800 · Atari Jaguar · PS Vita · GameCube · Arcade · OpenBOR
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://github.com/arturofuentes1988/EmuSuNi/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/arturofuentes1988/EmuSuNi?label=download&style=for-the-badge&color=7b4dff"></a>
   <img alt="PS4 with GoldHEN" src="https://img.shields.io/badge/PS4-GoldHEN-003791?style=for-the-badge&logo=playstation&logoColor=white">
-  <img alt="24 consoles" src="https://img.shields.io/badge/consoles-24-e5484d?style=for-the-badge">
+  <img alt="25 consoles" src="https://img.shields.io/badge/consoles-25-e5484d?style=for-the-badge">
   <a href="LICENSE"><img alt="License GPL-2.0+" src="https://img.shields.io/badge/license-GPL--2.0%2B-3db46d?style=for-the-badge"></a>
 </p>
 
@@ -36,7 +36,7 @@
 2. **Add your games**: copy them to `Roms/<console>` on the USB drive or to `/data/EmuSuNi/Roms/<console>`
    on the PS4 (by FTP). The app makes the folders itself: `snes`, `nes`, `n64`, `gb`, `gbc`, `gba`, `ps1`,
    `nds`, `3ds`, `psp`, `dc`, `naomi`, `atomiswave`, `sg1000`, `sms`, `gg`, `md` (Genesis), `saturn`,
-   `pce` (PC Engine), `atari2600`, `atari7800`, `atarijaguar`, `psvita`, `arcade` and `openbor` (OpenBOR's `.pak` games).
+   `pce` (PC Engine), `atari2600`, `atari7800`, `atarijaguar`, `psvita`, `gamecube`, `arcade` and `openbor` (OpenBOR's `.pak` games).
    Arcade, NAOMI and Atomiswave games stay in their `.zip` ([formats](#the-consoles)).
 3. **BIOS**: only the Arcade's Neo Geo games (`neogeo.zip`), NAOMI (`naomi.zip`, `naomi2.zip`),
    Atomiswave (`awbios.zip`) and the Saturn (a 512 KB `.bin`, such as `saturn_bios.bin`) need yours, plus
@@ -75,6 +75,7 @@
 | **Atari Jaguar** — *experimental* | Virtual Jaguar 3.11 | `.j64` `.jag` `.abs` `.cof` | Not needed |
 | **Arcade**: Neo Geo, Capcom CPS1/CPS2/CPS3, Sega, Konami, Taito... | FinalBurn Neo 1.0.0.03 | One `.zip` / `.7z` per game, not unpacked | Neo Geo: **yours**, `neogeo.zip` |
 | **PS Vita** — *experimental* | Vita3K (EmuSuNi's own port) | `.vpk`, or a `.zip` of a decrypted dump | **Yours**: firmware 3.74 and `vita-keys.txt` ([BIOS](#bios-files)) |
+| **GameCube** — *experimental* | Dolphin 2609 | `.rvz` `.iso` `.gcm` `.gcz` `.ciso` `.wia` `.m3u` | Not needed |
 | **OpenBOR**: the beat 'em ups fans make | OpenBOR v3.0 (Build 6391) and v4.0 (Build 8025) | `.pak` | Not needed |
 
 No BIOS files, firmware, keys or games are included. Only the Arcade's Neo Geo games, NAOMI, Atomiswave and the Saturn
@@ -87,35 +88,34 @@ The **Atari Jaguar** is experimental too: most of the games tried play well, a f
 slower.
 **OpenBOR** plays the free beat 'em ups its fans make, each a `.pak` file: none come with EmuSuNi, put yours in
 `Roms/openbor` ([Where the games go](#where-the-games-go)). They have no save states, cheats or covers.
-The **PS Vita** is experimental and new in v00.25: it installs your firmware 3.74 and reads your `vita-keys.txt`, both
-taken from your own Vita ([BIOS files](#bios-files)). Many games still run slowly or don't start, and it has no save
-states or cheats.
+The **PS Vita** is experimental: it installs your firmware 3.74 and reads your `vita-keys.txt`, both taken from your
+own Vita ([BIOS files](#bios-files)). Many games still run slowly or don't start, and it has no save states or cheats.
+The **GameCube** is experimental and new in v00.26: Dolphin plays GameCube discs (not Wii ones) without a BIOS; many
+games still run slowly.
 
-## What's new in v00.25
+## What's new in v00.26
 
-- **PS Vita (experimental), new**: with **your** firmware 3.74 and **your** `vita-keys.txt`, taken from your own Vita
-  ([BIOS files](#bios-files)). `.vpk` games, or `.zip`s of decrypted dumps, in `Roms/psvita`. Touch with the controller's
-  touch pad or a pointer (L3), and the **gyroscope** from the DualShock 4 (**PS Vita Motion Sensor**, in **L3 + R3 → Game
-  Settings**). Uncharted, God of War, Mortal Kombat, Street Fighter X Tekken, Rayman Legends and others are playable;
-  many still run slowly.
-- **3DS**: Super Mario 3D Land no longer hangs; Castlevania: Mirror of Fate and Luigi's Mansion 2 run smoother; a faster
-  translator. **HD textures**, **mods** (`code.ips`, `code.bps`, `romfs`...), updates and DLC each with its switch;
-  Gateway / Action Replay **cheats**; the **3DS Motion Sensor** from the DualShock 4 and **Right Stick → D-Pad**.
-- **Cheats**: the **Dreamcast** and the **Arcade** take cheats now, and **Import Cheats** (**Triangle → Cheats**) copies a
-  `.cht` of yours from the USB drive or the internal storage with the right name (on the 3DS, a CTRPF `.txt` too).
-- **Online**: an automatic **ELO ranking** of the 10 most played 1-on-1 games (the winner is read from the game); a
-  **spectator joins the match** when a place frees up; **Most Played** and **Players** over the last 30 days or since
-  ever; in **Choose Together** the host sees the guest's suggestion.
-- **Library**: **subfolders as folders**; **much better box art** (by CRC, by the cartridge's code, Spanish names in
-  English and LaunchBox) and **Cover From a File**; a keyboard with a cursor; settings in groups; the sticks'
-  sensitivity and dead zone. Arcade, NAOMI, Atomiswave and Saturn find parent sets and BIOS files in the folders above.
-- **PS5 and portable mode**: when the console can't save to `/data/EmuSuNi`, your data goes to the USB drive by itself;
-  the `system` folders are made and **Information** shows your **BIOS folder**.
-- **More**: a cleaner picture in the GPU cores, Brightness and Saturation; N64 Controller Paks for players 2-4 and an
-  experimental widescreen; the DS opens 512 MiB games (Pokémon White 2 / Black 2).
-- **If you have v00.24**, the app shows the **Important Update** notice when it opens: **Update Now** installs it.
+- **GameCube (experimental), new**: Dolphin, no BIOS needed. GameCube discs (`.rvz`, `.iso`, `.gcm`, `.gcz`, `.ciso`,
+  `.wia`) in `Roms/gamecube`; a game on two discs is one game (**L3 + R3 → Disc**). Wii games don't show, and many
+  games still run slowly.
+- **Three new themes** (**Settings → Appearance → Frontend Look**): **Showcase** (3D boxes and a Home page),
+  **Collection** (a shelf of spines) and **Wheel** (a wheel of logos with the game's video, slideshow or 3D box).
+- **Game Pictures**: box, logo, banner, cartridge or disc, from libretro and LaunchBox, or EmuMovies' packs from a USB
+  drive; a slideshow of each game and LaunchBox's description in your language.
+- **Your look**: backgrounds per console (ten of EmuSuNi's own, or your picture) with moving effects, icons per
+  console, fonts, sound packs and a new logo entrance.
+- **Music**: an original song for each console, or your own folder of `.ogg` / `.mp3`; hold **R2** and press **R1** /
+  **L1** to change the song.
+- **Online**: **friends** with requests, invitations, chats and **Connected** (who is online now); **Ring the Host**;
+  unique nicknames; the match goes on when a guest leaves. v00.26 joins v00.25's rooms, link cables and Choose
+  Together included.
+- **PS Vita**: faster, its speed options on; Gravity Rush, FIFA 15, MotorStorm RC and Astro Aqua Kitty fixed.
+- **More**: HD texture packs for the PS1 and the PSP (**Triangle → Updates, DLC and Mods**); **Turbo** and inverted
+  sticks (**Controls**); a loading screen and progress bars; huge libraries much faster; the **Downloads** tab (a
+  download manager: it brings no links); 3DS fixes (#112).
+- **If you have v00.25**, the app shows the **Important Update** notice when it opens: **Update Now** installs it.
 
-All the details: the [release notes](https://github.com/arturofuentes1988/EmuSuNi/releases/tag/v00.25) and the [changelog](CHANGELOG.md).
+All the details: the [release notes](https://github.com/arturofuentes1988/EmuSuNi/releases/latest) and the [changelog](CHANGELOG.md).
 
 ## What was new in v00.24
 
@@ -146,7 +146,7 @@ All the details: the [release notes](https://github.com/arturofuentes1988/EmuSuN
   of bezels; Midnight Club L.A. at a steady 30 FPS and fewer crashes on the PSP; Genesis games of up to 32 MiB; Saturn
   and OpenBOR fixes; a lighter DS Wi-Fi; the Telegram group's QR code in **How to Help**.
 
-All the details: the [release notes](https://github.com/arturofuentes1988/EmuSuNi/releases/tag/v00.24) and the [changelog](CHANGELOG.md).
+All the details: the [changelog](CHANGELOG.md#0024-public-release-2026-11-12).
 
 ## What was new in 00.23
 
@@ -190,7 +190,7 @@ All the details: the [release notes](https://github.com/arturofuentes1988/EmuSuN
   closes the app and Sega Rally 2 starts; PSP saves on a PS5; saving a state on the Saturn no longer closes the
   app; a 3DS game that goes wrong ends the game, not EmuSuNi.
 
-All the details: the [v00.23 release notes](https://github.com/arturofuentes1988/EmuSuNi/releases/tag/v00.23) and the [changelog](CHANGELOG.md).
+All the details: the [changelog](CHANGELOG.md#0023-public-release-2026-11-05).
 
 ## Screenshots
 
@@ -386,6 +386,8 @@ Earlier versions:
   | Atari 2600 | `.a26`, or a `.bin` of 64 KB or less |
   | Atari 7800 | `.a78` (with its header) |
   | Atari Jaguar (experimental) | `.j64` `.jag` `.abs` `.cof` |
+  | PS Vita (experimental) | `.vpk`, or a `.zip` of a decrypted dump |
+  | GameCube (experimental) | `.rvz` (recommended) `.iso` `.gcm` `.gcz` `.ciso` `.wia`, or an `.m3u` of two discs (no Wii games) |
   | Arcade | FinalBurn Neo 1.0.0.03 sets: one `.zip` / `.7z` per game, not unpacked (`mslug.zip`) |
   | OpenBOR | `.pak`, as its maker gives it (not zipped) |
 
@@ -424,7 +426,10 @@ The app makes a folder for every console by itself, on the PS4 and on the USB dr
 
 The folders: `snes`, `nes`, `n64`, `gb`, `gbc`, `gba`, `ps1`, `nds`, `3ds`, `psp`, `dc`, `naomi`,
 `atomiswave`, `sg1000`, `sms`, `gg`, `md` (Genesis), `saturn`, `pce` (PC Engine), `atari2600`, `atari7800`,
-`atarijaguar`, `psvita`, `arcade` and `openbor`.
+`atarijaguar`, `psvita`, `gamecube`, `arcade` and `openbor`.
+
+**GameCube games** go in `gamecube` (a `Dolphin` folder works too), as they are, not in a `.zip`: `.rvz` is the
+smallest. Wii games don't show.
 
 **OpenBOR's games** go in `openbor`: `Roms/openbor` on the USB drive (`/mnt/usb0/Roms/openbor` over FTP) or
 `/data/EmuSuNi/Roms/openbor` on the PS4. Copy each game's `.pak` there as it is (not zipped); the app picks the
@@ -451,14 +456,15 @@ starts the game from it instead of its zip (which stays in `Roms/arcade`). Onlin
   **Saves and States: Delete Too**.
 - Deleting or updating the app doesn't delete `/data/EmuSuNi`: your games, saves, covers and settings stay.
 
-**Games on several discs** (PlayStation, Dreamcast) become one game by themselves when:
+**Games on several discs** (PlayStation, Dreamcast, GameCube) become one game by themselves when:
 - their files sit side by side with the disc in their names: `Game (Disc 1).chd`, `Game (Disc 2).chd`
   (also `(CD2)`, `(Disk 2)`, `[Disc 2]`);
 - each disc has a folder: `Game (Disc 1)/disc.gdi`, or `Game/Disc 1/disc.gdi`;
 - or an `.m3u` file lists them.
 
 In the game, **L3 + R3 → Disc** changes the disc (Left / Right to choose, Cross to put it in). The
-next time, the game starts with the disc you played last.
+next time, the game starts with the disc you played last. A GameCube game always starts with disc 1; a save state
+keeps its disc.
 
 ## BIOS files
 
@@ -476,7 +482,7 @@ None are included. Only these need yours:
 In portable mode each `system` folder is also on the drive, in `EmuSuNi-Portable/system`; the app makes them empty and
 each console's **Information** shows the exact folder.
 
-The other consoles play without one, the PC Engine and the Atari consoles included. If you have the real ones, they
+The other consoles play without one, the PC Engine, the GameCube and the Atari consoles included. If you have the real ones, they
 are used: PlayStation (`scph5501.bin` or another, more games work), Nintendo DS (`bios7.bin`, `bios9.bin`,
 `firmware.bin`), Atari 7800 (`7800 BIOS (U).rom`) and Atari Jaguar (`jagboot.rom`, its boot animation) in
 `/data/EmuSuNi/system`, Dreamcast (`dc_boot.bin`) in `/data/EmuSuNi/system/dc`.
@@ -624,11 +630,11 @@ without waiting, and fixes itself if the other player's button arrives late.
   in-game menu, ends it and takes everyone back to the room to pick another game.
 - **Your room stays open** while you use the menus (**Circle** goes back to the menu; **Close Room** closes it), and
   also when a guest leaves or you remove one.
-- **Versions**: two EmuSuNi versions play together when that console's online play didn't change between them.
-  v00.24 plays with v00.23 on the NES, Super Nintendo, Genesis, Master System, Game Gear, SG-1000, PC Engine, Atari
-  7800 and Arcade; the Atari 2600, the link cables and Choose Together need the same version, and what is new (the
-  chat, Watch, joining a match under way, Reset Game, Back to the Room) works only when everyone has it. When an
-  update is needed, the app says who needs it.
+- **Versions**: a newer EmuSuNi joins an older one's room whenever that console's online play didn't change between
+  them; when it changed, the app says why and who needs to update. v00.26 plays with v00.25 on every console v00.25
+  played online, the link cables and Choose Together included (a v00.25 doesn't join those two kinds of room of a
+  v00.26). What is new (friends, Connected, Ring the Host, the match going on when a guest leaves) works only when
+  everyone has it.
 - **The same game file**: the rooms compare the game's contents (without its header), and each player sees the
   others' version of the game. **Check My Games** (Online Settings) tells which of your games are the standard
   version (No-Intro's; FinalBurn Neo 1.0.0.03's on the Arcade), the one most players have, with a mark under the

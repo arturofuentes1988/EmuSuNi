@@ -18,8 +18,8 @@
 //   unlock (3):  sceKernelUnlockLwMutex, sceKernelUnlockLwMutex_0, sceKernelUnlockLwMutex2 - always (never waits;
 //                a waiter it hands the mutex to is woken as the export wakes it).
 //
-// Switch: "lwfast" of the port's table (ps4_vita_sys.h; 30, OFF): the empty file /data/EmuSuNi/vita-lwfast-on (the
-// PC: EMUSUNI_VITA_LWFAST=1), read at each game's start; a line "vita: lwfast: ..." in the log says which.
+// Switch: "lwfast" of the port's table (ps4_vita_sys.h; 30, ON since 00.26): the empty file /data/EmuSuNi/vita-lwfast-off
+// turns it off, vita-lwfast-on on (the PC: EMUSUNI_VITA_LWFAST=0 or =1), read at each game's start; a line "vita: lwfast: ..." in the log says which.
 
 #include <atomic>
 #include <cstdint>
@@ -80,7 +80,7 @@ extern "C" void emusuni_vita_lw_start(const char* (*name_of)(unsigned)) {
     s_name = name_of;
     s_on = SwitchOn();
     emusuni_vita_log("vita: lwfast: the lightweight mutexes' lock, try and unlock answered inside the recompiler when "
-                     "nothing waits: %s", s_on ? "on (the file vita-lwfast-on)" : "off (the file vita-lwfast-on makes it on)");
+                     "nothing waits: %s", s_on ? "on (the file vita-lwfast-off turns it off)" : "off (the file vita-lwfast-on turns it on)");
 }
 
 extern "C" int emusuni_vita_lw_on(void) {

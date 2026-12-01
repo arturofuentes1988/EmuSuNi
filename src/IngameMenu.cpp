@@ -20,6 +20,8 @@
 #include "Controls.h"
 #include "Display.h"
 #include "GameExtras.h"  // ((01.22) a game's Updates, DLC and Mods / Patched Romset: asked of the menu after the game)
+#include "DiscCode.h"      // ((01.99) a PS1 or PSP disc's code: its texture pack's folder)
+#include "GameTextures.h"  // ((01.99) a PS1 or PSP game's texture pack: its Updates, DLC and Mods)
 #include "Image.h"
 #include "Library.h"  // ((01.89) Import Cheats: the USB drives)
 #include "Log.h"
@@ -66,7 +68,8 @@ std::string AchievementDate(int64_t when)
 // core), and the game's set as the core's driver names it (the zip's name in lower case: its file there, <set>.ini).
 std::string ArcadeCheatsDir()
 {
-  return Portable::SystemDir(GetSystem(SystemId::ARCADE).key) + "/fbneo/cheats";
+  // ((02.04) Where they are kept: the USB drive's with portable data - ArcadeCheats::KeptDir.)
+  return ArcadeCheats::KeptDir(Portable::SystemDir(GetSystem(SystemId::ARCADE).key) + "/fbneo/cheats");
 }
 std::string ArcadeSet(const std::string& game_path)
 {
@@ -319,8 +322,12 @@ void IngameMenu::BuildRows()
     const std::vector<ArcadeCheats::Cheat> cheats = ArcadeCheats::List();
     const std::string dir = ArcadeCheatsDir(), set = ArcadeSet(m_game_path);
     rows.push_back({"Find Cheats Online", "", false, false, 0, "cheatfind"});
+    rows.push_back({"Import Cheats", "", false, false, 0, "cheatimport"});  // ((02.04) a FinalBurn Neo .ini of its own)
+    // ((02.04) A new one comes back in the game: it starts again from its state (src/Emulator.cpp); online, none.)
     if (FileExists(dir + "/" + set + ".ini.new"))
-      PushWrapped(&rows, "A downloaded cheat file comes when the game starts again: Quit Game, then start it");
+      PushWrapped(&rows, Netplay::Active() ?
+                             "A downloaded cheat file comes when the game starts again: Quit Game, then start it" :
+                             "A new cheat file: back in the game, it starts again with it, where it was");
     if (!cheats.empty())
       rows.push_back({"Disable All", "", false, false, 0, "acheat:off"});
     for (size_t i = 0; i < cheats.size(); i++)
@@ -429,7 +436,8 @@ void IngameMenu::BuildRows()
       rows.push_back({"From github.com/finalburnneo/FBNeo-cheats", "", true});
       rows.push_back({m_finder.Results().front() + " saved: " + std::to_string(m_finder.CheatCount()) + " cheats", "",
                       true});
-      PushWrapped(&rows, "Its cheats come when the game starts again: Quit Game, then start it");
+      PushWrapped(&rows, Netplay::Active() ? "Its cheats come when the game starts again: Quit Game, then start it" :
+                                             "Its cheats come back in the game: it starts again with them, where it was");
     }
     else
     {
@@ -493,11 +501,24 @@ void IngameMenu::BuildRows()
                                                        Controls::Describe(value),
                       false, waiting, 0, "ctl:" + std::to_string(i)});
     }
+    // (02.02, the owner) Turbo: a mark for each of the console's buttons (not the D-pad or the sticks), and its speed;
+    // the game gets them as the menu closes.
+    rows.push_back({"Turbo", "", true});
+    for (size_t i = 0; i < bindings.size(); i++)
+    {
+      if (Controls::CanTurbo(bindings[i]))
+        rows.push_back({bindings[i].label, "", false, false, Controls::GetTurbo(bindings[i], edit, m_system) ? 1 : -1,
+                        "ctlturbo:" + std::to_string(i)});
+    }
+    rows.push_back({"Turbo Speed", Controls::TurboRateText(Controls::GetTurboRate(edit, m_system)), false, false, 0,
+                    "ctlturborate"});
     // (01.27) The sticks' sensitivity and dead zone (src/Controls.h: StickSetting), with the buttons' Apply To.
     rows.push_back({"Sticks", "", true});
     const auto& sticks = Controls::StickSettings();
     for (size_t i = 0; i < sticks.size(); i++)
     {
+      if (!Controls::StickShown(sticks[i], m_system))
+        continue;  // ((02.10) the N64's swap there only, the inverts where games read sticks - as the menu's page)
       rows.push_back({sticks[i].label, Controls::StickText(sticks[i], Controls::GetStick(sticks[i], edit, m_system)),
                       false, false, 0, "ctlstick:" + std::to_string(i)});
     }
@@ -536,7 +557,9 @@ void IngameMenu::BuildRows()
         if (!header)
           rows.push_back({category, "", true});
         header = true;
-        const std::string value = Settings::Get(setting.key, m_game_id);
+        // ((01.99) A PS1 or PSP game's Texture Pack: as it starts with it, its own choice first.)
+        const std::string own = GameTextures::PageValue(setting.key, m_game_id);
+        const std::string value = own.empty() ? Settings::Get(setting.key, m_game_id) : own;
         // ((01.57) the N64 Resolution changes as the menu closes - the game starts again from where it was -,
         // not at the next start: no amber note, unless online)
         rows.push_back({setting.label, Settings::LabelOf(setting, value), false,
@@ -591,11 +614,15 @@ void IngameMenu::ImportRows(std::vector<Row>* rows)
       const bool top = parent.empty() || std::find(places.begin(), places.end(), dir) != places.end();
       rows->push_back({"..", "", false, false, 0, top ? "chtdir:" : "chtdir:" + parent});
       const bool txt = m_system == SystemId::THREEDS;  // ((01.89) Azahar's own files too)
-      const Cheats::Folder folder = Cheats::ReadFolder(dir, txt);
+      const bool ini = m_system == SystemId::ARCADE;    // ((02.04) FinalBurn Neo's .ini only)
+      const Cheats::Folder folder = Cheats::ReadFolder(dir, txt, ini);
       if (!folder.error.empty())
         rows->push_back({"(this folder can't be opened: " + folder.error + ")", "", true});
       else if (folder.folders.empty() && folder.files.empty())
-        rows->push_back({txt ? "No .cht or .txt files or folders here" : "No .cht files or folders here", "", true});
+        rows->push_back({ini ? "No .ini files or folders here" :
+                         txt ? "No .cht or .txt files or folders here" :
+                               "No .cht files or folders here",
+                         "", true});
       for (const std::string& name : folder.folders)
       {
         Row row{name + "/", "", false, false, 0, "chtdir:" + dir + "/" + name};
@@ -663,7 +690,10 @@ void IngameMenu::ImportActivate(const std::string& key)
   const std::string file = replace ? m_import_file : key.substr(8);
   // ((01.89) The Dreamcast's addresses, the 3DS's Gateway codes; (01.90) an Azahar .txt made the list, all off.)
   int codes = 0;
-  const Cheats::Import result = Cheats::ImportFile(file, m_cheats.Path(), Cheats::KindFor(m_system, file), replace, &codes);
+  // ((02.04) The Arcade's: as <set>.ini.new beside the game's file in its cheats folder - in place as it starts.)
+  const std::string to = m_system == SystemId::ARCADE ? ArcadeCheatsDir() + "/" + ArcadeSet(m_game_path) + ".ini" :
+                                                        m_cheats.Path();
+  const Cheats::Import result = Cheats::ImportFile(file, to, Cheats::KindFor(m_system, file), replace, &codes);
   if (result == Cheats::Import::Exists)
   {
     m_import_file = file;
@@ -677,9 +707,13 @@ void IngameMenu::ImportActivate(const std::string& key)
     return;
   }
 
-  // (Then Cheats, with the new ones: turned on there, told to the core as the menu closes - TakeCheatsChanged.)
-  m_cheats.Load(m_data_dir, m_game_id, m_system == SystemId::DC);
-  m_cheats_changed = true;
+  // (Then Cheats, with the new ones: turned on there, told to the core as the menu closes - TakeCheatsChanged. (02.04)
+  // The Arcade's: back in the game it starts again with them - its page says so.)
+  if (m_system != SystemId::ARCADE)
+  {
+    m_cheats.Load(m_data_dir, m_game_id, m_system == SystemId::DC);
+    m_cheats_changed = true;
+  }
   m_page = Page::Cheats;
   m_selected = 0;
   Toast(codes == 1 ? std::string("1 cheat imported") : std::to_string(codes) + " cheats imported");
@@ -956,6 +990,19 @@ void IngameMenu::Change(int direction)
                            edit, m_system);
       }
     }
+    else if (key.rfind("ctlturbo:", 0) == 0)
+    {
+      // (02.02) A button's turbo on or off (Cross, Left, Right).
+      const auto& bindings = Controls::Bindings(m_system);
+      const size_t index = static_cast<size_t>(std::atoi(key.c_str() + 9));
+      if (index < bindings.size())
+        Controls::SetTurbo(bindings[index], !Controls::GetTurbo(bindings[index], edit, m_system), edit, m_system);
+    }
+    else if (key == "ctlturborate")
+    {
+      // (02.02) The Turbo Speed's next value, round.
+      Controls::SetTurboRate(Controls::StepTurboRate(Controls::GetTurboRate(edit, m_system), direction), edit, m_system);
+    }
     else if (key == "__menubuttons__")
     {
       // Every game's (settings.ini [global]); the new ones close this menu already.
@@ -1054,8 +1101,11 @@ void IngameMenu::Change(int direction)
   const Settings::Setting* setting = Settings::Find(key);
   if (!setting)
     return;
-  const std::string value = Settings::Step(*setting, Settings::Get(key, m_game_id), direction);
+  // ((01.99) A PS1 or PSP game's Texture Pack: from the value it starts with, its own choice cleared.)
+  const std::string own = GameTextures::PageValue(key, m_game_id);
+  const std::string value = Settings::Step(*setting, own.empty() ? Settings::Get(key, m_game_id) : own, direction);
   Settings::Set(key, value, m_game_id);  // where the game's settings come from (Apply To)
+  GameTextures::PageChanged(key, m_game_id);
   if (RestartsForIt(key))
     Toast("N64 Resolution: back in the game, it starts again with it where it was", 3.0f);  // ((01.57) Emulator.cpp)
   else if (!setting->live)
@@ -1127,6 +1177,9 @@ std::string IngameMenu::RowHelp(const Row& row) const
              T("Left / Right choose another disc, Cross puts it in (as if the console's lid were opened and "
                "closed).");
     }
+    if (row.key == "extras" && (m_system == SystemId::PS1 || m_system == SystemId::PSP))
+      return T("Its texture pack: on or off from the game's next start, installed or removed (the game closes "
+               "first).");  // ((01.99) the PS1's and the PSP's)
     if (row.key == "arcade")
       return T("Cross presses TEST (the operator menu: coins, difficulty, the game's settings) or SERVICE back in the "
                "game; the menu opens on this line again. Left / Right: TEST or SERVICE. In the operator menu SERVICE "
@@ -1195,6 +1248,9 @@ std::string IngameMenu::RowHelp(const Row& row) const
     if (row.key == "cheatfind")
       return T("Looks for this game's cheats in libretro's collection (RetroArch's): you choose the "
                "ones to add. The collection (about 35 MB) is downloaded the first time.");
+    if (row.key == "cheatimport" && m_system == SystemId::ARCADE)  // ((02.04))
+      return T("A FinalBurn Neo .ini cheat file of your own, on a USB drive or in EmuSuNi's storage, as this game's "
+               "cheats. A copy is made; your file stays as it is.");
     if (row.key == "cheatimport" && m_system == SystemId::THREEDS)  // ((01.89) Azahar's .txt too)
       return T("A RetroArch .cht file or Azahar's .txt of your own, on a USB drive or in EmuSuNi's storage, as this "
                "game's cheats. A copy is made; your file stays as it is.");
@@ -1239,6 +1295,12 @@ std::string IngameMenu::RowHelp(const Row& row) const
       return T("Back to the default layout.");
     if (row.key.rfind("ctlstick:", 0) == 0)  // (01.27)
       return PS4Lang::T(Controls::StickHelp(static_cast<size_t>(std::atoi(row.key.c_str() + 9))));
+    if (row.key.rfind("ctlturbo:", 0) == 0)  // (02.02)
+      return T("Turbo: while its button is held, the game sees it pressed again and again (a shooting game's fire). "
+               "Cross: on or off.");
+    if (row.key == "ctlturborate")
+      return T("How many times a second a turbo button is pressed while it is held. If a game misses some presses, "
+               "choose a slower one.");
     if (row.key == "__menubuttons__")
     {
       // The setting's help, then the choice's.
@@ -1311,7 +1373,9 @@ std::string IngameMenu::RowHelp(const Row& row) const
     help += " " + T("(Back in the game: it starts again with it, where it was.)");
   else if (!setting->live)
     help += " " + T("(Next game start.)");
-  const Settings::Choice* choice = Settings::FindChoice(*setting, Settings::Get(row.key, m_game_id));
+  const std::string own = GameTextures::PageValue(row.key, m_game_id);  // ((01.99) Texture Pack's: its own first)
+  const Settings::Choice* choice =
+      Settings::FindChoice(*setting, own.empty() ? Settings::Get(row.key, m_game_id) : own);
   // Quality: what the level does on this game's console.
   const std::string level = choice && row.key == "quality" ? Settings::QualityHelp(choice->value, m_system) : "";
   if (!level.empty())
@@ -1485,7 +1549,8 @@ bool IngameMenu::HasExtras() const
   if (m_system == SystemId::THREEDS)
     return true;
 #endif
-  return m_system == SystemId::ARCADE;
+  // ((01.99) The PS1's and the PSP's: their texture pack.)
+  return m_system == SystemId::ARCADE || m_system == SystemId::PS1 || m_system == SystemId::PSP;
 }
 
 // Read as the page opens: what is installed (the core's SD card, the patched romsets' folder), what can be installed
@@ -1568,6 +1633,50 @@ void IngameMenu::LoadExtras()
     rows.push_back(std::move(mods));
   }
 #endif
+  if (m_system == SystemId::PS1 || m_system == SystemId::PSP)
+  {
+    // ((01.99) A PS1 or PSP game's, as the 3DS's: no updates or DLC; a mod is a game file of its own; its texture pack
+    // (src/GameTextures.h) - Texture Pack On / Off from its next start, Install Textures and Remove Textures done by the
+    // menu after the game. Its folder named as its file (its id: the key without the console's prefix) or its disc's
+    // code.)
+    const std::string prefix = GetSystem(m_system).prefix;
+    Library::Game game;
+    game.system = m_system;
+    game.path = m_game_path;
+    game.key = m_game_id;
+    game.id = m_game_id.compare(0, prefix.size(), prefix) == 0 ? m_game_id.substr(prefix.size()) : m_game_id;
+    const std::vector<std::string> discs = Library::Discs(game);
+    const std::string code = DiscCode::Of(m_system, discs.empty() ? m_game_path : discs.front());
+    const GameTextures::Packs packs = GameTextures::Look(game, code);
+    const bool readable = packs.installed_pictures || !packs.pack.empty();
+    if (!code.empty())
+    {
+      Row id{code, "", true};
+      id.raw = true;
+      rows.push_back(id);
+    }
+    add("Updates and DLC", "Not on This Console", "x:none", T("This console's games have no updates or DLC."));
+    add("Mods", "", "x:nomods",
+        T("A mod or translation is a patched game file of its own: put it with your games, as another game."));
+    rows.push_back({"Textures", "", true});
+    if (readable)
+    {
+      Row textures{"Texture Pack", "", false, true, GameTextures::On(m_system, m_game_id) ? 1 : -1, "x:textures"};
+      textures.help = T("Its pack: " + (packs.installed_pictures ? packs.installed : packs.pack)) + "\n" +
+                      T("From the game's next start (Quit Game, then start it again).") + "\n" +
+                      T("For this game only, whatever its Apply To says. For more games: Game Settings -> Texture "
+                        "Pack.");
+      rows.push_back(std::move(textures));
+    }
+    if (!packs.pack.empty())
+      add("Install Textures", "", "x:tex_install", T("From: " + packs.pack) + "\n" + closes);
+    if (!packs.installed.empty())
+      add("Remove Textures", "", "x:tex_remove", closes);
+    if (!readable && packs.pack.empty() && packs.installed.empty())
+      add("No Texture Pack", "", "x:notex",
+          T("Put the pack on a USB drive in Roms/" + std::string(GetSystem(m_system).key) + "/textures/" + game.id +
+            ", then Install Textures here."));
+  }
   if (m_system == SystemId::ARCADE)
   {
     // (The Arcade's set: the game's id - its zip's name -, as Emulator.cpp's patched romset.)
@@ -1611,6 +1720,8 @@ void IngameMenu::ExtrasRows(std::vector<Row>* rows)
   rows->push_back({m_extras_what, "", true});
   PushWrapped(rows, m_system == SystemId::ARCADE ?
                         "To do it the game closes: the patched romset is read when the game starts." :
+                    m_system == SystemId::PS1 || m_system == SystemId::PSP ?
+                        "To do it the game closes: its texture pack is copied or removed with no game running." :
                         "To do it the game closes: the 3DS emulator installs and removes only with no game running.");
   PushWrapped(rows, "Save first (Save State, or in the game): what isn't saved is lost. Then the menu asks before "
                     "anything is done, and offers to start the game again.");
@@ -1651,6 +1762,22 @@ IngameMenu::Action IngameMenu::ExtrasActivate(const std::string& key)
     return Action::None;
   }
 #endif
+  if (key == "x:textures" && (m_system == SystemId::PS1 || m_system == SystemId::PSP))
+  {
+    // ((01.99) A PS1 or PSP game's Texture Pack: its own, whatever its Apply To says (GameTextures::SetOwn, as the
+    // 3DS's): from its next start.)
+    const bool on = !GameTextures::On(m_system, m_game_id);
+    GameTextures::SetOwn(m_system, m_game_id, on ? 1 : -1);
+    for (Row& row : m_extras_rows)
+    {
+      if (row.key == "x:textures")
+        row.tag = on ? 1 : -1;
+    }
+    LogF("menu: the game's texture pack %s (from its next start)", on ? "on" : "off");
+    Toast(on ? "Texture Pack on: from the game's next start" : "Texture Pack off: from the game's next start");
+    BuildRows();
+    return Action::None;
+  }
   std::string ask;
   if (key.rfind("x:file:", 0) == 0)
   {
@@ -1666,6 +1793,10 @@ IngameMenu::Action IngameMenu::ExtrasActivate(const std::string& key)
   {
     ask = "arcade:remove";
   }
+  else if (key == "x:tex_install" || key == "x:tex_remove")
+  {
+    ask = key == "x:tex_install" ? "disc:tex_install" : "disc:tex_remove";  // ((01.99) a PS1 or PSP game's)
+  }
   if (ask.empty())
   {
     // An information row: where its files go.
@@ -1673,6 +1804,14 @@ IngameMenu::Action IngameMenu::ExtrasActivate(const std::string& key)
       Toast("Copy its CIA files to Roms/3ds/cia: they show here", 3.0f);
     else if (key == "x:nopatched")
       Toast("Copy it to Roms/arcade/patched, named as the game's set: it shows here", 3.0f);
+    else if (key == "x:none" || key == "x:nomods" || key == "x:notex")
+    {
+      for (const Row& row : m_extras_rows)
+      {
+        if (row.key == key)
+          Toast(row.help, 5.0f);  // ((01.99) a PS1 or PSP game's: its row's help, translated)
+      }
+    }
     return Action::None;
   }
   m_extras_ask = ask;
@@ -1756,9 +1895,7 @@ void IngameMenu::OnlineRows(std::vector<Row>* rows)
   for (const Netplay::PlayerView& p : status.players)
   {
     std::string value;
-    if (p.ports > 0)
-      value = p.ports == 1 ? "P" + std::to_string(p.first_port + 1) :
-                             "P" + std::to_string(p.first_port + 1) + "-" + std::to_string(p.first_port + p.ports);
+    value = NetplayUi::PortsText(p.first_port, p.ports);  // ((02.04) "P2", "P2-P3": the letter in this language)
     if (!p.me)
       value += std::string(value.empty() ? "" : "  ") +
                (p.muted ? std::string(PS4Lang::T("Muted")) :

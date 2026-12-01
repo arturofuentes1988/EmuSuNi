@@ -55,10 +55,13 @@
 #include "Emulator.h"  // ((01.27) Triangle -> Load State: LoadStateAtStart)
 #include "GameAudio.h"
 #include "GameDelete.h"
+#include "GamePictures.h"  // ((02.10) Game Pictures: logos, banners, cartridges in place of the covers)
+#include "GameVideos.h"    // ((02.12) the games' videos: the Wheel's screen
 #include "GameRename.h"
 #include "Image.h"
 #include "Log.h"
 #include "LogReport.h"
+#include "CrossChord.h"  // ((02.06) the Friends page's tabs: Cross + L2 / R2)
 #include "MenuNav.h"
 #include "Multiplayer.h"
 #include "Naomi.h"
@@ -67,6 +70,15 @@
 #include "PS4Lang.h"
 #include "AppSession.h"
 #include "Portable.h"
+#include "Ps1Textures.h"  // ((01.95, the PS1 session's) a PS1 game's HD Textures: Information's lines)
+#include "PspTextures.h"  // ((01.95, the PSP session's) a PSP game's HD Textures: Information's lines)
+#include "DiscCode.h"      // ((01.99) a PS1 or PSP disc's code: its texture pack's folder)
+#include "GameTextures.h"  // ((01.99) a PS1 or PSP game's texture pack: Updates, DLC and Mods -> Textures)
+#include "MenuBackgrounds.h"  // ((01.99) a menu background per console)
+#include "MenuMusic.h"        // ((02.04) the menu's music, a song per console)
+#include "MenuIntro.h"        // ((02.10) the logo's entrance: its circles joining)
+#include "MenuShowcase.h"     // ((02.01) the Showcase style: 3D boxes, the game's panel, Home, its waves)
+#include "MenuWheel.h"        // ((02.12) the Wheel style: the logos' wheel, the screen, the game's card)
 #include "Ratings.h"
 #include "Saves.h"
 #include "Settings.h"
@@ -76,8 +88,10 @@
 #include "Tour.h"
 #include "GbLink.h"
 #include "Elo.h"  // ((01.91) the ELO ranking's games)
+#include "Friends.h"  // ((01.92) the friends)
 #include "Netplay.h"
 #include "NetplayLibrary.h"
+#include "JackSparrowUi.h"
 #include "NetplayUi.h"
 #include "MyStats.h"
 #include "UsageStats.h"
@@ -440,10 +454,15 @@ std::string DateText(int64_t when)
   return text;
 }
 
+// ((02.01) Settings -> Appearance -> Animations: how fast the menu moves (Approach's rates times this; No Animation:
+// there at once), and Reduce Motion (the backgrounds still).)
+float s_anim_rate = 1.0f;
+bool s_reduce_motion = false;
+
 // Moves `value` towards `target` (frame-rate independent exponential smoothing).
 void Approach(float& value, float target, float rate, float dt)
 {
-  value += (target - value) * (1.0f - std::exp(-rate * dt));
+  value += (target - value) * (1.0f - std::exp(-rate * s_anim_rate * dt));
 }
 
 std::string Lower(std::string text)
@@ -469,6 +488,41 @@ struct Sound
 {
   std::vector<int16_t> frames;  // interleaved stereo, 48 kHz
 };
+
+// ((02.15, Gabriel via the owner: «un botón en la sala que emita un sonido en la PS4 del otro, algo así como los viejos
+// zumbidos de Messenger») The host's bell when a player rings: EmuSuNi's own, made here - no one's recording -, a short
+// bright chime and two quick buzzes (0.62 s, 48 kHz stereo).
+std::unique_ptr<Sound> MakeBuzz()
+{
+  constexpr int RATE = 48000;
+  constexpr double PI = 3.14159265358979323846;
+  const int total = RATE * 62 / 100;
+  auto sound = std::make_unique<Sound>();
+  sound->frames.resize(static_cast<size_t>(total) * 2);
+  for (int i = 0; i < total; i++)
+  {
+    const double t = static_cast<double>(i) / RATE;
+    double v = 0.0;
+    if (t < 0.35)  // (the chime: 1320 Hz and its octave, fading)
+      v += 0.30 * std::exp(-t * 11.0) * (std::sin(2 * PI * 1320 * t) + 0.35 * std::sin(2 * PI * 2640 * t));
+    for (const double start : {0.10, 0.38})
+    {
+      const double u = t - start;
+      if (u < 0.0 || u > 0.20)
+        continue;
+      // (a buzz: 170 Hz's odd harmonics, trembling 30 times a second, its edges soft)
+      const double edge = std::min({1.0, u / 0.012, (0.20 - u) / 0.012});
+      const double tremble = 0.6 + 0.4 * std::sin(2 * PI * 30 * u);
+      double wave = 0.0;
+      for (int k = 1; k <= 7; k += 2)
+        wave += std::sin(2 * PI * 170 * k * u) / k;
+      v += 0.32 * edge * tremble * wave;
+    }
+    const auto s = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(v * 32767.0)), -32768, 32767));
+    sound->frames[static_cast<size_t>(i) * 2] = sound->frames[static_cast<size_t>(i) * 2 + 1] = s;
+  }
+  return sound;
+}
 
 std::unique_ptr<Sound> LoadWav(const std::string& path)
 {
@@ -542,6 +596,7 @@ public:
       Log("audio: no sound port (no menu sounds)");
       return;
     }
+    MenuMusic::Get().Resume();  // ((02.04) back from a game: the song where it was, faded in)
     try
     {
       m_thread = std::thread([this] { Loop(); });
@@ -588,7 +643,7 @@ private:
   void Loop()
   {
     AudioPort::SetSoundThread("menu");
-    std::vector<int16_t> buffer(FRAMES * 2);
+    std::vector<int16_t> buffer(FRAMES * 2), before(FRAMES * 2);
     std::vector<int32_t> mix(FRAMES * 2);
     while (!m_stop)
     {
@@ -611,7 +666,11 @@ private:
       const int volume = m_volume;
       for (size_t i = 0; i < mix.size(); i++)
         buffer[i] = static_cast<int16_t>(std::clamp(mix[i] * volume / 100, -32768, 32767));
+      std::copy(buffer.begin(), buffer.end(), before.begin());
       ::Voice::Mix(buffer.data(), FRAMES);  // (00.23: the voice chat's voices, Test Microphone's playback)
+      // ((02.04) The menu's music (src/MenuMusic.h), paused while the voices above changed the period: one is heard.)
+      MenuMusic::Get().Mix(buffer.data(), FRAMES, !std::equal(buffer.begin(), buffer.end(), before.begin()));
+      GameVideos::Player::Get().MixSound(buffer.data(), FRAMES);  // ((02.12) a game's video, when it is heard)
       const int result = AudioPort::Output(buffer.data());  // waits a period after an error
       if (result < 0)
       {
@@ -742,6 +801,7 @@ public:
     return pressed;
   }
   uint32_t Repeated() const { return m_repeated; }
+  uint32_t Held() const { return m_held; }  // ((02.06) the buttons down now: CrossChord's Cross)
 
 private:
   int m_pad = -1;
@@ -790,7 +850,8 @@ struct Preferences
   // Settings -> Game Folders: each console's ("snes" -> folder); none = data_dir/<its folder>.
   std::map<std::string, std::string> games_dirs;
   std::string last_game;
-  std::string style = "library";  // "library" (covers) or "xmb"
+  std::string style = "library";  // "library" (covers), "xmb", ((02.01) Frontend Look) "showcase", "collection",
+                                  // ((02.12) "wheel"
   std::string sort = "title";     // "title", "recent" (last played first), "region", "console",
                                   // "nocover" (Without Cover: this session only)
   std::string default_game;       // starts by itself when the app opens
@@ -804,6 +865,15 @@ struct Preferences
   // 2: the standard order became Nintendo then Sony, the most basic first (00.43): an order saved
   // before is dropped once.
   int console_order_version = 0;
+  // ((01.99) Settings -> Menu Backgrounds, a game's Settings -> Menu Background: each console's picture behind its
+  // games ("3ds" -> its file), "all" every console's (src/MenuBackgrounds.h); none: the theme's background.
+  std::map<std::string, std::string> backgrounds;
+  // ((02.07, the owner and Gabriel) Appearance -> Icons per Console: a console's own icon - "console", "controller",
+  // "none" or a picture's file; none: Console Icons'. Music per Console: a console's own song (a file; "general": Home,
+  // All Games and Favorites'). My Music Folder: its folder ("": EmuSuNi's musica).
+  std::map<std::string, std::string> icons, songs;
+  std::map<std::string, std::string> wheel_art;  // ((02.13) Wheel Pictures per Console: a console's picture
+  std::string music_folder;
 
   void Load(const std::string& path)
   {
@@ -837,7 +907,9 @@ struct Preferences
       else if (key == "last_game")
         last_game = Portable::FromStored(value);
       else if (key == "style")
-        style = value == "xmb" ? "xmb" : "library";
+        style = value == "xmb" || value == "showcase" || value == "collection" || value == "wheel" ?
+                    value :
+                    "library";  // (older: Library)
       else if (key == "sort")
         sort = value == "nocover" ? "title" : value;  // Without Cover lasts one session
       else if (key == "default_game")
@@ -850,6 +922,16 @@ struct Preferences
         console_order = value;
       else if (key == "console_order_version")
         console_order_version = std::atoi(value.c_str());
+      else if (key.rfind("background.", 0) == 0 && key.size() > 11 && !value.empty())
+        backgrounds[key.substr(11)] = Portable::FromStored(value);
+      else if (key.rfind("icon.", 0) == 0 && key.size() > 5 && !value.empty())
+        icons[key.substr(5)] = Portable::FromStored(value);  // (02.07)
+      else if (key.rfind("wheelart.", 0) == 0 && key.size() > 9 && !value.empty())
+        wheel_art[key.substr(9)] = Portable::FromStored(value);  // (02.13)
+      else if (key.rfind("song.", 0) == 0 && key.size() > 5 && !value.empty())
+        songs[key.substr(5)] = Portable::FromStored(value);
+      else if (key == "music_folder")
+        music_folder = Portable::FromStored(value);
     }
     if (console_order_version < 2)
     {
@@ -874,6 +956,16 @@ struct Preferences
       if (key != "snes")
         text += "games_dir." + key + "=" + Portable::ToStored(dir) + "\n";
     }
+    for (const auto& [key, file] : backgrounds)
+      text += "background." + key + "=" + Portable::ToStored(file) + "\n";
+    for (const auto& [key, icon] : icons)
+      text += "icon." + key + "=" + Portable::ToStored(icon) + "\n";  // (02.07)
+    for (const auto& [key, file] : songs)
+      text += "song." + key + "=" + Portable::ToStored(file) + "\n";
+    for (const auto& [key, file] : wheel_art)
+      text += "wheelart." + key + "=" + Portable::ToStored(file) + "\n";  // (02.13)
+    if (!music_folder.empty())
+      text += "music_folder=" + Portable::ToStored(music_folder) + "\n";
     // (01.24) A player's PS5 lost its Game Folders at every start (v00.23): a save that fails says so, once a session.
     static bool failed_said = false;
     if (!WriteTextFile(path, text) && !failed_said)
@@ -934,13 +1026,32 @@ enum class Category
 #endif
   MugenGames,  // (01.27) builds with MUGEN (EMUSUNI_MUGEN, with-mugen): Ikemen GO game folders
 #endif
+#ifdef EMUSUNI_GAMECUBE
+// (with-gamecube: the places of the consoles before it that this build hasn't, never shown, as above.)
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN)
+  NoOpenborGames,
+#endif
+#if !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN)
+  NoVitaGames,
+#endif
+#ifndef EMUSUNI_MUGEN
+  NoMugenGames,
+#endif
+  GamecubeGames,  // builds with the GameCube (EMUSUNI_GAMECUBE, with-gamecube): Dolphin
+#endif
   Favorites,
   SavedData,
   Themes,
   Online,  // (00.23) online play's tab: rooms, codes, public rooms, nickname, the online profile
+  JackSparrow,  // JackSparrow inside EmuSuNi: the download manager's tab (src/JackSparrowUi.h)
+  Home,  // ((02.01) the Showcase style's first tab: the consoles' cards and Continue Playing - no list of its own)
 };
-#if defined(EMUSUNI_MUGEN)
-constexpr int CATEGORY_COUNT = 32;
+#if defined(EMUSUNI_GAMECUBE)
+constexpr int CATEGORY_COUNT = 35;
+static_assert(static_cast<int>(Category::GamecubeGames) ==
+              static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::GAMECUBE));
+#elif defined(EMUSUNI_MUGEN)
+constexpr int CATEGORY_COUNT = 34;
 static_assert(static_cast<int>(Category::MugenGames) ==
               static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::MUGEN));
 #ifdef EMUSUNI_VITA
@@ -948,13 +1059,13 @@ static_assert(static_cast<int>(Category::VitaGames) ==
               static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::VITA));
 #endif
 #elif defined(EMUSUNI_VITA)
-constexpr int CATEGORY_COUNT = 31;
+constexpr int CATEGORY_COUNT = 33;
 static_assert(static_cast<int>(Category::VitaGames) ==
               static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::VITA));
 #elif defined(EMUSUNI_OPENBOR)
-constexpr int CATEGORY_COUNT = 30;
+constexpr int CATEGORY_COUNT = 32;
 #else
-constexpr int CATEGORY_COUNT = 29;
+constexpr int CATEGORY_COUNT = 31;
 #endif
 #ifdef EMUSUNI_OPENBOR
 static_assert(static_cast<int>(Category::OpenborGames) ==
@@ -1003,7 +1114,19 @@ constexpr const char* CATEGORY_NAMES[CATEGORY_COUNT] = {
 #endif
     "MUGEN",
 #endif
-    "Favorites", "Saved Data", "Themes", "Online"};
+#ifdef EMUSUNI_GAMECUBE
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN)
+    "",  // (OpenBOR's place: Category::NoOpenborGames)
+#endif
+#if !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN)
+    "",  // (the PS Vita's place: Category::NoVitaGames)
+#endif
+#ifndef EMUSUNI_MUGEN
+    "",  // (MUGEN's place: Category::NoMugenGames)
+#endif
+    "GameCube",
+#endif
+    "Favorites", "Saved Data", "Themes", "Online", "Downloads", "Home"};
 constexpr const char* SORT_NAMES[][2] = {
     {"title", "A-Z"}, {"recent", "Recently Played"}, {"region", "Region"}, {"console", "Console"},
     {"nocover", "Without Cover"}};  // a view: only the games without a cover picture, A-Z
@@ -1027,6 +1150,9 @@ bool PlaysOnline(int category)
 // saved order doesn't name after the others in their usual order.
 std::vector<SystemId> s_console_order;
 int s_console_order_version = 1;  // changes with the order (Tabs() and Columns() are made again)
+// ((02.01) Frontend Look) The Showcase style has a Home tab first (Category::Home): set as the style changes, with the
+// version above.
+bool s_tabs_home = false;
 // The consoles with a tab and an XMB column (Settings -> Consoles Shown, Library::ShownConsoles): some or all of
 // the console order's, in it; empty until the menu sets it (then all). Changing it changes the version too.
 std::vector<SystemId> s_shown_consoles;
@@ -1268,6 +1394,8 @@ const std::vector<int>& Columns()
     columns = {static_cast<int>(Category::Settings)};
     if (!s_hide_online)  // ((01.26) Tabs Shown)
       columns.push_back(static_cast<int>(Category::Online));
+    if (JackSparrowUi::TabOn())  // (JackSparrow inside EmuSuNi: Settings -> JackSparrow Tab)
+      columns.push_back(static_cast<int>(Category::JackSparrow));
     columns.push_back(static_cast<int>(Category::Games));
     for (SystemId id : ShownOrder())
       columns.push_back(static_cast<int>(Category::Games) + 1 + static_cast<int>(id));
@@ -1286,13 +1414,18 @@ const std::vector<int>& Tabs()
   if (version != s_console_order_version)
   {
     version = s_console_order_version;
-    tabs = {static_cast<int>(Category::Games)};
+    tabs.clear();
+    if (s_tabs_home)
+      tabs.push_back(static_cast<int>(Category::Home));  // ((02.01) the Showcase style's)
+    tabs.push_back(static_cast<int>(Category::Games));
     for (SystemId id : ShownOrder())
       tabs.push_back(static_cast<int>(Category::Games) + 1 + static_cast<int>(id));
     if (!s_hide_favorites)  // ((01.26) Tabs Shown)
       tabs.push_back(static_cast<int>(Category::Favorites));
     if (!s_hide_online)
       tabs.push_back(static_cast<int>(Category::Online));  // (00.23)
+    if (JackSparrowUi::TabOn())  // (JackSparrow inside EmuSuNi)
+      tabs.push_back(static_cast<int>(Category::JackSparrow));
     tabs.push_back(static_cast<int>(Category::Settings));
   }
   return tabs;
@@ -1340,6 +1473,29 @@ int ColumnIndex(int category)
   return it == columns.end() ? 0 : static_cast<int>(it - columns.begin());
 }
 
+// ((02.01) Settings -> Appearance -> Frontend Look: the menu's styles, in its panel's order - xmb.ini's style= words and
+// their names.)
+constexpr const char* STYLES[] = {"library", "xmb", "showcase", "collection", "wheel"};
+constexpr const char* STYLE_NAMES[] = {"Library", "XMB", "Showcase", "Collection", "Wheel"};
+constexpr int STYLE_COUNT = 5;
+int StyleIndex(const std::string& style)
+{
+  for (int i = 0; i < STYLE_COUNT; i++)
+  {
+    if (style == STYLES[i])
+      return i;
+  }
+  return 0;
+}
+std::string StyleOf(int index)
+{
+  return STYLES[std::clamp(index, 0, STYLE_COUNT - 1)];
+}
+const char* StyleName(const std::string& style)
+{
+  return STYLE_NAMES[StyleIndex(style)];
+}
+
 std::string Upper(std::string text)
 {
   for (char& c : text)
@@ -1382,7 +1538,10 @@ std::string SearchText(const std::string& text)
 // its own built in, and the optional real ones only confused players, so the box no longer lists them) and where
 // it goes (00.64: beside the games, or the core's own folder in system), and its files when its extensions alone
 // don't say it. The BIOS and Files rows fit two lines and one (the Folders rows need the room: two drives and a
-// folder of the player's are four lines).
+// folder of the player's are four lines). ((02.02, the owner: "los formatos que realmente soportan cada emulador")
+// Every console's Files row says what its emulator really opens - the recommended one marked, what must be with it
+// (decrypted, its .sbi, its BIOS) and what doesn't work where players took it for a game -, checked against its core
+// and Library.cpp; a longer one takes two or three lines, and the box leaves out Plays then.)
 // (No " = " in a text: the language files' separator.)
 struct ConsoleNote
 {
@@ -1392,42 +1551,56 @@ struct ConsoleNote
   const char* files;  // nullptr: its extensions (Systems.cpp), and a .zip or not
 };
 constexpr ConsoleNote CONSOLE_NOTES[] = {
-    {SystemId::SNES, "Super Nintendo and Super Famicom games", nullptr, nullptr},
-    {SystemId::NES, "NES, Famicom and Famicom Disk System games", nullptr, nullptr},
-    {SystemId::N64, "Nintendo 64 games", nullptr, nullptr},
-    {SystemId::GB, "Game Boy games", nullptr, nullptr},
-    {SystemId::GBC, "Game Boy Color games", nullptr, nullptr},
-    {SystemId::GBA, "Game Boy Advance games", nullptr, nullptr},
-    // (00.81: a .bin without its .cue too - src/Library.cpp.)
+    {SystemId::SNES, "Super Nintendo and Super Famicom games", nullptr,
+     ".sfc or .smc (also .swc, .fig, .bs), or a .zip of one"},
+    // (FCEUmm takes the Famicom Disk System's BIOS from the system folder: Emulator.cpp says so when it is missing.)
+    {SystemId::NES, "NES, Famicom and Famicom Disk System games", nullptr,
+     ".nes, .unf, .fds (needs disksys.rom in /data/EmuSuNi/system), or a .zip of one"},
+    {SystemId::N64, "Nintendo 64 games", nullptr, ".z64, .n64, .v64, or a .zip of one"},
+    {SystemId::GB, "Game Boy games", nullptr, ".gb (also .sgb, .dmg), or a .zip of one"},
+    {SystemId::GBC, "Game Boy Color games", nullptr, ".gbc (also .cgb), or a .zip of one"},
+    {SystemId::GBA, "Game Boy Advance games", nullptr, ".gba (also .agb), or a .zip of one"},
+    // (00.81: a .bin without its .cue too - src/Library.cpp. (02.02) SwanStation reads a LibCrypt disc's .sbi beside
+    // its .cue, .bin or .chd, of the same name; without it the game starts and may stop later.)
     {SystemId::PS1, "PlayStation games, on one disc or several",
      "Optional: scph5501.bin (USA), scph5500.bin (Japan), scph5502.bin (Europe)",  // ((01.92) and BIOS Folder)
-     ".cue (with its .bin tracks) or a .bin alone, .chd, .pbp, .iso, .m3u; not in a .zip"},
-    {SystemId::NDS, "Nintendo DS games", nullptr, nullptr},
-    {SystemId::PSP, "PSP games: UMD images and PSN downloads", nullptr, nullptr},
-    {SystemId::DC, "Dreamcast games, on one disc or several", nullptr, nullptr},
-    {SystemId::SG1000, "SG-1000 and SC-3000 games", nullptr, nullptr},
-    {SystemId::SMS, "Master System and Mark III games", nullptr, nullptr},
-    {SystemId::GG, "Game Gear games", nullptr, nullptr},
-    {SystemId::MD, "Genesis and Mega Drive games", nullptr, nullptr},
+     ".chd (recommended), .cue with its .bin, .pbp, .iso, .m3u (several discs). LibCrypt games: their .sbi beside, "
+     "same name. Not in a .zip"},
+    {SystemId::NDS, "Nintendo DS games", nullptr, ".nds, not in a .zip"},
+    // ((02.02, the PSP session) PPSSPP takes a PSN EBOOT.PBP's key from the file itself: no decrypting. A PS1 Classics
+    // .pbp is a PlayStation game.)
+    {SystemId::PSP, "PSP games: UMD images and PSN downloads", nullptr,
+     ".iso or .chd (recommended), .cso, a PSN EBOOT.PBP as it is, homebrew .elf; not in a .zip. A PS1 Classics .pbp "
+     "goes in PS1"},
+    {SystemId::DC, "Dreamcast games, on one disc or several", nullptr,
+     ".chd (recommended), .gdi, .cdi, .cue, .m3u (several discs); not in a .zip"},
+    {SystemId::SG1000, "SG-1000 and SC-3000 games", nullptr, ".sg, .sc, or a .zip of one"},
+    {SystemId::SMS, "Master System and Mark III games", nullptr, ".sms, or a .zip of one"},
+    {SystemId::GG, "Game Gear games", nullptr, ".gg, or a .zip of one"},
+    {SystemId::MD, "Genesis and Mega Drive games", nullptr,
+     ".md, .gen, .bin, .smd, or a .zip of one (no Sega CD or 32X games)"},
     // (FinalBurn Neo finds a BIOS set beside the game, in system/fbneo or in system: Arcade::Missing.)
     {SystemId::ARCADE, "Neo Geo, Capcom CPS1/CPS2/CPS3, Sega, Konami, Taito...",
      "neogeo.zip and the like in Roms/arcade or /data/EmuSuNi/system/fbneo",
-     "FinalBurn Neo 1.0.0.03 sets, one .zip per game (mslug.zip)"},
+     "FinalBurn Neo 1.0.0.03 sets, one .zip or .7z per game (mslug.zip), not unpacked"},
     {SystemId::THREEDS, "Nintendo 3DS games and homebrew", nullptr,
-     "Decrypted .3ds (.cci), .cxi, .3dsx; no .cia, no .zip"},
+     "Decrypted .3ds or .cci (recommended), .cxi, homebrew .3dsx; not encrypted dumps, .cia games or a .zip"},
     // (Flycast finds a BIOS zip in system/dc or beside the game: shell/libretro/oslib.cpp's findNaomiBios. A NAOMI
     // game is a MAME set or a cartridge image, a loose .dat or .bin: src/Naomi.h.)
     {SystemId::NAOMI, "Sega's NAOMI and NAOMI 2 arcade games",
      "naomi.zip, naomi2.zip in Roms/naomi or /data/EmuSuNi/system/dc",
-     "MAME sets (mvsc2.zip) or .dat / .bin images, unzipped"},
+     "MAME sets, one .zip per game (mvsc2.zip), or .dat / .bin; a GD-ROM game also its .chd in a folder named as "
+     "the set"},
     {SystemId::ATOMISWAVE, "Sammy's Atomiswave arcade games",
-     "awbios.zip in Roms/atomiswave or /data/EmuSuNi/system/dc", "MAME sets, one .zip per game (kofxi.zip)"},
+     "awbios.zip in Roms/atomiswave or /data/EmuSuNi/system/dc",
+     "MAME sets, one .zip or .7z per game (kofxi.zip), not unpacked"},
     // (The app finds the Saturn's BIOS in system/saturn, system or the game's folder: src/SaturnTest.h.)
     {SystemId::SATURN, "Sega Saturn games (experimental: slower than the console)",
      "The USA one, 512 KB (any name with \"bios\" in it), in /data/EmuSuNi/system/saturn",
-     ".cue (with its .bin tracks), .chd, .iso, .ccd, .mds; one disc each, not in a .zip"},
+     ".chd (recommended), .cue with its .bin, .iso, .ccd, .mds; one disc each, not in a .zip"},
     // (00.82. No SuperGrafx.)
-    {SystemId::PCE, "PC Engine and TurboGrafx-16 HuCards", nullptr, ".pce, or a .zip of one (no SuperGrafx .sgx)"},
+    {SystemId::PCE, "PC Engine and TurboGrafx-16 HuCards", nullptr,
+     ".pce, or a .zip of one (no SuperGrafx .sgx, no CD games)"},
     // (00.90. The 7800's and the Jaguar's BIOS are optional: their games start without it.)
     {SystemId::A2600, "Atari 2600 (VCS) cartridges", nullptr, ".a26, or a .bin of 64 KB or less, or a .zip of one"},
     {SystemId::A7800, "Atari 7800 cartridges", nullptr, ".a78 (with its header), or a .zip of one"},
@@ -1444,7 +1617,9 @@ constexpr ConsoleNote CONSOLE_NOTES[] = {
     // src/Vita.h.)
     {SystemId::VITA, "PS Vita games (experimental: slower than the console)",
      "Sony's firmware 3.74: Settings -> PS Vita Firmware copies it from a USB drive",
-     ".vpk, or the .zip of a decrypted dump; installed the first time it starts"},
+     // ((02.02, the PS Vita session) Any .zip in the Vita's own folder, any name: src/Library.cpp.)
+     ".vpk, or a .zip of a dump: decrypted, or NoNpDrm with its work.bin (needs vita-keys.txt); installed at its "
+     "first start. No .pkg or folders"},
 #endif
 #ifdef EMUSUNI_MUGEN
     // (01.27, with-mugen) Ikemen GO's games: each a folder as its release has it (src/Library.cpp). (01.72) What to
@@ -1453,6 +1628,12 @@ constexpr ConsoleNote CONSOLE_NOTES[] = {
     {SystemId::MUGEN, "MUGEN fighting games (experimental): Ikemen GO", nullptr,
      "Each game's whole folder as it comes, the one with data, chars, stages, external... (not its .exe alone, no "
      "files taken out of it): Roms/mugen/<Game>/data, Roms/mugen/<Game>/chars"},
+#endif
+#ifdef EMUSUNI_GAMECUBE
+    // (with-gamecube) Dolphin: GameCube discs only (the core refuses a Wii game: Library.cpp leaves them out), no BIOS
+    // needed; not in a .zip.
+    {SystemId::GAMECUBE, "GameCube games (experimental): Dolphin", nullptr,
+     ".rvz (recommended), .iso, .gcm, .gcz, .ciso, .wia, .m3u (two discs); no Wii games, not in a .zip"},
 #endif
 };
 
@@ -1521,6 +1702,7 @@ enum Setting
   SET_OL_DELETE,        //   Delete My Profile: asked first
   SET_MY_STATS,         // My Stats (00.23, src/MyStats.h): this PS4's own numbers
   SET_OL_REPLACE,       // (00.86) one room at a time: close ours to make or join another? Yes / No
+  SET_OL_REGION,        // (02.09) a listed room's N64 / PS1 game of another TV family's version: why, the download
   SET_PORTABLE,         // (00.87, src/Portable.h) Keep My Data on the USB Drive: turn on (a drive), use a drive's, off
   SET_PORTABLE_COPY,    //   its copy as it goes, then its result (Restart Now)
   SET_PORTABLE_ASK,     //   a drive with portable data this PS4 never answered for: use it? Yes / No
@@ -1547,9 +1729,22 @@ enum Setting
   SET_ARCADE_CONFIRM,   //   one found chosen: Install / Cancel (the room it takes)
   SET_ARCADE_COPY,      //   its copy as it goes (Cancel), then its result
   SET_ARCADE_REMOVE,    //   "Remove?" for the one in use
+  SET_DISC_EXTRAS,      // (01.99, src/GameTextures.h) a PS1 or PSP game's Triangle -> Updates, DLC and Mods
+  SET_DISC_TEX_CONFIRM, //   Install Textures: the pack, the free space: Install / Cancel
+  SET_DISC_TEX_INSTALL, //   its copy as it goes (Cancel), then its result
+  SET_DISC_TEX_REMOVE,  //   "Remove?" for its installed copy
+  SET_BACKGROUNDS,      // (01.99, src/MenuBackgrounds.h) Settings -> Menu Backgrounds: every console's and each one's
+  SET_BG_LIST,          //   a console's (or every console's) backgrounds: Default, its pictures, Import, Remove
+  SET_BG_IMPORT,        //   Import Background: the USB drive's pictures not imported
+  SET_BG_IMPORT_CONFIRM,//   one chosen: its size, the free space: Import / Cancel
+  SET_BG_IMPORT_COPY,   //   its copy as it goes (Cancel), then its result
+  SET_BG_REMOVE,        //   Remove Background: the pictures imported
+  SET_BG_BROWSE,        //   (02.04) Choose a Picture: the places, a folder's folders and pictures
+  SET_BG_REMOVE_CONFIRM,//   "Remove?" for one (the last of Menu Backgrounds' panels)
   // (01.26, a player and the owner) The menu's look, Settings.cpp's global values as Menu Size (MenuChoicePanel):
   SET_TAB_ONLINE,       //   (01.28) Online Tab: a box, ticked shown (tabs_shown, as 01.26's Tabs Shown kept it)
   SET_TAB_FAVORITES,    //   (01.28) Favorites Tab: the same
+  SET_TAB_JACKSPARROW,  //   JackSparrow Tab: a box, ticked shown (jacksparrow_tab: on unless turned off)
   SET_CONSOLE_ICONS,    //   Console Icons: the console, its controller or none (console_icons)
   SET_ICON_SIZE,        //   Icon Size: small, medium, large (icon_size)
   SET_HELP_BOXES,       //   Help Boxes: the games' boxes at the bottom - the console's, the 3DS's tip (help_boxes)
@@ -1564,14 +1759,71 @@ enum Setting
   SET_GROUP_SOUND,      //   Sound
   SET_GROUP_ONLINE,     //   Online and Accounts
   SET_GROUP_SYSTEM,     //   System
+  // ((02.01, the owner: «agrupa ahí todas las opciones de personalización de apariencia visual») Appearance's own
+  // lists, in its list: the groups Covers and Bezels and Sound became them (SET_GROUP_COVERS and SET_GROUP_SOUND are
+  // no list's now).
+  SET_GROUP_LOOK_BG,      //   Backgrounds and Theme
+  SET_GROUP_LOOK_COVERS,  //   Covers
+  SET_GROUP_LOOK_ICONS,   //   Icons
+  SET_GROUP_LOOK_SCREEN,  //   Screen
+  SET_GROUP_LOOK_SOUND,   //   Menu Sounds
+  SET_SNAPS,              // ((02.01) Game Screenshots: a box (covers_snaps, on): Showcase's pictures, libretro's)
+  SET_LOOK_RESET,         // ((02.01) Reset Appearance: Cancel / Reset)
+  SET_GROUP_LOOK_ANIM,    // ((02.01) Appearance -> Animations
+  SET_GROUP_LOOK_COLOURS, //   Appearance -> Colours
+  SET_LOOK_SHAPE,         //   Cover Shape (look_cover_shape: a choice)
+  SET_LOOK_REFLECTION,    //   Reflection on the Floor (look_reflection: a box)
+  SET_LOOK_ROUNDED,       //   Rounded Corners (a box)
+  SET_LOOK_FOCUS,         //   Mark of the Chosen One (a choice)
+  SET_LOOK_MARK_HACKS,    //   Hacks Mark (a box)
+  SET_LOOK_MARK_STANDARD, //   Standard Version Mark (a box)
+  SET_LOOK_SPEED,         //   Animation Speed (a choice)
+  SET_LOOK_TRANSITION,    //   Tab Transition (a choice)
+  SET_LOOK_REDUCE,        //   Reduce Motion (a box)
+  SET_LOOK_INTRO,         //   Startup Animation (a box; (02.10) Logo Entrance's None in its place)
+  SET_LOOK_INTRO_STYLE,   //   (02.10) Logo Entrance: Circles Joining, Classic, None (a choice)
+  SET_LOOK_WHEEL,         //   (02.12) Wheel Layout: Vertical, Carousel (a choice)
+  SET_LOOK_WHEEL_BOX,     //   (02.13) 3D Box of the Game (a box)
+  SET_LOOK_ACCENT,        //   Accent Colour (a choice)
+  SET_GROUP_LOOK_FONTS,   //   Appearance -> Letters
+  SET_LOOK_FONT,          //   Font (a choice: when EmuSuNi opens again)
+  SET_LOOK_SOUNDS,        //   Sound Pack (a choice: when EmuSuNi opens again)
+  SET_LOOK_BG_EFFECT,     //   Background Effect (a choice)
+  SET_LOOK_BACKDROP,      //   The Game's Picture Behind (a box)
+  SET_LOOK_MUSIC,         //   (02.04) Menu Music (a box; src/MenuMusic.h)
+  SET_LOOK_MUSIC_VOLUME,  //   (02.04) Music Volume (a choice)
+  SET_LOOK_MUSIC_CONSOLES,//   (02.04) Music per Console: each console's (and the other tabs') on or off, volume
+  SET_LOOK_MUSIC_SONG,    //   (02.04) Song for Every Console: Each Console's, EmuSuNi's 27, the player's (a list)
+  SET_LOOK_MUSIC_FOLDER,  //   (02.07) My Music Folder: a folder of songs, as a list (the chooser: SET_LOOK_BROWSE)
+  SET_LOOK_MUSIC_ORDER,   //   (02.07) Playlist Order: in order or at random (a choice)
+  SET_LOOK_MUSIC_TITLE,   //   (02.10) Song Name on Screen (a box: DrawNowPlaying)
+  SET_LOOK_ICONS,         //   (02.07) Icons per Console: each console with its icon (the first of their panels)
+  SET_LOOK_ICON_LIST,     //     a console's: Default, the console, its controller, none, its pictures, Import, Remove
+  SET_LOOK_WHEEL_ART,     //   (02.13) Wheel Pictures per Console: each console with its picture
+  SET_LOOK_WHEEL_ART_LIST,//     a console's: None, its pictures, Import, Remove
+  SET_LOOK_MUSIC_PICK,    //     (Music per Console's) a console's song: Default, No Music, the folder's, Import, Remove
+  SET_LOOK_BROWSE,        //     the drives' folders and their pictures or songs (an icon's, a song's, the folder)
+  SET_LOOK_FILES_REMOVE,  //     Remove an Icon / Remove a Song (the last of their panels)
+  SET_LOOK_IMPORT,    //   Import From USB: the icons, fonts and sounds of a drive's EmuSuNi-Apariencia
+  SET_LOOK_IMAGE,          // (02.10) Game Pictures: Box, Logo, Banner, Cartridge or Disc (a choice; src/GamePictures.h)
+  SET_LOOK_IMAGE_CONSOLES, //   Game Pictures per Console: each console's own (look_game_image_per)
+  SET_LOOK_IMAGE_IMPORT,   //   Import Game Pictures: EmuMovies' packs and EmuSuNi-Logos/... of a USB drive
+  SET_LOOK_SLIDES,         // (02.10) Slideshow: the chosen game's title screen and screenshots (a box, look_slideshow)
+  SET_LOOK_DESCRIPTION,    //   Description: LaunchBox's, under them (a box, look_description)
+  SET_DESCRIPTION,         //   Triangle -> Full Description: the whole text, a line a row
+  SET_LOOK_IMAGE_STATUS,   // (02.11) Game Pictures Download: how far the automatic download is (its row's detail)
+  SET_LOOK_VIDEO_SOUND,    // (02.12) Game Video Sound: the Wheel's game videos heard (a box, look_video_sound)
+  SET_DONATIONS,      // (02.06, the owner) Donations: the owner's PayPal QR code (assets/xmb/donate-qr.png)
 #ifdef EMUSUNI_VITA
   SET_VITA_FIRMWARE,    // (with-vita, src/Vita.h) PS Vita Firmware: what is there, Copy the Firmware, its progress
 #endif
 #ifdef EMUSUNI_SATURN
 #endif
-  SET_GROUP = 100,  // + index into Settings::Categories(): an emulation settings list
+  SET_GROUP = 160,  // + index into Settings::Categories(): an emulation settings list ((01.99) 100 until the
+                    // menu backgrounds' panels, (02.04) 128 until the menu's music: room for more)
 };
 static_assert(SET_GROUP_SYSTEM < SET_GROUP, "the menu's settings before the emulation settings lists");
+static_assert(SET_DONATIONS < SET_GROUP, "the menu's settings before the emulation settings lists");
 #ifdef EMUSUNI_VITA
 static_assert(SET_VITA_FIRMWARE < SET_GROUP, "the menu's settings before the emulation settings lists");
 #endif
@@ -1587,23 +1839,43 @@ struct SettingsGroup
   const char* name;
   const char* detail;   // what it holds, beside it
   std::vector<int> members;
+  int parent = -1;      // ((02.01) a list inside another's: its SET_GROUP_* (Circle goes back there); -1 the first level
 };
 const std::vector<SettingsGroup>& SettingsGroups()
 {
+  // ((02.01, the owner: «agrupa ahí todas las opciones de personalización de apariencia visual») Appearance holds every
+  // option of the menu's look, in lists of their own: Covers and Bezels' and Sound's entries moved there.)
   static const std::vector<SettingsGroup> groups = {
       {SET_GROUP_GAMES, "Consoles and Games", "Game folders, the consoles and tabs shown, their order",
        {SET_FOLDERS, SET_FOLDER_VIEW, SET_CONSOLES_SHOWN, SET_TAB_ONLINE, SET_TAB_FAVORITES, SET_CONSOLE_ORDER,
-        SET_CLEANUP
+        SET_TAB_JACKSPARROW, SET_CLEANUP
 #ifdef EMUSUNI_VITA
         , SET_VITA_FIRMWARE  // (with-vita)
 #endif
        }},
-      {SET_GROUP_COVERS, "Covers and Bezels", "Download covers, the games without one, bezels",
-       {SET_DOWNLOAD, SET_LAUNCHBOX, SET_NO_COVER, SET_COVERS, SET_BEZELS}},
-      {SET_GROUP_LOOK, "Appearance", "Themes, the menu, the icons and the help boxes",
-       {SET_THEMES, SET_STYLE, SET_MENU_SIZE, SET_CLOCK, SET_RATINGS, SET_CONSOLE_ICONS, SET_ICON_SIZE,
-        SET_HELP_BOXES}},
-      {SET_GROUP_SOUND, "Sound", "Sound effects and volume", {SET_SOUNDS, SET_VOLUME}},
+      {SET_GROUP_LOOK, "Appearance", "Everything that changes how EmuSuNi looks",
+       {SET_STYLE, SET_LOOK_WHEEL, SET_LOOK_WHEEL_BOX, SET_LOOK_WHEEL_ART, SET_GROUP_LOOK_BG, SET_GROUP_LOOK_COLOURS, SET_GROUP_LOOK_COVERS, SET_GROUP_LOOK_ICONS,
+        SET_GROUP_LOOK_FONTS, SET_GROUP_LOOK_ANIM, SET_GROUP_LOOK_SCREEN, SET_GROUP_LOOK_SOUND, SET_BEZELS,
+        SET_LOOK_IMPORT, SET_LOOK_RESET}},
+      {SET_GROUP_LOOK_BG, "Backgrounds and Theme", "Colour themes and each console's background",
+       {SET_THEMES, SET_BACKGROUNDS, SET_LOOK_BG_EFFECT, SET_LOOK_BACKDROP}, SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_COVERS, "Covers", "Their size and stars, downloading them, where they are kept",
+       {SET_LOOK_SHAPE, SET_LOOK_IMAGE, SET_LOOK_SLIDES, SET_LOOK_DESCRIPTION, SET_LOOK_VIDEO_SOUND,
+        SET_LOOK_IMAGE_CONSOLES,
+        SET_LOOK_IMAGE_IMPORT, SET_LOOK_IMAGE_STATUS, SET_MENU_SIZE, SET_LOOK_REFLECTION, SET_LOOK_ROUNDED, SET_LOOK_FOCUS, SET_RATINGS,
+        SET_LOOK_MARK_HACKS, SET_LOOK_MARK_STANDARD, SET_DOWNLOAD, SET_SNAPS, SET_LAUNCHBOX, SET_NO_COVER, SET_COVERS},
+       SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_ANIM, "Animations", "How fast and how the menu moves",
+       {SET_LOOK_SPEED, SET_LOOK_TRANSITION, SET_LOOK_REDUCE, SET_LOOK_INTRO_STYLE}, SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_COLOURS, "Colours", "The accent colour", {SET_LOOK_ACCENT}, SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_ICONS, "Icons", "The consoles' icons and their size",
+       {SET_CONSOLE_ICONS, SET_LOOK_ICONS, SET_ICON_SIZE}, SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_SCREEN, "Screen", "The clock and the help boxes", {SET_CLOCK, SET_HELP_BOXES}, SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_SOUND, "Menu Sounds", "Sound effects and volume",
+       {SET_SOUNDS, SET_VOLUME, SET_LOOK_SOUNDS, SET_LOOK_MUSIC, SET_LOOK_MUSIC_VOLUME, SET_LOOK_MUSIC_CONSOLES,
+        SET_LOOK_MUSIC_SONG, SET_LOOK_MUSIC_FOLDER, SET_LOOK_MUSIC_ORDER, SET_LOOK_MUSIC_TITLE},
+       SET_GROUP_LOOK},
+      {SET_GROUP_LOOK_FONTS, "Letters", "The menu's font", {SET_LOOK_FONT}, SET_GROUP_LOOK},
       {SET_GROUP_ONLINE, "Online and Accounts", "Online play, voice chat, RetroAchievements, my stats",
        {SET_ONLINE, SET_VOICE, SET_ACHIEVEMENTS, SET_MY_STATS}},
       {SET_GROUP_SYSTEM, "System", "Your data on a USB drive, updates, statistics, reset, about",
@@ -1611,9 +1883,66 @@ const std::vector<SettingsGroup>& SettingsGroups()
   };
   return groups;
 }
+// ((02.01) Appearance's options kept in settings.ini (src/Settings.cpp's look_*): each one's key; the boxes are ticked at
+// once (ToggleCheck), the choices open a panel as Console Icons does.)
+const char* LookKey(int setting)
+{
+  switch (setting)
+  {
+  case SET_LOOK_SHAPE: return "look_cover_shape";
+  case SET_LOOK_IMAGE: return "look_game_image";  // (02.10)
+  case SET_LOOK_SLIDES: return "look_slideshow";
+  case SET_LOOK_DESCRIPTION: return "look_description";
+  case SET_LOOK_VIDEO_SOUND: return "look_video_sound";  // (02.12)
+  case SET_LOOK_REFLECTION: return "look_reflection";
+  case SET_LOOK_ROUNDED: return "look_rounded";
+  case SET_LOOK_FOCUS: return "look_focus";
+  case SET_LOOK_MARK_HACKS: return "look_mark_hacks";
+  case SET_LOOK_MARK_STANDARD: return "look_mark_standard";
+  case SET_LOOK_SPEED: return "look_anim_speed";
+  case SET_LOOK_TRANSITION: return "look_transition";
+  case SET_LOOK_REDUCE: return "look_reduce_motion";
+  case SET_LOOK_INTRO: return "look_intro";
+  case SET_LOOK_INTRO_STYLE: return "look_intro_style";  // (02.10)
+  case SET_LOOK_WHEEL: return "look_wheel_layout";       // (02.12)
+  case SET_LOOK_WHEEL_BOX: return "look_wheel_box";      // (02.13)
+  case SET_LOOK_ACCENT: return "look_accent";
+  case SET_LOOK_FONT: return "look_font";
+  case SET_LOOK_SOUNDS: return "look_sound_pack";
+  case SET_LOOK_BG_EFFECT: return "look_bg_effect";
+  case SET_LOOK_BACKDROP: return "look_game_backdrop";
+  case SET_LOOK_MUSIC: return "look_music";                // ((02.04) src/MenuMusic.h)
+  case SET_LOOK_MUSIC_TITLE: return "look_music_title";    // (02.10)
+  case SET_LOOK_MUSIC_VOLUME: return "look_music_volume";
+  case SET_LOOK_MUSIC_SONG: return "look_music_song";
+  case SET_LOOK_MUSIC_ORDER: return "look_music_order";  // (02.07)
+  default: return nullptr;
+  }
+}
+bool LookBox(int setting)
+{
+  return setting == SET_LOOK_REFLECTION || setting == SET_LOOK_ROUNDED || setting == SET_LOOK_MARK_HACKS ||
+         setting == SET_LOOK_MARK_STANDARD || setting == SET_LOOK_REDUCE || setting == SET_LOOK_INTRO ||
+         setting == SET_LOOK_BACKDROP || setting == SET_LOOK_MUSIC || setting == SET_LOOK_MUSIC_TITLE ||
+         setting == SET_LOOK_SLIDES || setting == SET_LOOK_DESCRIPTION || setting == SET_LOOK_VIDEO_SOUND ||
+         setting == SET_LOOK_WHEEL_BOX;
+}
+
+// ((02.01) A group's index by its SET_GROUP_*, -1 for none.)
+int GroupIndex(int setting)
+{
+  const auto& groups = SettingsGroups();
+  for (size_t g = 0; g < groups.size(); g++)
+  {
+    if (groups[g].setting == setting)
+      return static_cast<int>(g);
+  }
+  return -1;
+}
 int GroupOfSetting(int setting)
 {
-  if (setting == SET_SAVED_DATA || setting == SET_CONTROLS || setting == SET_LANGUAGE || setting == SET_SEND_LOG)
+  if (setting == SET_SAVED_DATA || setting == SET_CONTROLS || setting == SET_LANGUAGE || setting == SET_SEND_LOG ||
+      setting == SET_DONATIONS)
     return -1;
   const auto& groups = SettingsGroups();
   for (size_t g = 0; g < groups.size(); g++)
@@ -1641,6 +1970,9 @@ struct SettingRow
   std::string help;     // the row's own help text (made with it: RetroAchievements' history, 00.75)
 };
 
+// (02.02) A line of a panel's `lines` that is this: its progress bar drawn there (SidePanel::progress), not a text.
+constexpr char PROGRESS_LINE[] = "\x01progress";
+
 // A PSP-style panel on the right: options to pick from, information text, or a settings list.
 struct SidePanel
 {
@@ -1665,6 +1997,14 @@ struct SidePanel
   std::string stars_line;
   // (00.87) Each option's own help at the bottom (an empty one, or none: OptionHelp's for its text).
   std::vector<std::string> helps;
+  // (02.02, the owner: «una barra de carga ... para así saber cuando cargó») An install, import or copy's bar, drawn at
+  // its line of `lines` (PROGRESS_LINE): how far (0 to 1; below 0 not known yet - its light runs along all of it), and
+  // its end: 0 going on, 1 done (full, green: "Done"), -1 failed (red: "Failed"), -2 cancelled ("Cancelled"). Its start
+  // (m_time) and the bytes done then: the time left from how fast it has gone since (ProgressLines).
+  float progress = -1.0f;
+  int progress_end = 0;
+  float progress_since = -1.0f;
+  uint64_t progress_from = 0;
 };
 
 struct Game
@@ -1716,6 +2056,15 @@ public:
       : m_display(display), m_data_dir(data_dir), m_assets_dir(assets_dir)
   {
     m_prefs.Load(UserDir() + "/xmb.ini");
+    // ((02.01) The Showcase style: its Home tab, its loading screen's look.)
+    s_tabs_home = NewStyle();
+    s_console_order_version++;
+    MenuShowcase::LoadingLook().store(LoadingLookOf());
+    if (NewStyle())
+      m_category = static_cast<int>(Category::Home);  // (the app opens on Home; back from a game, where it was)
+    if (CollectionHome())
+      m_home_row = 1;  // (Collection's Home - the Wheel's too -: on Continue Playing)
+    LoadSpineColors();
     // (01.24) The folders of Game Folders as read (a player's PS5 lost them at every start, v00.23): only the
     // xmb.ini's lines, no drive looked at here.
     for (const auto& [key, dir] : m_prefs.games_dirs)
@@ -1758,6 +2107,12 @@ public:
     m_dl_cancel = true;
     if (m_dl_thread.joinable())
       m_dl_thread.join();
+    StopBackgroundThread();  // ((01.99) a background being read)
+    MenuMusic::Get().Shutdown();  // ((02.04) its loader)
+    if (m_look_copy.joinable())
+      m_look_copy.join();  // ((02.07) an icon or a song being copied: it ends)
+    if (m_look_batch.joinable())
+      m_look_batch.join();  // ((02.13) Import All)
     StopCoverThread();
     {
       std::lock_guard lock(m_find_mutex);
@@ -1779,6 +2134,7 @@ public:
   {
     m_intro = true;
     m_intro_time = 0.0f;
+    MenuMusic::Get().Hold(true);  // ((02.09) the logo again: the music after it - UpdateMusic lets it go)
     m_pending_error = error;
     // (00.23) An online match's end (the other left, the connection was lost): said under Online Play's title.
     // (00.86: a match's only - after a game played alone, the end of our room that stayed open, if it ended meanwhile,
@@ -1832,6 +2188,7 @@ public:
   void SafeStart() { m_safe_start = true; }  // (01.11: main.cpp)
   ImFont* m_font = nullptr;
   ImFont* m_bold = nullptr;
+  ImFont* m_wide = nullptr;  // ((02.01) Michroma: the Showcase style's titles and spines - Latin letters only)
   void LoadAssets();
 
 private:
@@ -1852,6 +2209,7 @@ private:
     std::array<std::string, SYSTEM_COUNT> chosen;  // each console's folder (Game Folders, else its default one)
     std::string covers_on;                         // Settings -> Covers Saved On
     Library::Places known;                         // the places the menu had (a look: the games read when they changed)
+    int only = -1;  // ((02.04) the games of that console (a SystemId) alone - its tab's Square -, -1 every console's
   };
   struct ReadDone
   {
@@ -1863,11 +2221,12 @@ private:
     uint64_t fingerprint = 0;
     CoverFiles::Index cover_files;  // (covers: the pictures, the places they were listed from, where new ones go)
     std::string covers_line;
+    uint64_t consoles = 0;  // ((02.04) the consoles whose games alone were read (a bit a SystemId), 0 every console's
   };
   std::array<std::string, SYSTEM_COUNT> ChosenFolders() const;
   std::array<std::string, SYSTEM_COUNT> StoredChosen(const std::array<std::string, SYSTEM_COUNT>& chosen) const;
   void LoadCachedGames();
-  void AskRead(bool games, bool covers);
+  void AskRead(bool games, bool covers, int only = -1);  // ((02.04) only: one console's games)
   void ReadMain();
   bool ReadNow(const ReadAsk& ask, ReadDone* done);  // (the thread's; false: stopped, a newer read asked for)
   void ListCovers(const std::vector<std::string>& drives, const std::string& usb_covers, const std::string& covers_on,
@@ -1876,7 +2235,9 @@ private:
                            // options are open: the games are in another order then)
   void CoversRead(ReadDone& done);
   void GamesRead(ReadDone& done);
-  int ReadingGames() const;  // the games found so far while a read of them goes on, else -1
+  int ReadingGames() const;
+  int ReadingConsole() const;  // ((02.04) the console (a SystemId) whose games alone are read, -1 every console's
+  std::string ReadingLine(int list_system) const;  // ((02.04) "Reading your games...", or one console's  // the games found so far while a read of them goes on, else -1
   void UpdateReadingItems();
   void StartCoversOnce();  // the start's download of the missing covers, once the menu has the read's games and covers
   void HoldRead();         // a game starts: a read of the games stops, to start again with the menu (m_read_resume)
@@ -1916,7 +2277,7 @@ private:
     return system.default_folder[0] == '/' ? std::string(system.default_folder) :
                                              m_data_dir + "/" + system.default_folder;
   }
-  void RefreshGames();
+  void RefreshGames(int only = -1);  // ((02.04) only: a console's tab's Square, that console's games alone
   // The places games are found in by themselves (Library::FindPlaces): looked at again when a game list is
   // entered (at most every 1.5 s, on a thread: PlacesLooked takes its answer), or `now`; the games are read
   // again when they changed (a drive plugged in).
@@ -1932,6 +2293,56 @@ private:
   std::set<std::string> OffConsoles() const;  // the keys turned off for Only the Ones I Choose
   void UpdateShownConsoles();
   void OpenConsolesShown(int selected = -1);
+  // ((02.04, the owner: "activar o desactivar la música en las consolas") Music per Console: the keys whose music is
+  // off (settings.ini look_music_off: "snes,general"), its panel (Music Volume on its top), its row's word; Music
+  // Volume in percent (look_music_volume, 0 to 100 in steps of 10).
+  std::set<std::string> MusicOff() const;
+  void OpenMusicConsoles(int selected = -1);
+  std::string MusicOffDetail() const;
+  int MusicVolume() const;
+  // ((02.04, the owner: "elegir una canción para todas las consolas") Song for Every Console's list (Cross: the one;
+  // the row selected plays meanwhile: UpdateMusic) and its row's word.
+  void OpenMusicSong();
+  std::string MusicSongDetail() const;
+  // ((02.07, the owner: "cambiar el icono por consola y... importar la imagen de un usb"; Gabriel: his own music, a song
+  // per console, a folder of songs) Icons per Console and a console's song: their lists, a chooser of the drives' files
+  // (an icon's picture, a song, My Music Folder), the copy into EmuSuNi, Remove; MenuLook's functions below OwnIcon.
+  std::string IconChoice(const std::string& key) const;
+  std::string IconChoiceName(const std::string& key) const;
+  std::string IconsDetail() const;
+  std::vector<std::string> IconPictures(const std::string& key) const;
+  void OpenIconConsoles(const std::string& select_key = {});
+  void OpenIconList(const std::string& key, const std::string& select_key = {});
+  void ChooseIcon(const std::string& value);
+  void ForgetIcon(const std::string& path);
+  ImTextureID PictureIcon(const std::string& path, float* aspect);
+  bool DrawConsoleIcon(ImDrawList* dl, SystemId id, ImVec2 c, float s, ImU32 color, bool card);
+  ImTextureID FavoritesIcon(float* aspect);  // ((02.09) Favorites' own picture, none: the star)
+  // ((02.14, Gabriel) All Games' own picture (none: its drawing); drawn at `c`, `s` wide - false: none to draw.
+  ImTextureID AllIcon(float* aspect);
+  bool DrawAllIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 tint);
+  void DrawFavoritesIcon(ImDrawList* dl, ImVec2 c, float s, float r, ImU32 fill, ImU32 outline = 0);
+  std::string MusicFolder() const;
+  std::string MusicFolderDetail() const;
+  std::string MusicPickDetail(const std::string& key) const;
+  void OpenMusicPick(const std::string& key, const std::string& select_key = {});
+  void ChooseSong(const std::string& key, const std::string& file, bool off);
+  void OpenLookBrowse(const std::string& kind, const std::string& dir, const std::string& select_key = {});
+  void OpenLookRemove(const std::string& select_key = {});
+  void LookFilesRow(const SettingRow& row, int direction);
+  bool LookFilesBack();
+  void StartLookCopy(const std::string& from, const std::string& to);
+  void UpdateLookCopy();
+  std::string m_look_console;      // the console of the icon's or song's list open ("general": Home's song)
+  std::string m_look_kind;         // the chooser's and Remove's: "icon", "song", "folder"
+  std::string m_look_dir;          // the chooser's folder ("": the places)
+  std::string m_look_armed;        // a Remove row Cross was pressed on once (Cross again: removed)
+  std::thread m_look_copy;         // a file copied into EmuSuNi (an icon's picture, a song)
+  std::atomic<int> m_look_copy_state{0};  // 0 none, 1 copying, 2 done, 3 failed
+  std::string m_look_copy_from, m_look_copy_to, m_look_copy_console;
+  int m_music_changes = 0;         // My Music Folder's or the songs' files changed (UpdateMusic reads them again)
+  std::set<std::string> m_music_said;  // the songs whose failure was said (once a session)
+  std::string m_music_inputs = "-";    // what decided the song wanted last (UpdateMusic)
   // Settings -> Covers Saved On: the folder new covers go to (check: make it, and the internal storage when it
   // can't be), and what the Settings list says of it.
   std::string CoversSaveDir(bool check);
@@ -2030,6 +2441,9 @@ private:
   int StandardMark(const Game& game) const;
   float DrawStandardMark(ImDrawList* dl, ImVec2 left_center, float r, int mark, float alpha, bool label);
   float StandardMarkWidth(float r, int mark, bool label) const;
+  // ((02.04) Showcase's and Collection's game: the list's marks in a row - the standard version's with its word, RA,
+  // HACKS -, from left_center; their width (dl null: measured only, 0: none).
+  float DrawGameMarks(ImDrawList* dl, const Game& game, ImVec2 left_center, float alpha);
   float DrawCountryTag(ImDrawList* dl, float x, float cy, const std::string& country, float size, float a);
   int OnlinePlayersMost(int game) const;
   std::string OnlinePlayersHelp() const;
@@ -2037,6 +2451,31 @@ private:
   // (00.95) The room's players the host chose (Play Online's Players: 2 to m_online_players_most).
   int m_online_players = 2, m_online_players_most = 2;
   NetProto::LobbyGame m_online_found = NetProto::LobbyGame::Looking;
+  // ((02.02) The host's version of the room's N64 or PS1 game when ours is of the other TV family: RegionClash)
+  std::string m_online_region_clash;
+  // ((02.09, the owner) ... its host's file's standard name ("" not known), the host's version in Downloads (offer, when
+  // has_offer), the host's notices said (a guest's id, nickname and version, once a room).)
+  std::string m_online_region_name;
+  JackSparrowUi::GameOffer m_online_region_offer;
+  bool m_online_region_has_offer = false;
+  std::set<std::string> m_online_clash_told;
+  // ((02.09) What is said of it: the host's version, ours and what to do (a guest's), a guest's (the host's).)
+  std::string RegionHostLine() const
+  {
+    return m_online_region_name.empty() ? "The host has the " + m_online_region_clash + " version" :
+                                          "The host has the " + m_online_region_clash + " version: " +
+                                              m_online_region_name;
+  }
+  static std::string RegionYoursLine(const std::string& mine)
+  {
+    return "Yours is the " + mine +
+           " version: on N64 and PS1 both players need the same one. Download the host's to play.";
+  }
+  static std::string RegionGuestLine(const std::string& nick, const std::string& version, const std::string& room)
+  {
+    return nick + " has the " + version + " version and the room's is " + room +
+           ": on N64 and PS1 both need the same one";
+  }
   // (00.95) Triangle -> Link Cable Online's room being made (m_online_link); the game for Game Boy 2 (m_games' index:
   // a guest's own - the room's game at first, when it has it -; the host's file of the guest's), a guest's said.
   bool m_online_link = false;
@@ -2064,12 +2503,19 @@ private:
     int game = -1;      // ... its m_games' index (its cover)
     bool mine = false;  // the player's own room
     bool together = false;
+    // ((02.02) An N64's or a PS1's room of another region's version than ours (RegionClash): not joined - its version)
+    std::string needs_version;
   };
   void BuildOnlineTable();
   void DrawOnlineTable(ImDrawList* dl, float alpha, float x0, float x1, float top, float bottom, bool summary);
   bool OnlineTabInput(uint32_t pressed);
   // (`watch`: (01.15) as a spectator, though a player's place is left - the Touchpad.)
   void JoinOnlineRow(const OnlineRow& row, bool watch = false);
+  // ((02.09, the owner) RegionClash found: the host's version kept, its file's standard name, whether Downloads has it;
+  // a listed room's (Cross on its row: SET_OL_REGION's panel); the host's version put to download.)
+  void RegionClashFound(const NetProto::GameInfo& game, const std::string& host_version, const std::string& mine);
+  void OpenRegionNotice(const OnlineRow& row);
+  void DownloadHostVersion();
   // (01.15, the owner) The selected room takes a spectator now - its host lets them, a spectator's place is left, the
   // game is ours: the Touchpad watches it, a player's place left or not (Cross joins it as before). An older host's room
   // (before 01.05) never does: the server says it isn't watchable.
@@ -2124,10 +2570,30 @@ private:
     PAGE_TOP = 2,
     PAGE_PLAYERS = 3,
     PAGE_ELO = 4,
-    ONLINE_PAGES = 5,
+    PAGE_FRIENDS = 5,    // ((01.92) the friends)
+    PAGE_CONNECTED = 6,  // ((01.92) every player online now)
+    ONLINE_PAGES = 7,
   };
   int m_online_page = PAGE_ROOMS;
   bool OnlinePageInput(uint32_t pressed);
+  // ((02.06) The Friends page's tabs: Cross + L2 / R2 (CrossChord), on that page with nothing over it; Cross's action
+  // on its release. Called each pass before HandleInput, with the buttons held.)
+  uint32_t CrossChordInput(uint32_t pressed, uint32_t held);
+  // ((02.10, Gabriel: the menu's music as a player) R2 held + R1 / L1 the next / previous song, + Square pause / play
+  // (src/MenuMusic.h Chord); the song's name ((02.11) at the top left) a few seconds as it starts (Song Name on
+  // Screen) and as those buttons are pressed; ((02.11) R2 held: the music's buttons in the legend at the bottom).
+  uint32_t MusicChordInput(uint32_t pressed, uint32_t held, uint32_t repeated);
+  void MusicButton(MenuMusic::Chord::Action action);
+  void ShowNowPlaying(const std::string& label, bool always);
+  void DrawNowPlaying(ImDrawList* dl);
+  MenuMusic::Chord m_music_chord;
+  uint64_t m_now_serial = 0;      // the song whose name was shown (MenuMusic's serial)
+  std::string m_now_label;        // "Now Playing", "Music Paused"... (English: the languages' key)
+  std::string m_now_name;         // the song's name
+  float m_now_time = -100.0f;     // when it was shown (m_time)
+  bool m_now_wanted = false;      // a skip: the next song's name shown as it starts, Song Name on Screen or not
+  void StepFriendsSub(int step);
+  CrossChord m_cross_chord;
   void DrawOnlinePages(ImDrawList* dl, float alpha, float x0, float x1, float y);
   // The world chat's page (Netplay::GetWorldChat): its lines, the one selected (-1: none - the newest at the bottom),
   // a line's actions (mute its player, report it), the last answer said (a toast).
@@ -2165,6 +2631,59 @@ private:
   void DrawEloTable(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom);
   int m_elo_game = 0;
   int m_elo_index = 0;
+  // ((01.92, the owner: "un sistema de amigos ... desafiarlos o invitarlos a jugar, que diga si está online o no") The
+  // Friends page (src/Friends.h): its rows - a section's title (kind -1) or a player of a list -, the one selected (of
+  // the players'); a challenge's friend, invited once our room is made; the invitations' notice over the menu.
+  struct FriendRow
+  {
+    int kind = -1;  // NetProto::FriendListKind's, -1: a section's title, (02.02) MESSAGE_ROW: a message
+    NetProto::FriendEntry e;
+    std::string header;
+    std::string text;   // ((02.02) a message's)
+    bool mine = false;  // ((02.02) ours)
+  };
+  static constexpr int MESSAGE_ROW = 50;
+  std::vector<FriendRow> FriendRows() const;
+  void DrawFriendsTable(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom);
+  bool FriendsInput(uint32_t pressed);
+  void OpenFriendActions(const FriendRow& row);
+  void UpdateFriends();
+  void JoinFriendRoom(const Friends::Notice& n);
+  void FriendInviteInput(uint32_t pressed);
+  void DrawFriendInvite(ImDrawList* dl, float dt);
+  int m_friends_index = 0;
+  // ((02.04, the owner: «hay que ordenar la cosa en otras subpestañas») The page's tabs - Chats (Messenger's way: the
+  // people chatted with, the conversation beside; src/Friends.h's Chats, kept on this PS4), Friends (online first),
+  // Recent (the search's finds, those played with lately), Requests (invitations, for us, ours): (02.06, the owner)
+  // Cross + L2 / R2 go through them - L2 / R2 alone the pages only, "si no se confundirán" (L1 / R1 stay the
+  // Library's tabs, as the owner asked in 01.09; Left / Right the XMB's columns). The chat selected on Chats; one to
+  // select there (a message just sent from a friend's row).
+  static constexpr int FRIENDS_SUBS = 4, SUB_CHATS = 0, SUB_FRIENDS = 1, SUB_RECENT = 2, SUB_REQUESTS = 3;
+  int m_friends_sub = SUB_CHATS;
+  int m_chats_index = 0;
+  std::string m_chat_focus;
+  void DrawFriendSubs(ImDrawList* dl, float alpha, float x0, float x1, float y);
+  void DrawFriendChats(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom);
+  bool FriendChatsInput(uint32_t pressed);
+  std::string m_friend_challenge, m_friend_challenge_nick;
+  float m_friend_challenge_at = 0.0f;
+  std::vector<Friends::Notice> m_friend_invites;  // waiting for their notice
+  bool m_friend_invite_open = false;
+  Friends::Notice m_friend_invite;
+  int m_friend_invite_choice = 0;
+  float m_friend_invite_slide = 0.0f;
+  float m_friends_identity_at = -100.0f;
+  std::string m_nick_taken_said;  // ((02.15) the nickname shown we said is another's (once a session each)
+  // ((01.92, the owner: "una subpestaña de online a todos los conectados para enviar solicitud de amistad e invitarlo a
+  // jugar o desafiarlo") The Connected page: every player online now (Friends' list); the row selected.
+  void DrawConnectedTable(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom);
+  bool ConnectedInput(uint32_t pressed);
+  int m_connected_index = 0;
+  // ((01.92, the owner: "que tbn al crear una partida me aparezcan invitar a mis amigos a jugar") Our room's Invite
+  // Friends: the friends online, ticked as each is invited (the room's code: the ticks are that room's).
+  void OpenInviteFriends(int selected);
+  std::vector<std::string> m_room_invited;
+  std::string m_room_invited_code;
   std::vector<TopRow> m_top_rows;
   int m_top_index = 0;
   uint32_t m_top_serial = 0, m_top_logged = 0;
@@ -2365,6 +2884,7 @@ private:
   void OpenStatsNotice();
   void StartStats();
   void OpenHelpPanel();  // (00.90) Settings -> How to Help
+  void OpenDonationsPanel();  // ((02.06, the owner) Settings -> Donations: the PayPal QR code)
   // (00.91) Send Log (src/LogReport.h): asked, sent, its code; the question after a crash.
   void OpenSendLogPanel();
   void BuildSendLogPanel();
@@ -2472,8 +2992,53 @@ private:
   void AskPatchedRemove();
   void UpdatePatchedCopy();
   void ArcadePanelChoice();  // Cross on one of their options
+  // (02.02) An install, import or copy's progress in a panel's lines: its bar (PROGRESS_LINE), then the bytes done of all
+  // and, once it has gone a while, about how long is left (total 0: not known yet - the bar's light runs, no line).
+  // ProgressEnd: its end on the bar (1 done, -1 failed, -2 cancelled). DrawProgressBar: the bar, at its line.
+  void ProgressLines(std::vector<std::string>* lines, uint64_t done, uint64_t total);
+  void ProgressEnd(std::vector<std::string>* lines, int end);
+  void DrawProgressBar(ImDrawList* dl, ImVec2 p0, float width);
   bool ArcadePanelBack();    // Circle on one of them (true: taken)
   std::string PatchedDir() const;  // <the Arcade's system folder>/fbneo/patched (Emulator.cpp's)
+  // (01.99, the owner: "tal cual como se gestiona en 3ds", src/GameTextures.h) A PS1 or PSP game's Triangle ->
+  // Updates, DLC and Mods, as a 3DS game's: its list of four parts - Updates and DLC (none on these consoles), Mods (game
+  // files of their own), Textures (Texture Pack On / Off, Install Textures from the player's pack on a thread of its own:
+  // UpdateDiscTextures every frame, Remove Textures). select_key: that row selected.
+  void OpenDiscExtras(int game, const std::string& select_key = {});
+  void OpenDiscTexConfirm();
+  void AskDiscTexRemove();
+  void UpdateDiscTextures();
+  void DiscPanelChoice();  // Cross on its options panels (its rows are ChangeSettingRow's)
+  bool DiscPanelBack();    // Circle on them (true: taken)
+  // (01.99, the owner: a menu background per console, src/MenuBackgrounds.h) Settings -> Menu Backgrounds and a game's
+  // Settings -> Menu Background: each console's (and every console's) list - Default, its pictures, Import Background,
+  // Remove Background -, kept in xmb.ini (m_prefs.backgrounds); the one wanted for the list shown read beside the menu
+  // (UpdateBackground, every frame) and drawn behind it (DrawMenuBackground).
+  std::vector<std::string> BackgroundFolders(const std::string& console) const;  // its Roms/<console>/fondos
+  std::vector<MenuBackgrounds::Picture> BackgroundPictures(const std::string& console) const;
+  std::string BackgroundChoice(const std::string& console) const;  // its own choice's file ("": none)
+  std::string BackgroundName(const std::string& console) const;    // its choice, as a row says it
+  std::string BackgroundsDetail() const;                            // Settings' row
+  void OpenBackgroundConsoles(const std::string& select_key = {});
+  void OpenBackgroundList(const std::string& console, const std::string& select_key = {});
+  void OpenBackgroundImport(const std::string& select_key = {});
+  void OpenBackgroundImportConfirm(size_t index);
+  void OpenBackgroundRemove(const std::string& select_key = {});
+  void AskBackgroundRemove(size_t index);
+  void OpenBackgroundBrowse(const std::string& dir, const std::string& select_key = {});  // ((02.04) "" the places)
+  void LeaveBackgroundImport(const std::string& select_key);  // ((02.04) Import's panels left: where they came from)
+  void ChooseBackground(const std::string& file);  // the list's console's ("": Default)
+  void BackgroundsRow(const SettingRow& row, int direction);
+  void BackgroundsPanelChoice();
+  bool BackgroundsPanelBack();
+  void UpdateBackgroundImport();
+  void UpdateBackground();
+  bool DrawMenuBackground(ImDrawList* dl, bool library);  // false: none (the theme's drawn)
+  void StopBackgroundThread();
+  // ((02.04) The menu's music: each frame, the tab's song wanted (src/MenuMusic.h); where a console's song is looked for.)
+  void UpdateMusic();
+  std::vector<std::string> MusicPlaces(const std::string& key) const;
+  std::string m_music_key = "-";  // the key last wanted ("-": none yet)
   // The game's index in m_games by its file (-1 gone: the games read again meanwhile).
   int GameIndexOf(const std::string& path) const;
   // A game's extras panels: Start the Game, its row (after the game closed for an install or removal).
@@ -2484,6 +3049,137 @@ private:
   void OpenAfterGame(const GameExtras::AfterGame& after);
 
   bool Library() const { return m_prefs.style != "xmb"; }
+  // ---- ((02.01, the owner: «ok, entonces harás el del video y uno propio») The Showcase style (es «Vitrina»): the
+  // Library's tabs and buttons - Library() is true for it too -, its games as 3D boxes, the game's panel on the right,
+  // a Home tab, light waves (src/MenuShowcase.h). Settings -> Appearance -> Frontend Look. ----
+  bool Showcase() const { return m_prefs.style == "showcase"; }
+  // ((02.01, the owner: «y uno propio») The Collection style (es «Colección»): the shelf of spines, Home with the
+  // cartridges (MenuShowcase.h's second half). NewStyle: either - the Home tab, the game's actions, their pictures.)
+  bool Collection() const { return m_prefs.style == "collection"; }
+  // ((02.12, the owner: «un frontend así, con los logos girando como rueda o carrusel... Hacerlo como tema nuevo»)
+  // The Wheel style (es «Rueda»): the games' logos on a wheel - Up / Down turn it; Wheel Layout: Carousel, along the
+  // bottom -, the chosen one's video, slideshow or cover on a screen, its card under it (src/MenuWheel.h). Home and
+  // the loading screen: Collection's and Showcase's; the game's actions: Collection's buttons.)
+  bool Wheel() const { return m_prefs.style == "wheel"; }
+  bool NewStyle() const { return Showcase() || Collection() || Wheel(); }
+  bool CollectionHome() const { return Collection() || Wheel(); }  // (Home: Continue Playing big, the cartridges)
+  // ((02.12) The Wheel's wheel of logos (its games show their logos: ShownKind).)
+  float DrawLogoWheel(ImDrawList* dl, float alpha, int c, MenuWheel::Layout layout, ImVec2 centre, float scale,
+                      const MenuWheel::Bounds& room);
+  float NowPlayingAlpha() const;  // ((02.12) the song's notice: how much of it shows now (0: none)
+  // ((02.13) The Wheel's gap: the chosen game's 3D box - LaunchBox's Box - 3D (Frontend's: its texture once read,
+  // else asked for; none: its cover made a box) -, the player's own picture (a console's, a game's; a character or a
+  // whole background): read beside the menu; Wheel Pictures per Console's panels; Import From USB's Import All.
+  ImTextureID Box3D(int game, float* aspect);
+  // ((02.12) Frontend's side of Box3D: each game's 3D box file ("" none there; looked for once, again after its
+  // download or an import), the games whose 3D box was asked for this session, the last 4 read (their textures
+  // kept), the list of pictures asked for again (older than 02.12).)
+  std::map<std::string, std::string> m_box3d_files;
+  std::set<std::string> m_box3d_asked;
+  std::vector<std::string> m_box3d_recent;
+  bool m_box3d_list_asked = false;
+  void DrawWheelBox(ImDrawList* dl, int game, float alpha);
+  std::string ConsoleWheelArt(const std::string& key) const;
+  std::string GameWheelArt(int game);
+  std::vector<std::string> WheelArtPictures(const std::string& key) const;
+  std::string WheelArtDetail() const;
+  void UpdateWheelArt();
+  bool WheelArtBackground() const;
+  bool WheelArtFrame() const;  // ((02.15) a whole background with a see-through hole: the frame of what is in it
+  void OpenWheelArtConsoles(const std::string& select_key = "");
+  void OpenWheelArtList(const std::string& key, const std::string& select_key = "");
+  void ChooseWheelArt(const std::string& value);
+  void StartLookBatch();
+  void SaveWheelTemplate();  // ((02.14) the Wheel's template to a USB drive's EmuSuNi-Apariencia/rueda/plantilla/
+  int LoadingLookOf() const { return Showcase() || Wheel() ? 1 : Collection() ? 2 : 0; }  // (MenuShowcase::LoadingLook)
+  bool WheelCarousel() const;  // Wheel Layout: Carousel (else the wheel on the left)
+  void DrawWheelBackground();
+  void DrawWheelGames(ImDrawList* dl, float alpha, int c);
+  // ((02.12) The Wheel's screen: the chosen game's video - Frontend's. Asked each frame the screen is drawn, for the
+  // game chosen a second (m_games' index): true, its frame's texture, its shape, how far it is (0 to 1; below 0 not
+  // said); false: none - its slideshow, else its cover. A frame without the question, or another game: it stops.)
+  bool GameVideoFrame(int game, ImTextureID* frame, float* aspect, float* progress);
+  // ((02.12) Frontend's side of it, src/GameVideos.h: whether the video GameVideoFrame gives is heard; each frame's
+  // upkeep (the player told what the last frame asked for); everything stopped and let go (a game starts); a game's
+  // video file (where Covers Saved On saves, else the other place: looked for once, again after an import); the
+  // video asked for this frame, its texture and the video whose picture is in it.)
+  bool GameVideoHeard() const { return m_video_heard; }
+  void UpdateGameVideo();
+  void StopGameVideo();
+  std::string VideoPathOf(int game);
+  std::string m_video_asked, m_video_shown;
+  bool m_video_heard = false;
+  ImTextureID m_video_texture{};
+  uint32_t m_video_w = 0, m_video_h = 0;
+  std::vector<uint8_t> m_video_pixels;
+  std::map<std::string, std::string> m_video_files;
+  int m_image_import_kind = 0;  // (the import at work: GamePictures' kind - a pack of videos says so)
+  void DrawCollectionBackground();
+  void DrawCollectionGames(ImDrawList* dl, float alpha, int c);
+  void DrawCollectionHome(ImDrawList* dl, float alpha);
+  bool JumpLetter(int direction);              // Collection's L2 / R2: the previous or next first letter
+  uint32_t SpineColor(int game);               // its cover's colour, once known (else its console's)
+  void LoadSpineColors();
+  void KeepSpineColor(const std::string& key, const ImageRGBA& image);
+  std::map<std::string, uint32_t> m_spine_colors;  // by game key: covers/.spine-colors.txt
+  std::set<std::string> m_spine_asked;
+  std::string GamesLine(int c);  // a list of games' line under its title
+  void SetStyle(const std::string& style);  // at once (the tabs, the lists, the loading screen's look); not saved
+  void ResetLook();                          // Settings -> Appearance -> Reset Appearance
+  std::string LookSummary(int group) const;  // an Appearance list's row: what is chosen in it
+  MenuShowcase::Ui ShowcaseUi();
+  void DrawShowcaseBackground();
+  void DrawShowcaseGames(ImDrawList* dl, float alpha, int c);
+  void DrawShowcaseHome(ImDrawList* dl, float alpha);
+  bool ShowcaseInput(uint32_t pressed);  // the game's actions and Home: true when it took the press
+  void ShowcaseAction(int game, int action);
+  std::vector<int> ShowcaseActions(int game);  // the panel's actions for a game (SHOW_* below)
+  bool HomeContinues(int index);  // ((02.09) Home's game `index`: Cross continues it (a state), else plays it)
+  void BuildHome();
+  void UpdateShowcase(float dt);
+  // A game's save states and picture, looked at once (again after a game: ForgetStatePictures).
+  struct GameFacts
+  {
+    bool checked = false;
+    int states = 0, newest_slot = -1;
+    int64_t newest = 0;
+    std::string picture;  // the newest state's picture, else its screenshot, else none
+    bool state_picture = false;
+    std::string snap;     // where its screenshot is (or goes)
+  };
+  const GameFacts& FactsOf(int game);
+  // A picture of Showcase's (a state's, a screenshot): its texture once read, as Cover() (UpdateCovers makes it).
+  ImTextureID Picture(const std::string& path, float* aspect);
+  std::string SnapPath(const Library::Game& rom);
+  // ((02.10) Game Pictures, src/GamePictures.h: the picture a game's list shows - the kind chosen when the game has it
+  // (*flat: a logo, a banner, a cartridge or a disc, drawn with its own shape), else its cover; a console's kind; the
+  // pictures shown forgotten (the kind changed, an import ended) or a game's (its picture came); Game Pictures per
+  // Console; Import Game Pictures; the import's end and LaunchBox's list, each frame.)
+  // ((02.12) box false: no cover in its place - the Wheel draws a game without a logo as its name)
+  ImTextureID ShownCover(int game, float* aspect, bool* flat, bool box = true);
+  int ShownKind(SystemId system) const;
+  std::string ShownPath(const std::string& key, int kind, bool save);  // (where its file is - save: where it goes)
+  void ForgetShown();
+  void ForgetShownGame(const std::string& key);
+  void OpenImageConsoles();
+  std::string ImageConsolesDetail() const;
+  void OpenImageImport();
+  void ImportImagePack(int option);
+  void UpdateGamePictures();
+  bool PicturesWanted() const;       // ((02.11) a console shows another kind than the box)
+  std::string PicturesStatus() const;  // ((02.11) "Downloading 123 / 4768", ...: English, for PS4Lang::T)
+  void OpenPicturesStatus();
+  // ((02.10) «Diapositivas y descripción»: the chosen game's, each frame; its slideshow's two pictures (the one shown, the
+  // next fading in); the slideshow in a box; the description's lines (wrapped, cut with "..."), in a box (its height);
+  // Triangle -> Full Description; a game's slideshow folders (where Covers Saved On saves, the other place).)
+  void UpdateSlides(float dt);
+  bool SlidesReady() const;
+  bool SlideTextures(ImTextureID* now, float* now_aspect, ImTextureID* next, float* next_aspect, float* fade);
+  void DrawSlides(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float alpha, float dots_y = -1.0f);
+  std::vector<std::string> DescriptionLines(float width, int lines, float size);
+  float DrawDescription(ImDrawList* dl, ImVec2 at, float width, int lines, float alpha);
+  void OpenDescription(int game, bool refresh = false);
+  std::vector<std::string> SlideFolders(const std::string& key);
   int LibraryTab() const;
   void LoadPlayed();
   void SavePlayed() const;
@@ -2491,7 +3187,8 @@ private:
 
   void Draw(float dt);
   void DrawBackground();
-  void DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 center, float size, ImU32 color);
+  // (always: (02.01) drawn whatever Settings -> Console Icons says - its own drawing, ConsoleArt's tried before)
+  void DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 center, float size, ImU32 color, bool always = false);
   void DrawOnlineMark(ImDrawList* dl, ImVec2 center, float size, float alpha);
   void DrawItem(ImDrawList* dl, const Item& item, float y, bool selected, float alpha);
   void DrawSidePanel(ImDrawList* dl, float dt);
@@ -2541,6 +3238,7 @@ private:
   bool m_read_quit = false;
   std::optional<ReadAsk> m_read_ask;
   bool m_read_busy = false, m_read_busy_games = false;
+  int m_read_busy_only = -1;  // ((02.04) the read going on: one console's (its SystemId), -1 every console's
   std::optional<ReadDone> m_read_covers, m_read_done;
   Library::ScanProgress m_read_progress;
   // The thread's own: the files' contents it learnt (and the cache's), what the cache on disk has.
@@ -2559,6 +3257,7 @@ private:
   int m_reading_shown = -1;
   bool m_running = false;  // Run() is drawing the menu (not before its first time, nor while a game runs)
   bool m_read_resume = false;  // a read of the games was stopped for a game: again when the menu comes back
+  int m_read_resume_only = -1;  // ((02.04) that read: one console's (its SystemId), -1 every console's
   std::vector<std::pair<NetProto::LibraryGame, std::string>> m_online_library_files;  // (SelectedPaths' note)
   // Where the games were looked for (the last read): the places, each console's number of games, the covers'
   // folder on a USB drive ("" without a drive).
@@ -2631,14 +3330,82 @@ private:
   bool Fresh(uint32_t button) const { return (m_repeated & button) == 0; }
   bool TabsSettled() const { return m_time - m_tab_changed >= MenuNav::TAB_SETTLE; }
   std::map<std::string, std::unique_ptr<Sound>> m_sounds;
+  std::set<std::string> m_own_sounds;  // ((02.10) those of them that are the player's (themes/sounds))
   ImTextureID m_wallpaper{};
   ImTextureID m_logo{};  // the "EmuSuNi" letters
   ImTextureID m_help_qr{};  // (00.90) How to Help's QR code (loaded the first time it opens)
   // (01.04, the owner) The group on Telegram's (assets/xmb/telegram-qr.png, scripts/make-help-qr.py): How to Help, beside
   // the website's, and a log sent, under its code.
   ImTextureID m_telegram_qr{};
+  ImTextureID m_donate_qr{};  // ((02.06) Donations' QR code: loaded the first time it opens)
   float m_logo_aspect = 4.0f;
   ImTextureID m_glow{};  // a soft round light (white, gaussian alpha): the intro's stardust
+  // ((02.01) The Showcase style's state.)
+  std::string m_style_saved;  // Frontend Look's panel open: the style in use (its preview shows the others)
+  std::map<std::string, GameFacts> m_game_facts;  // by game key
+  struct PictureEntry
+  {
+    ImTextureID texture{};
+    float aspect = 1.5f;
+    uint64_t used = 0;
+    bool requested = false, missing = false;
+  };
+  std::map<std::string, PictureEntry> m_pictures;  // by file
+  bool m_show_actions = false;  // Triangle on a game: its panel's actions being chosen
+  int m_show_action = 0, m_show_game = -1;
+  std::vector<SystemId> m_home_consoles;  // Home's cards (the consoles shown)
+  std::vector<int> m_home_recents;        // Home's Continue Playing (game indices, the last played first)
+  int m_home_row = 0, m_home_card = 0, m_home_recent = 0;
+  float m_home_card_pos = 0.0f, m_home_recent_pos = 0.0f;
+  float m_snap_rest = 0.0f;  // how long the game chosen has been chosen (its screenshot asked for after 1 s)
+  int m_snap_for = -1;
+  std::set<std::string> m_snap_asked;  // the games whose screenshot was looked for this session
+  // ((02.01) Appearance's options of the look, read once a frame (UpdateLook).
+  bool m_look_reflection = true, m_look_rounded = false, m_look_flat = false, m_look_hacks = true,
+       m_look_standard = true;
+  int m_look_focus = -1;  // the chosen one's mark: -1 the style's own, 0 a halo, 1 the four dots, 2 none
+  std::string m_look_transition = "fade";
+  uint32_t m_accent = 0;  // the accent colour (0: the theme's)
+  void UpdateLook();
+  // ((02.01) Appearance -> Import From USB, the player's own icons and the effect and picture behind the menu.)
+  std::vector<std::pair<std::string, std::string>> m_look_import;  // a drive's file -> where it goes
+  void OpenLookImport();
+  void ImportLookFile(int option);
+  std::map<std::string, std::pair<ImTextureID, float>> m_own_icons;  // by console key: its texture, its shape
+  ImTextureID OwnIcon(const std::string& key, float* aspect);
+  void DrawLookEffect(ImDrawList* dl);
+  bool ThemeWaves() const;  // ((02.04) the theme's own waves drawn: Background Effect decides)
+  void DrawBackgroundEffect(ImDrawList* dl, MenuBackgrounds::Look look);  // ((02.02) the owner's five)
+  uint32_t EffectTint();
+  void DrawGameBackdrop(ImDrawList* dl);
+  int m_coll_game = -1;      // ((02.01) Collection: the game out of the shelf, its box coming out (0 -> 1)
+  float m_coll_anim = 0.0f;
+  // ((02.12) The Wheel: where it is (turning to the chosen one the short way round), for which list of how many; an
+  // arrow held (its repeats: past a moment, letter by letter) and the letter's moment; the game chosen, how long.
+  float m_wheel_pos = 0.0f;
+  int m_wheel_list = -1, m_wheel_count = 0;
+  int m_wheel_repeats = 0;
+  float m_wheel_letter_time = -10.0f;
+  int m_wheel_game = -1;
+  float m_wheel_rest = 0.0f;
+  float m_wheel_video_in = 0.0f;  // (its video coming in over the screen's picture: 0 -> 1)
+  // ((02.13) The gap's box: its game coming in, the one before going; the player's picture: wanted, shown, being read,
+  // its texture and size, coming in; what decided it last; each console's games' pictures (their names' way).
+  int m_box_game = -1, m_box_prev = -1;
+  float m_box_in = 0.0f, m_box_prev_in = 0.0f;
+  std::string m_art_wanted, m_art_shown, m_art_decoding, m_art_failed, m_art_seen;
+  int m_art_list = -1, m_art_serial = 0;
+  ImTextureID m_art_texture{};
+  float m_art_w = 0.0f, m_art_h = 0.0f, m_art_in = 0.0f;
+  std::thread m_art_thread;
+  std::atomic<bool> m_art_decoded{false};
+  ImageRGBA m_art_image;
+  MenuWheel::Hole m_art_hole, m_art_hole_next;  // ((02.15) its see-through hole (none: a background as before)
+  std::map<std::string, std::map<std::string, std::string>> m_art_games;
+  std::thread m_look_batch;  // (Import All)
+  std::atomic<int> m_look_batch_state{0}, m_look_batch_done{0};
+  bool m_look_import_all = false;
+  bool m_logo_wheel_was = false;  // (the Wheel last frame: the pictures shown read again when it changes)
   ImTextureID m_star{};  // a star (white, soft edges): the ratings' stars, tinted (DrawRating)
 
   // Controls page: a game's own layout (its key) or its console's normal one; a button capture.
@@ -2719,6 +3486,48 @@ private:
     bool requested = false, missing = false;
   };
   std::map<int, CoverEntry> m_covers;
+  // ((02.10) Game Pictures: the pictures shown in place of the covers (by game, as m_covers: textures of their own, 48 at
+  // most; missing: not on the disk), the kind for all consoles and each one's own (-1: as for all) with the texts they
+  // were read from, the games whose picture was asked for this session (key and kind), the drives' packs listed, the
+  // import, LaunchBox's list of pictures: there, asked for, when it was last looked at.)
+  std::map<int, CoverEntry> m_shown;
+  int m_look_image = 0;
+  std::vector<int> m_look_image_per = std::vector<int>(SYSTEM_COUNT, -1);
+  std::string m_look_image_text = "?", m_look_image_per_text = "?";
+  std::set<std::string> m_shown_asked;
+  std::vector<GamePictures::Pack> m_image_packs;
+  GamePictures::Importer m_image_import;
+  bool m_image_list_there = false, m_image_list_asked = false;
+  float m_image_list_looked = -10.0f;
+  // ((02.10, the owner's 5: «con descarga automática, como las carátulas») The automatic download, and what its pass was
+  // started for (the kinds, the place, LaunchBox's list, the games): another pass when it changes.)
+  GamePictures::Downloader m_picture_download;
+  std::string m_picture_pass;
+  // ((02.10, the owner: «Diapositivas y descripción») The game chosen (-1 none) and how long it has rested there; its
+  // slideshow's pictures (their textures m_pictures', let go when another game is chosen) and its clock; its
+  // description (LaunchBox's, "" none) and the game it is of; whether they were asked for (the Find Cover thread's job
+  // 9); the games whose pictures were downloaded this session.)
+  int m_slide_game = -1;
+  float m_slide_rest = 0.0f, m_slide_time = 0.0f;
+  bool m_slide_asked = false;
+  std::vector<std::string> m_slides;
+  std::string m_description;
+  int m_description_game = -1;
+  std::set<std::string> m_slides_fetched;
+  // ((02.11, the owner: «las descripciones deben traducirse al idioma de EmuSuNi») The description in the menu's
+  // language: some of it translated, all of it there (else only its beginning: Full Description asks for the rest, job
+  // 10, being asked), why some or all of it is in English ("" none). The Library's room for it beside the chosen cover
+  // (how far the covers on its right are moved aside, and how far they're to be).
+  bool m_description_translated = false, m_description_whole = false, m_description_asking = false;
+  std::string m_description_note;
+  float m_lib_desc_push = 0.0f, m_lib_desc_want = 0.0f;
+  // ((02.11, the owner: «no sé cuánto le falta») Game Pictures' download: what the last whole pass left (games with
+  // their picture, of how many), Appearance's row's status and when it was last looked at, the star ratings' copy the
+  // games' LaunchBox ids are of (a new one: those without a picture looked at again).)
+  int m_pictures_have = 0, m_pictures_total = 0;
+  std::string m_picture_status;
+  float m_picture_status_time = -10.0f;
+  int64_t m_picture_copy_made = -1;
   uint64_t m_cover_clock = 0;
   std::thread m_cover_thread;
   std::mutex m_cover_mutex;
@@ -2731,6 +3540,7 @@ private:
     int game = -1;
     std::string path;
     uint64_t generation = 0;
+    int kind = 0;  // ((02.01) 1: a picture of Showcase's - m_pictures', by its file -, read up to 640 x 480)
   };
   struct CoverDone
   {
@@ -2738,6 +3548,7 @@ private:
     ImageRGBA image;
     uint64_t generation = 0;
     std::string path, why, detail;  // a picture that couldn't be read: why (LoadPicture's words)
+    int kind = 0;
   };
   std::deque<CoverJob> m_cover_jobs;
   std::deque<CoverDone> m_cover_done;
@@ -2795,6 +3606,11 @@ private:
   float m_fade = 1.0f;
   bool m_intro = true;
   float m_intro_time = 0.0f;
+  bool m_intro_join = true;  // ((02.10) this one's the new entrance (Logo Entrance), chosen as it starts)
+  float IntroOutStart() const { return m_intro_join ? MenuIntro::OUT_START : 2.1f; }  // (a button: to there)
+  // ((02.09, the owner: «la música de consolas o de sistema debe empezar después de la música del logo de EmuSuNi»)
+  // The menu's music held until then (m_time): the logo's end or its sound's, the later; a button skipping it: at once.
+  float m_music_wait = 0.0f;
   int m_launch = -1;
   float m_launch_time = 0.0f;
 #ifdef EMUSUNI_SATURN
@@ -2833,14 +3649,22 @@ private:
     // ((01.56) Cover From a File: 4 preview a picture of the drive's (name: its file), 5 make it the game's cover - its
     // cover before copied aside first (backup_from -> backup_to, once), then the record of it written (record).)
     std::string backup_from, backup_to, record, record_text;
+    // ((02.10) 7: a game's picture of Game Pictures - its kind, its LaunchBox id (the star ratings'), into path.)
+    int picture_kind = 0;
+    uint32_t launchbox_id = 0;
+    // ((02.11) 9 and 10: the menu's language the description is wanted in (PS4Lang's code).)
+    std::string lang;
   };
   struct FindResult
   {
     int type = 0;
     bool ok = false;
     std::vector<std::string> names;
+    std::vector<std::string> sources;  // ((02.12) 11: where each picture of `names` comes from
     std::string name, path, key, error;
     int serial = 0;
+    // ((02.11) 9 and 10: the description (name) translated, some of it; all of what was wanted (10: all of it).)
+    bool translated = false, whole = false;
   };
   std::thread m_find_thread;
   std::mutex m_find_mutex;
@@ -2859,6 +3683,12 @@ private:
   int m_find_return_row = 0;   // the game's row there
   Library::Game m_find_rom;    // the game looked for
   bool m_find_select_first = false;  // its first search: the closest picture is selected
+  // ((02.12, Gabriel via the owner: «Buscar carátula» for the other pictures) Which of the game's pictures is looked
+  // for - GamePictures' kinds: BOX its cover, as before -; the other kinds' pictures found: where each one comes from
+  // ("lr:<libretro's name>", "lb:<LaunchBox's file>"). Full Description's screen: where its text is.)
+  int m_find_kind = 0;
+  std::vector<std::string> m_find_sources;
+  float m_desc_scroll = 0.0f;
   int m_preview_serial = 0;    // each preview its own file (two can come in one frame)
   int m_find_serial = 0;       // the latest search: older results are dropped
   // The selected picture's preview (downloaded after the selection rests on it a moment).
@@ -2870,10 +3700,19 @@ private:
   // app's storage; kept in settings.ini as cover_file_dir).
   std::string m_pick_key, m_pick_title, m_pick_dir;
   SystemId m_pick_system = SystemId::SNES;
+  // ((02.10, the owner's 6) Which of the game's pictures the file becomes: GamePictures' kinds - 0 its cover, as before -,
+  // GamePictures::SCREENSHOT Showcase's screenshot.)
+  int m_pick_kind = 0;
   void OpenCoverFile(int game);
   void OpenCoverFileDir(const std::string& dir, const std::string& select_key);
   void PickCoverFile(const std::string& file);
   void UndoCoverFile();
+  // ((02.12) Find Cover's logo, banner, cartridge or disc chosen; the picture of a kind there kept aside before one is
+  // chosen by hand, and the way back to it; Full Description's screen.)
+  void PickCandidate(size_t index);
+  void KeepPictureBefore(FindJob* job, const std::string& key, int kind, const std::string& there);
+  void UndoPicture(const std::string& key, int kind);
+  void DrawDescriptionScreen(ImDrawList* dl, float dt);
   std::string CoverRecordPath(const std::string& key);
   void ForgetGameCover(const std::string& key);  // its cover's texture made again from its file
 
@@ -2918,6 +3757,39 @@ private:
   std::vector<GameExtras::PatchedFile> m_patched_found;
   size_t m_patched_chosen = 0;
   bool m_extras_from_game = false;
+  // (01.99) A PS1 or PSP game's Updates, DLC and Mods: the game (by its file), the part shown, its texture packs as last
+  // looked at, the discs' codes read (by file: once each).
+  enum
+  {
+    DISC_SECTION_LIST = 0,
+    DISC_SECTION_MODS = 1,
+    DISC_SECTION_TEXTURES = 2,
+  };
+  std::string m_disc_path;
+  int m_disc_section = DISC_SECTION_LIST;
+  GameTextures::Packs m_disc_packs;
+  std::map<std::string, std::string> m_disc_codes;
+  // (01.99) Menu backgrounds: the one shown (its texture, its picture's size, its effect), the one wanted, the one read
+  // beside the menu (its thread, its pixels once read; one that couldn't be read isn't read again), what was looked at
+  // last; the lists' console ("all": every console's), their pictures, the one chosen; a game's Settings page to go back
+  // to.
+  ImTextureID m_bg_texture{};
+  std::string m_bg_shown, m_bg_wanted, m_bg_decoding, m_bg_failed, m_bg_seen;
+  float m_bg_w = 0.0f, m_bg_h = 0.0f;
+  MenuBackgrounds::Look m_bg_look;
+  std::thread m_bg_thread;
+  std::atomic<bool> m_bg_decoded{false};
+  ImageRGBA m_bg_image;
+  std::string m_bg_console;
+  std::vector<MenuBackgrounds::Picture> m_bg_pictures;
+  size_t m_bg_chosen = 0;
+  // ((02.04) Choose a Picture: the folder shown ("" the places; this session's), the picture chosen in it; its
+  // copy's panels came from it (Import Background's otherwise).)
+  std::string m_bg_browse_dir, m_bg_browse_file;
+  bool m_bg_from_browse = false;
+  bool m_bg_from_game = false;
+  std::string m_bg_game;
+  int m_bg_system = -1;
   // The screenshot tour (Tour.h) is running; the menu style to put back at its end.
   bool m_tour = false;
   std::string m_tour_style;
@@ -2982,13 +3854,16 @@ void Menu::Impl::LoadCachedGames()
         " games on the drive shown, " + std::to_string(before - cache.found.games.size()) + " left out");
   }
   m_read_contents = std::move(cache.contents);
-  if (cache.version != App::VERSION || cache.chosen != StoredChosen(ChosenFolders()))
+  // ((02.02, Biblioteca grande) Another version's read is shown at once too: the read on the thread follows and puts
+  // this version's games in its place. Before, a new version's first start showed no game for the whole read - a
+  // 20 844-game USB drive's one to two minutes on 02.01's first start, and its player closed the app. Other folders
+  // asked for: their games aren't these.)
+  if (cache.chosen != StoredChosen(ChosenFolders()))
   {
-    Log("games: the last read was " +
-        (cache.version != App::VERSION ? "version " + cache.version + "'s" : std::string("of other folders")) +
-        ": read now, the menu meanwhile");
+    Log("games: the last read was of other folders: read now, the menu meanwhile");
     return;
   }
+  const bool other_version = cache.version != App::VERSION;
   m_cache_fingerprint = Library::Fingerprint(cache.found);
   m_cache_facts = m_read_contents.size();
   m_cache_places = cache.places;
@@ -2999,8 +3874,15 @@ void Menu::Impl::LoadCachedGames()
   SetGames(std::move(cache.found.games), cache.found.folders);
   m_games_fingerprint = m_cache_fingerprint;
   m_games_known = true;
-  char line[160];
-  std::snprintf(line, sizeof(line), "games: %zu as the last read found them (%.0f ms); read again on a thread", count,
+  if (other_version)
+  {
+    // ((02.02) the read's games take their place whatever they are, and are written for the next start)
+    m_games_fingerprint = 0;
+    m_cache_fingerprint = ~m_cache_fingerprint;
+  }
+  char line[200];
+  std::snprintf(line, sizeof(line), "games: %zu as the last read found them%s (%.0f ms); read again on a thread", count,
+                other_version ? (" (version " + cache.version + "'s)").c_str() : "",
                 std::chrono::duration<double, std::milli>(Clock::now() - start).count());
   Log(line);
 }
@@ -3009,11 +3891,12 @@ void Menu::Impl::LoadCachedGames()
 // a look at the places (neither: the games when they changed - a drive plugged in or taken out while a game ran). A
 // read of the games asked for while one runs stops that one at its next file (it starts over with the folders as they
 // are now); a look while a read is under way or waiting is left out (that one answers it).
-void Menu::Impl::AskRead(bool games, bool covers)
+void Menu::Impl::AskRead(bool games, bool covers, int only)
 {
   ReadAsk ask;
   ask.games = games;
   ask.covers = covers || games;
+  ask.only = games && m_games_known && only >= 0 && only < SYSTEM_COUNT ? only : -1;  // ((02.04) no games yet: all)
   ask.chosen = ChosenFolders();
   ask.covers_on = Settings::Get("covers_on");
   ask.known = m_places;
@@ -3023,10 +3906,18 @@ void Menu::Impl::AskRead(bool games, bool covers)
       return;
     if (m_read_ask)
     {
+      // ((02.04) One console's asked for twice: its; two consoles', or one with every console's: every console's.)
+      if (m_read_ask->games && ask.games && m_read_ask->only != ask.only)
+        ask.only = -1;
+      else if (m_read_ask->games && !ask.games)
+        ask.only = m_read_ask->only;
       ask.games = ask.games || m_read_ask->games;
       ask.covers = ask.covers || m_read_ask->covers;
     }
-    if (ask.games && m_read_busy)
+    // ((02.04) A read going on is cut for a new one - but not every console's, nor another console's, for one
+    // console's: that one waits its turn.)
+    const bool wait = m_read_busy && m_read_busy_games && ask.only >= 0 && m_read_busy_only != ask.only;
+    if (ask.games && m_read_busy && !wait)
       m_read_progress.stop = true;
     m_read_ask = std::move(ask);
   }
@@ -3059,8 +3950,49 @@ void Menu::Impl::AskRead(bool games, bool covers)
 }
 
 // The read's thread: one read after another, the newest asked for.
+// ((02.04) A read's consoles (ReadDone::consoles): every console's (0), or those of its bits.)
+static bool ReadsConsole(uint64_t consoles, int id)
+{
+  return consoles == 0 || ((consoles >> id) & 1) != 0;
+}
+
+static int OneConsole(uint64_t consoles)
+{
+  if (consoles == 0 || (consoles & (consoles - 1)) != 0)
+    return -1;
+  int id = 0;
+  while (((consoles >> id) & 1) == 0)
+    id++;
+  return id;
+}
+
+static_assert(SYSTEM_COUNT <= 64, "ReadDone::consoles: a bit a console");
+
 void Menu::Impl::ReadMain()
 {
+  // ((02.04) Some consoles' games read while an earlier read waits for the menu (the Game panel open): one read, the
+  // earlier's games of the other consoles in it.)
+  auto join = [](ReadDone& older, ReadDone& newer) {
+    std::vector<Library::Game> games;
+    games.reserve(older.found.games.size() + newer.found.games.size());
+    for (const System& system : Systems())
+    {
+      const int id = static_cast<int>(system.id);
+      ReadDone* from = ReadsConsole(newer.consoles, id) ? &newer : ReadsConsole(older.consoles, id) ? &older : nullptr;
+      if (!from)
+        continue;
+      for (Library::Game& game : from->found.games)
+      {
+        if (game.system == system.id)
+          games.push_back(std::move(game));
+      }
+      newer.found.counts[static_cast<size_t>(id)] = from->found.counts[static_cast<size_t>(id)];
+    }
+    newer.consoles = older.consoles == 0 ? 0 : (older.consoles | newer.consoles);
+    newer.found.games = std::move(games);
+    newer.fingerprint = Library::Fingerprint(newer.found);
+    newer.places_changed = newer.places_changed || older.places_changed;
+  };
   for (;;)
   {
     ReadAsk ask;
@@ -3073,6 +4005,7 @@ void Menu::Impl::ReadMain()
       m_read_ask.reset();
       m_read_busy = true;
       m_read_busy_games = ask.games;
+      m_read_busy_only = ask.games ? ask.only : -1;
       m_read_progress.stop = false;
       m_read_progress.games = 0;
     }
@@ -3080,8 +4013,13 @@ void Menu::Impl::ReadMain()
     const bool complete = ReadNow(ask, &done);
     std::lock_guard lock(m_read_mutex);
     m_read_busy = m_read_busy_games = false;
+    m_read_busy_only = -1;
     if (complete && (done.scanned || done.places_changed))
+    {
+      if (done.scanned && done.consoles != 0 && m_read_done && m_read_done->scanned)
+        join(*m_read_done, done);
       m_read_done = std::move(done);
+    }
   }
 }
 
@@ -3095,6 +4033,7 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
   const std::vector<std::string> drives = Library::UsbDrives();
   bool games = ask.games;
   const bool covers = ask.covers;
+  int only = ask.only;  // ((02.04) one console's games alone; other places found: every console's)
   if (!games)
   {
     done->places = Library::FindPlaces(m_data_dir, drives);
@@ -3103,8 +4042,10 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
       Log("game places changed: " + std::to_string(ask.known.drives.size()) + " -> " +
           std::to_string(done->places.drives.size()) + " USB drives: the games are read again");
       done->places_changed = games = true;
+      only = -1;
       std::lock_guard lock(m_read_mutex);
       m_read_busy_games = true;
+      m_read_busy_only = -1;
     }
     else if (!covers)
     {
@@ -3126,7 +4067,8 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
   }
   if (!games)
     return true;
-  Library::Found found = Library::ScanAll(ask.chosen, done->places, &m_read_progress, &m_read_contents);
+  Library::Found found = Library::ScanAll(ask.chosen, done->places, &m_read_progress, &m_read_contents, only);
+  done->consoles = only >= 0 ? uint64_t{1} << only : 0;
   if (found.stopped)
   {
     Log("games: the read stopped (another one was asked for)");
@@ -3140,6 +4082,8 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
   for (const System& system : Systems())
   {
     const size_t id = static_cast<size_t>(system.id);
+    if (only >= 0 && static_cast<int>(id) != only)
+      continue;  // ((02.04) not read)
     std::string where;
     for (size_t f = 0; f < found.folders[id].size() && f < found.found_in[id].size(); f++)
     {
@@ -3152,13 +4096,14 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
       (done->usb_covers.empty() ? std::string("none") : done->usb_covers));
   char took[96];
   std::snprintf(took, sizeof(took), " (read in %.1f s; %zu files' contents known)", seconds, m_read_contents.size());
-  Log("games: " + counts + took);
+  Log("games: " + counts + took + (only >= 0 ? " (that console's alone: the others as they were)" : ""));
   if (found.missing > 0)
     Log("games: " + std::to_string(found.missing) + " file(s) their folder lists aren't there (left out; deleted while "
         "another program had them open?): " + found.missing_first);
   // The next start's games: written when they (or the places, the folders, the files' contents) aren't the cache's.
-  if (done->fingerprint != m_cache_fingerprint || m_read_contents.size() != m_cache_facts ||
-      done->places != m_cache_places || StoredChosen(ask.chosen) != m_cache_chosen)
+  // ((02.04) Not after one console's read - its games alone here -: the next start's whole read writes them.)
+  if (only < 0 && (done->fingerprint != m_cache_fingerprint || m_read_contents.size() != m_cache_facts ||
+                   done->places != m_cache_places || StoredChosen(ask.chosen) != m_cache_chosen))
   {
     const auto save_start = Clock::now();
     // (00.87) A USB drive's portable data (src/Portable.h): its paths relative to the drive, with a new writer's word
@@ -3267,6 +4212,48 @@ void Menu::Impl::GamesRead(ReadDone& done)
   const std::string online = m_online_game >= 0 && m_online_game < static_cast<int>(m_games.size()) ?
                                  m_games[static_cast<size_t>(m_online_game)].rom.path :
                                  std::string();
+  // ((02.04) Some consoles' games read alone (a console's tab's Square): every other console's as the menu has them -
+  // in the read's order, the consoles' as a whole read gives them -, their keys the same: their covers, favourites,
+  // played times and RetroAchievements' marks as they were.)
+  if (done.consoles != 0)
+  {
+    std::vector<const Game*> kept;
+    kept.reserve(m_games.size());
+    for (const Game& game : m_games)
+    {
+      if (!ReadsConsole(done.consoles, static_cast<int>(game.rom.system)))
+        kept.push_back(&game);
+    }
+    std::stable_sort(kept.begin(), kept.end(), [](const Game* a, const Game* b) { return a->order < b->order; });
+    std::vector<Library::Game> merged;
+    merged.reserve(kept.size() + done.found.games.size());
+    std::array<int, SYSTEM_COUNT> counted = m_console_games;
+    std::string read;
+    for (const System& system : Systems())
+    {
+      const size_t id = static_cast<size_t>(system.id);
+      if (ReadsConsole(done.consoles, static_cast<int>(id)))
+      {
+        for (Library::Game& game : done.found.games)
+        {
+          if (game.system == system.id)
+            merged.push_back(std::move(game));
+        }
+        counted[id] = done.found.counts[id];
+        read += (read.empty() ? "" : ", ") + std::to_string(counted[id]) + " " + system.tab;
+        continue;
+      }
+      for (const Game* game : kept)
+      {
+        if (game->rom.system == system.id)
+          merged.push_back(game->rom);
+      }
+    }
+    Log("games: read again " + read + "; every other console's kept (" + std::to_string(kept.size()) + ")");
+    done.found.games = std::move(merged);
+    done.found.counts = counted;
+    done.fingerprint = Library::Fingerprint(done.found);
+  }
   m_places = std::move(done.places);
   m_places_reads.Read();  // (a look on the thread started before this is older now)
   m_places_time = m_time;
@@ -3288,6 +4275,18 @@ void Menu::Impl::GamesRead(ReadDone& done)
       StartCoverDownload();
   }
   UpdateShownConsoles();  // (Only Those With Games: a console's first game, or its last one gone)
+  // ((02.09, the owner) A guest of a room whose game it hadn't - the host's version, RegionClash's, downloaded: its
+  // console read again (TakeGamesArrived) - finds it now: the room's game looked for again, as at its start.)
+  if (m_online_found == NetProto::LobbyGame::Missing)
+  {
+    const Netplay::View v = Netplay::GetView();
+    if (v.phase == Netplay::Phase::Room && !v.host && !v.together && !v.watching && !v.game.console.empty())
+    {
+      m_online_found = NetProto::LobbyGame::Looking;
+      m_online_game = -1;
+      Log("online: the games read again - the room's game looked for again");
+    }
+  }
   if (done.places_changed)
     ShowToast("Game folders changed: games looked for again", 0);
   PortableLook(m_places.drives);  // (00.87: a drive with portable data - the start's, or one plugged in)
@@ -3322,6 +4321,13 @@ void Menu::Impl::HoldRead()
   std::lock_guard lock(m_read_mutex);
   if ((m_read_busy && m_read_busy_games) || (m_read_ask && m_read_ask->games))
   {
+    // ((02.04) One console's read: again as it was - two consoles', or one with every console's: every console's.)
+    const int busy = m_read_busy && m_read_busy_games ? m_read_busy_only : -2;
+    const int asked = m_read_ask && m_read_ask->games ? m_read_ask->only : -2;
+    int only = busy == -2 ? asked : (asked == -2 || asked == busy) ? busy : -1;
+    if (m_read_resume && m_read_resume_only != only)
+      only = -1;
+    m_read_resume_only = only;
     m_read_resume = true;
     m_read_ask.reset();
     m_read_progress.stop = true;
@@ -3335,6 +4341,28 @@ int Menu::Impl::ReadingGames() const
   const bool reading = (m_read_busy && m_read_busy_games) || (m_read_ask && m_read_ask->games) ||
                        (m_read_done && m_read_done->scanned);
   return reading ? m_read_progress.games.load() : -1;
+}
+
+int Menu::Impl::ReadingConsole() const
+{
+  std::lock_guard lock(m_read_mutex);
+  if (m_read_busy && m_read_busy_games)
+    return m_read_busy_only;
+  if (m_read_ask && m_read_ask->games)
+    return m_read_ask->only;
+  return m_read_done && m_read_done->scanned ? OneConsole(m_read_done->consoles) : -1;
+}
+
+// ((02.04) What a list says while the games are read: every console's ("Reading your games..."), or one console's -
+// its name -; another console's tab, read alone: no read there (its list as it is).)
+std::string Menu::Impl::ReadingLine(int list_system) const
+{
+  const int console = ReadingConsole();
+  if (console < 0)
+    return "Reading your games...";
+  if (list_system >= 0 && list_system != console)
+    return "No games yet";
+  return "Reading the games of " + std::string(GetSystem(static_cast<SystemId>(console)).name) + "...";
 }
 
 // "Reading your games..." in the lists the read leaves empty for now (BuildItems), its count as it goes; the lists
@@ -3569,6 +4597,12 @@ void Menu::Impl::ForgetCovers()
       m_display.DestroyTexture(cover.texture);
   }
   m_covers.clear();
+  for (auto& [index, shown] : m_shown)  // ((02.10) Game Pictures': the games' old indexes too)
+  {
+    if (shown.texture != ImTextureID{})
+      m_display.DestroyTexture(shown.texture);
+  }
+  m_shown.clear();
   std::lock_guard lock(m_cover_mutex);
   m_cover_jobs.clear();
   m_cover_done.clear();
@@ -3612,24 +4646,118 @@ void Menu::Impl::LoadAssets()
     }
     return font;
   };
-  m_font = add_font("Nunito-Regular.ttf", false);
-  m_bold = add_font("Nunito-ExtraBold.ttf", true);
+  // ((02.01) Appearance -> Letters -> Font: Questrial, or the player's own (letras/menu.ttf, else the first .ttf or .otf
+  // there; menu-bold.ttf for the bold, else Nunito's), 4 MB at most; the letters it lacks Nunito's, merged after it (the
+  // CJK ones Noto's, as ever) - taken as the app opens.)
+  {
+    namespace fs = std::filesystem;
+    const std::string family = Settings::Get("look_font");
+    std::string regular, bold;
+    if (family == "questrial")
+      regular = fonts + "Questrial-Regular.ttf";
+    else if (family == "own")
+    {
+      std::error_code ec;
+      const std::string dir = UserDir() + "/letras";
+      if (fs::exists(dir + "/menu.ttf", ec))
+        regular = dir + "/menu.ttf";
+      else if (fs::is_directory(dir, ec))
+      {
+        std::vector<std::string> found;
+        for (const auto& entry : fs::directory_iterator(dir, ec))
+        {
+          std::string ext = entry.path().extension().string();
+          std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (ext == ".ttf" || ext == ".otf")
+            found.push_back(entry.path().string());
+        }
+        std::sort(found.begin(), found.end());
+        if (!found.empty())
+          regular = found.front();
+      }
+      if (fs::exists(dir + "/menu-bold.ttf", ec))
+        bold = dir + "/menu-bold.ttf";
+      for (std::string* file : {&regular, &bold})
+      {
+        if (!file->empty() && fs::file_size(*file, ec) > (uint64_t{4} << 20))
+        {
+          LogF("menu: the font %s is over 4 MB: Nunito instead", file->c_str());
+          file->clear();
+        }
+      }
+    }
+    const auto with_fallback = [&](const std::string& path, const char* nunito, bool is_bold) -> ImFont* {
+      ImFont* font = load_font(path, nullptr);
+      if (!font)
+      {
+        LogF("menu: the font %s couldn't be read: Nunito instead", path.c_str());
+        return add_font(nunito, is_bold);
+      }
+      ImFontConfig config;
+      config.MergeMode = true;
+      load_font(fonts + nunito, &config);  // (the letters it lacks)
+      for (const std::string& extra : PS4Lang::ExtraFonts(m_assets_dir, is_bold))
+        load_font(extra, &config);
+      LogF("menu: the font %s", path.c_str());
+      return font;
+    };
+    m_font = regular.empty() ? add_font("Nunito-Regular.ttf", false) : with_fallback(regular, "Nunito-Regular.ttf", false);
+    m_bold = bold.empty() ? add_font("Nunito-ExtraBold.ttf", true) : with_fallback(bold, "Nunito-ExtraBold.ttf", true);
+  }
   if (!m_font)
     m_font = io.Fonts->AddFontDefault();
   if (!m_bold)
     m_bold = m_font;
+  // ((02.01) The Showcase style's titles and spines: Michroma, Latin letters only - a title it hasn't the letters of
+  // is drawn in the bold (MenuShowcase::FontHas).)
+  m_wide = load_font(fonts + "Michroma-Regular.ttf", nullptr);
 
-  for (const char* name : {"move", "category", "confirm", "back", "launch", "error", "menu", "intro"})
+  std::string sounds_failed;  // ((02.07) the player's sounds that can't be played, said once)
+  for (const char* name :
+       {"move", "category", "confirm", "back", "launch", "error", "menu", "intro", "entrance", "buzz"})
   {
-    // A sound in data_dir/themes/sounds replaces the built-in one.
-    std::unique_ptr<Sound> sound = LoadWav(UserDir() + "/themes/sounds/" + name + ".wav");
+    // ((02.10) "entrance": the new logo entrance's, MenuIntro.h's.)
+    // A sound in data_dir/themes/sounds replaces the built-in one ((02.01) unless Sound Pack is EmuSuNi's). ((02.07,
+    // Gabriel) A .wav, .ogg or .mp3 - the first there; one that can't be played: EmuSuNi's, and why in the log.)
+    std::unique_ptr<Sound> sound;
+    for (const char* ext : {".wav", ".ogg", ".mp3"})
+    {
+      const std::string path = UserDir() + "/themes/sounds/" + name + ext;
+      std::error_code error;
+      if (sound || Settings::Get("look_sound_pack") == "emusuni" || !std::filesystem::is_regular_file(path, error))
+        continue;
+      std::string why;
+      if (std::strcmp(ext, ".wav") == 0)
+      {
+        sound = LoadWav(path);
+        why = "its format isn't one EmuSuNi plays (16-bit WAV, Ogg or MP3)";
+      }
+      else
+      {
+        auto decoded = std::make_unique<Sound>();
+        if (MenuMusic::DecodeAll(path, &decoded->frames, &why, 1u << 20, 10))
+          sound = std::move(decoded);
+      }
+      if (!sound)
+      {
+        LogF("sound %s isn't played: %s", path.c_str(), why.c_str());
+        if (sounds_failed.empty())
+          sounds_failed = std::string(name) + ext + " - " + PS4Lang::T(why);
+      }
+    }
+    if (sound)
+      m_own_sounds.insert(name);  // ((02.10) the player's: DrawIntro's choice)
     if (!sound)
       sound = LoadWav(m_assets_dir + "/xmb/sounds/" + name + ".wav");
+    if (!sound && std::strcmp(name, "buzz") == 0)
+      sound = MakeBuzz();  // ((02.15) Ring the Host's bell: EmuSuNi's own, made here)
     if (sound)
       m_sounds[name] = std::move(sound);
     else
       Log(std::string("sound not loaded: ") + name);
   }
+  if (!sounds_failed.empty())
+    ShowToast(std::string(PS4Lang::T("A menu sound can't be played:")) + " " + sounds_failed, 0, 6.0f);  // ((02.07) EmuSuNi's then)
   m_logo = LoadPngTexture(m_assets_dir + "/xmb/logo.png", &m_logo_aspect);
   {
     constexpr int SIZE = 64;
@@ -3675,11 +4803,14 @@ void Menu::Impl::LoadAssets()
       // (00.81: a PNG or a JPEG, by what it is; a big one made smaller as it is read.)
       ImageRGBA image;
       std::string why, detail;
-      if (LoadPicture(job.path, &image, 600, 430, &why, &detail))
+      // ((02.10) 3: a picture of Game Pictures - saved at its kind's size already: a banner 800 wide, a cartridge 512.)
+      const uint32_t max_w = job.kind == 1 ? 640 : job.kind == 2 ? 48 : job.kind == 3 ? 800 : 600,
+                     max_h = job.kind == 1 ? 480 : job.kind == 2 ? 48 : job.kind == 3 ? 512 : 430;
+      if (LoadPicture(job.path, &image, max_w, max_h, &why, &detail))
         why.clear();
       std::lock_guard lock(m_cover_mutex);
-      if (job.generation == m_cover_generation)  // (else the games were read again meanwhile)
-        m_cover_done.push_back({job.game, std::move(image), job.generation, job.path, why, detail});
+      if (job.generation == m_cover_generation || job.kind == 1)  // (else the games were read again meanwhile)
+        m_cover_done.push_back({job.game, std::move(image), job.generation, job.path, why, detail, job.kind});
     }
   });
 }
@@ -3794,10 +4925,52 @@ void Menu::Impl::UpdateCovers()
         break;
       result = std::move(m_cover_done.front());
       m_cover_done.pop_front();
-      if (result.generation != m_cover_generation)
+      if (result.generation != m_cover_generation && result.kind != 1)
         continue;  // asked for before the games were read again: its index is another game's now
     }
+    if (result.kind == 2)
+    {
+      // ((02.01) Collection: a cover's colour for its spine, kept; no texture.)
+      if (result.game >= 0 && result.game < static_cast<int>(m_games.size()))
+        KeepSpineColor(m_games[static_cast<size_t>(result.game)].rom.key, result.image);
+      continue;
+    }
     made++;
+    if (result.kind == 1)
+    {
+      // ((02.01) A picture of Showcase's: by its file, whatever the games' read.)
+      const auto pic = m_pictures.find(result.path);
+      if (pic == m_pictures.end() || !pic->second.requested)
+        continue;
+      pic->second.requested = false;
+      if (result.image.empty())
+      {
+        pic->second.missing = true;
+        continue;
+      }
+      pic->second.texture = m_display.CreateTexture(result.image.pixels.data(), result.image.width, result.image.height);
+      pic->second.aspect = static_cast<float>(result.image.width) / static_cast<float>(result.image.height);
+      continue;
+    }
+    if (result.kind == 3)
+    {
+      // ((02.10) A picture of Game Pictures, in place of the game's cover; one that can't be read: its cover.)
+      const auto shown = m_shown.find(result.game);
+      if (shown == m_shown.end() || !shown->second.requested)
+        continue;
+      shown->second.requested = false;
+      if (result.image.empty())
+      {
+        shown->second.missing = true;
+        Log("pictures: " + result.path + " isn't used: " + result.why);
+        continue;
+      }
+      if (shown->second.texture != ImTextureID{})
+        m_display.DestroyTexture(shown->second.texture);
+      shown->second.texture = m_display.CreateTexture(result.image.pixels.data(), result.image.width, result.image.height);
+      shown->second.aspect = static_cast<float>(result.image.width) / static_cast<float>(result.image.height);
+      continue;
+    }
     const auto it = m_covers.find(result.game);
     if (it == m_covers.end() || !it->second.requested)
       continue;  // (not waited for anymore)
@@ -3828,6 +5001,8 @@ void Menu::Impl::UpdateCovers()
     }
     if (cover.texture != ImTextureID{})
       m_display.DestroyTexture(cover.texture);  // (one texture per cover: the descriptor pool holds 512)
+    if (Collection() && result.game < static_cast<int>(m_games.size()))
+      KeepSpineColor(m_games[static_cast<size_t>(result.game)].rom.key, result.image);  // ((02.01) its spine's colour)
     cover.texture = m_display.CreateTexture(result.image.pixels.data(), result.image.width, result.image.height);
     cover.aspect = static_cast<float>(result.image.width) / result.image.height;
   }
@@ -3849,6 +5024,43 @@ void Menu::Impl::UpdateCovers()
     m_display.DestroyTexture(oldest->second.texture);
     m_covers.erase(oldest);
     loaded--;
+  }
+  // ((02.10) Game Pictures' pictures: as many as the covers, the least seen go.)
+  size_t shown_loaded = 0;
+  for (const auto& [index, shown] : m_shown)
+    shown_loaded += shown.texture != ImTextureID{};
+  while (shown_loaded > MAX_COVERS)
+  {
+    auto oldest = m_shown.end();
+    for (auto it = m_shown.begin(); it != m_shown.end(); ++it)
+    {
+      if (it->second.texture != ImTextureID{} && (oldest == m_shown.end() || it->second.used < oldest->second.used))
+        oldest = it;
+    }
+    if (oldest == m_shown.end())
+      break;
+    m_display.DestroyTexture(oldest->second.texture);
+    m_shown.erase(oldest);
+    shown_loaded--;
+  }
+  // ((02.01) Showcase's pictures: 8 at most - the game chosen, its neighbours, Home's - the least seen go.)
+  constexpr size_t MAX_PICTURES = 8;
+  size_t pictures = 0;
+  for (const auto& [path, pic] : m_pictures)
+    pictures += pic.texture != ImTextureID{};
+  while (pictures > MAX_PICTURES)
+  {
+    auto oldest = m_pictures.end();
+    for (auto it = m_pictures.begin(); it != m_pictures.end(); ++it)
+    {
+      if (it->second.texture != ImTextureID{} && (oldest == m_pictures.end() || it->second.used < oldest->second.used))
+        oldest = it;
+    }
+    if (oldest == m_pictures.end())
+      break;
+    m_display.DestroyTexture(oldest->second.texture);
+    m_pictures.erase(oldest);
+    pictures--;
   }
 }
 
@@ -4412,9 +5624,9 @@ void Menu::Impl::UpdateCoverDownload()
 // Square in a game list, a new game folder, a game deleted, a drive plugged in: the folders are read again - on the
 // read's thread (00.85): the lists keep their games meanwhile (their line says the read's count), each its selected
 // game when the new ones come (GamesRead), the covers of a new folder's games downloaded then.
-void Menu::Impl::RefreshGames()
+void Menu::Impl::RefreshGames(int only)
 {
-  AskRead(true, true);
+  AskRead(true, true, only);
 }
 
 void Menu::Impl::CheckPlaces(bool now)
@@ -4595,6 +5807,120 @@ void Menu::Impl::OpenConsolesShown(int selected)
   }
   m_panel.selected = std::clamp(selected >= 0 ? selected : keep >= 0 ? keep : 0, 0,
                                 static_cast<int>(m_panel.rows.size()) - 1);
+  m_panel.scroll = scroll;
+  MoveSettingRow(0);
+}
+
+std::set<std::string> Menu::Impl::MusicOff() const
+{
+  std::set<std::string> off;
+  std::stringstream in(Settings::Get("look_music_off"));
+  for (std::string key; std::getline(in, key, ',');)
+  {
+    key.erase(std::remove(key.begin(), key.end(), ' '), key.end());
+    if (!key.empty())
+      off.insert(Lower(key));
+  }
+  return off;
+}
+
+// Music Volume, 0 to 100 (a value that isn't a number: Settings.cpp's 30).
+int Menu::Impl::MusicVolume() const
+{
+  const std::string value = Settings::Get("look_music_volume");
+  if (value.empty() || !std::isdigit(static_cast<unsigned char>(value[0])))
+    return 30;
+  return std::clamp(std::atoi(value.c_str()) / 10 * 10, 0, 100);
+}
+
+std::string Menu::Impl::MusicOffDetail() const
+{
+  if (!Settings::GetOn("look_music"))
+    return "Off";
+  return !MusicOff().empty() ? "Some Off" : !m_prefs.songs.empty() ? "Your Songs" : "All On";
+}
+
+// ((02.04, the owner: "debes agregar la opción de activar o desactivar la música en las consolas", "un control de
+// volumen general, no por consola") Settings -> Appearance -> Menu Sounds -> Music per Console: Music Volume on top (to
+// hand while the songs are tried: Left / Right, 10% at a time), then Home, All Games and Favorites' song and each
+// console in its tabs' order, each with its ON / OFF tag (Cross: the other). One off is silent in its tab; Menu Music
+// off silences all. ((02.07, Gabriel: a song per console) Each one with its song - On, Off or its own song's name -,
+// Cross: its list, OpenMusicPick.)
+void Menu::Impl::OpenMusicConsoles(int selected)
+{
+  const bool reopen = m_panel.open && m_panel.setting == SET_LOOK_MUSIC_CONSOLES;
+  const int keep = reopen ? m_panel.selected : -1;
+  const float scroll = reopen ? m_panel.scroll : 0.0f;
+  const float slide = reopen ? m_panel.slide : 0.0f;  // (made again in place: it doesn't slide in again)
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.slide = slide;
+  m_panel.setting = SET_LOOK_MUSIC_CONSOLES;
+  m_panel.title = "Music per Console";
+  const std::string help = Settings::GetOn("look_music") ?
+                               "Cross: its song - Default, No Music, one of My Music Folder's or one from a USB drive." :
+                               "Cross: its song. Menu Music is off now: no tab has music.";
+  SettingRow volume{"Music Volume", std::to_string(MusicVolume()) + "%", "musicvolume"};
+  volume.help = "Left / Right: the menu's music louder or softer, 10% at a time (0%: none).";
+  m_panel.rows.push_back(volume);
+  m_panel.rows.push_back({"Other Tabs", "", "", true});
+  SettingRow general{"Home, All Games and Favorites", MusicPickDetail("general"), "music:general"};
+  general.help = help;
+  m_panel.rows.push_back(general);
+  m_panel.rows.push_back({"Consoles", "", "", true});
+  for (SystemId id : ConsoleOrder())
+  {
+    const System& system = GetSystem(id);
+    SettingRow row{system.name, MusicPickDetail(system.key), std::string("music:") + system.key};
+    row.help = help;
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = std::clamp(selected >= 0 ? selected : keep >= 0 ? keep : 0, 0,
+                                static_cast<int>(m_panel.rows.size()) - 1);
+  m_panel.scroll = scroll;
+  MoveSettingRow(0);
+}
+
+std::string Menu::Impl::MusicSongDetail() const
+{
+  const Settings::Setting* setting = Settings::Find("look_music_song");
+  return setting ? Settings::LabelOf(*setting, Settings::Get("look_music_song")) : std::string();
+}
+
+// ((02.04, the owner: "coloca la opción para elegir una canción para todas las consolas") Settings -> Appearance ->
+// Menu Sounds -> Song for Every Console, as Every Console's background: Each Console's (the default), EmuSuNi's songs
+// (Settings.cpp look_music_song's choices: Home, All Games and Favorites', each console's), the player's own in
+// Roms/musica; "In Use" beside the one. The row selected plays meanwhile (UpdateMusic), from its start: Cross keeps it.
+void Menu::Impl::OpenMusicSong()
+{
+  const bool reopen = m_panel.open && m_panel.setting == SET_LOOK_MUSIC_SONG;
+  const int keep = reopen ? m_panel.selected : -1;
+  const float scroll = reopen ? m_panel.scroll : 0.0f;
+  const float slide = reopen ? m_panel.slide : 0.0f;
+  const Settings::Setting* setting = Settings::Find("look_music_song");
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.slide = slide;
+  m_panel.setting = SET_LOOK_MUSIC_SONG;
+  m_panel.title = "Song for Every Console";
+  if (!setting)
+    return;
+  const std::string chosen = Settings::Get("look_music_song");
+  int at = -1;
+  for (const Settings::Choice& choice : setting->choices)
+  {
+    const std::string value = choice.value;
+    if (value == "general")
+      m_panel.rows.push_back({"EmuSuNi's Songs", "", "", true});
+    else if (value == "mine")
+      m_panel.rows.push_back({"Yours", "", "", true});
+    SettingRow row{choice.label, value == chosen ? "In Use" : "", "song:" + value};
+    row.help = choice.help && *choice.help ? std::string(choice.help) : std::string(setting->help);
+    if (value == chosen)
+      at = static_cast<int>(m_panel.rows.size());
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = std::clamp(keep >= 0 ? keep : at >= 0 ? at : 0, 0, static_cast<int>(m_panel.rows.size()) - 1);
   m_panel.scroll = scroll;
   MoveSettingRow(0);
 }
@@ -4825,12 +6151,84 @@ ImTextureID Menu::Impl::LoadPngTexture(const std::string& path, float* aspect, u
 
 const Theme& Menu::Impl::CurrentTheme() const
 {
+  const Theme* chosen = &THEMES[0];
   for (const Theme& theme : THEMES)
   {
     if (m_prefs.theme == theme.name)
-      return theme;
+      chosen = &theme;
   }
-  return THEMES[0];
+  if (m_accent == 0)
+    return *chosen;
+  // ((02.01) Settings -> Appearance -> Colours -> Accent Colour: the theme with that colour for what is chosen.)
+  static Theme accented;
+  accented = *chosen;
+  accented.wave = m_accent;
+  return accented;
+}
+
+void Menu::Impl::UpdateLook()
+{
+  const std::string speed = Settings::Get("look_anim_speed");
+  s_anim_rate = speed == "fast" ? 1.7f : speed == "slow" ? 0.6f : speed == "none" ? 1000.0f : 1.0f;
+  s_reduce_motion = Settings::GetOn("look_reduce_motion");
+  m_look_reflection = Settings::GetOn("look_reflection");
+  m_look_rounded = Settings::GetOn("look_rounded");
+  m_look_flat = Settings::Get("look_cover_shape") == "flat";
+  // ((02.10) Game Pictures: for all consoles and each one's own ("nes:cart,ps1:box"); the pictures shown forgotten when
+  // they change, and the games asked about again.)
+  if (const std::string image = Settings::Get("look_game_image"), per = Settings::Get("look_game_image_per");
+      image != m_look_image_text || per != m_look_image_per_text)
+  {
+    m_look_image_text = image;
+    m_look_image_per_text = per;
+    m_look_image = std::max(0, GamePictures::KindOf(image));
+    std::fill(m_look_image_per.begin(), m_look_image_per.end(), -1);
+    std::stringstream in(per);
+    for (std::string pair; std::getline(in, pair, ',');)
+    {
+      const size_t colon = pair.find(':');
+      if (const System* system = colon == std::string::npos ? nullptr : SystemByKey(pair.substr(0, colon)))
+        m_look_image_per[static_cast<size_t>(system->id)] = GamePictures::KindOf(pair.substr(colon + 1));
+    }
+    ForgetShown();
+    m_shown_asked.clear();
+    m_image_list_asked = false;
+  }
+  m_look_hacks = Settings::GetOn("look_mark_hacks");
+  m_look_standard = Settings::GetOn("look_mark_standard");
+  // ((02.12) The Wheel coming or going: the pictures shown read again - logos, or Game Pictures' kind.)
+  if (Wheel() != m_logo_wheel_was)
+  {
+    m_logo_wheel_was = Wheel();
+    ForgetShown();
+    m_shown_asked.clear();
+    m_wheel_list = -1;
+  }
+  const std::string focus = Settings::Get("look_focus");
+  m_look_focus = focus == "halo" ? 0 : focus == "diamond" ? 1 : focus == "none" ? 2 : -1;
+  m_look_transition = Settings::Get("look_transition");
+  const std::string accent = Settings::Get("look_accent");
+  static const std::pair<const char*, uint32_t> SWATCHES[] = {{"blue", 0x5B8CFF},   {"purple", 0xA07BFF},
+                                                              {"pink", 0xFF7AC8},   {"red", 0xFF6070},
+                                                              {"orange", 0xFFA050}, {"gold", 0xFFD060},
+                                                              {"green", 0x4FE08A},  {"teal", 0x3FD8D0}};
+  m_accent = 0;
+  if (accent == "console")
+  {
+    const int system = SystemOfList(ColumnOf(m_category));
+    if (system >= 0)
+      m_accent = MenuShowcase::Accent(GetSystem(static_cast<SystemId>(system)).color);
+  }
+  for (const auto& [name, rgb] : SWATCHES)
+  {
+    if (accent == name)
+      m_accent = rgb;
+  }
+  // ((02.10) Startup Animation turned off before Logo Entrance came: its None, once.)
+  if (!Settings::GetOn("look_intro") && Settings::Get("look_intro_style") != "none")
+    Settings::Set("look_intro_style", "none");
+  if (m_intro && (!Settings::GetOn("look_intro") || Settings::Get("look_intro_style") == "none"))
+    m_intro = false;  // (Startup Animation off; (02.10) Logo Entrance's None)
 }
 
 void Menu::Impl::ApplyPreferences()
@@ -4866,6 +6264,8 @@ void Menu::Impl::BuildItems()
                                                     std::filesystem::path(m_prefs.wallpaper).stem().string(),
                         -1, -1, SET_THEMES});
   }
+  // ((01.99) Each console's menu background: src/MenuBackgrounds.h.)
+  settings.push_back({"Menu Backgrounds", BackgroundsDetail(), -1, -1, SET_BACKGROUNDS});
   // (00.87, src/Portable.h) The player's data on a USB drive, to take it to another PS4.
   settings.push_back({"Keep My Data on the USB Drive", PortableDetail(), -1, -1, SET_PORTABLE});
   settings.push_back({"Language", PS4Lang::Current().name, -1, -1, SET_LANGUAGE});
@@ -4902,6 +6302,11 @@ void Menu::Impl::BuildItems()
                       TabShown(true) ? 1 : 0});
   settings.push_back({"Favorites Tab", "Your favorite games (kept while it's hidden)", -1, -1, SET_TAB_FAVORITES, -1,
                       TabShown(false) ? 1 : 0});
+  // (JackSparrow inside EmuSuNi) The download manager's tab: on unless turned off.
+  settings.push_back({"Downloads Tab",
+                      "The download manager: the entries from your web or a USB drive's enlaces.txt, downloaded "
+                      "into your games' folders. It brings no links.",
+                      -1, -1, SET_TAB_JACKSPARROW, -1, JackSparrowUi::TabOn() ? 1 : 0});
   settings.push_back({"Clean Up Games", "Duplicates and other regions", -1, -1, SET_CLEANUP});
   settings.push_back({"Download Covers", "Box art from libretro for your games", -1, -1,
                       SET_DOWNLOAD});
@@ -4915,12 +6320,41 @@ void Menu::Impl::BuildItems()
   settings.push_back({"Star Ratings", m_prefs.ratings ? "On" : "Off", -1, -1, SET_RATINGS});
   settings.push_back({"Sound Effects", m_prefs.sounds ? "On" : "Off", -1, -1, SET_SOUNDS});
   settings.push_back({"Volume", std::to_string(m_prefs.volume), -1, -1, SET_VOLUME});
-  settings.push_back({"Menu Style", Library() ? "Library" : "XMB", -1, -1, SET_STYLE});
+  settings.push_back({"Frontend Look", StyleName(m_prefs.style), -1, -1, SET_STYLE});  // ((02.01) Menu Style until 02.00)
+  // ((02.01) Showcase's pictures of the games: libretro's screenshots, one at a time as a game is looked at.)
+  settings.push_back({"Game Screenshots", "Showcase: a picture of each game, libretro's", -1, -1, SET_SNAPS, -1,
+                      Settings::GetOn("covers_snaps") ? 1 : 0});
+  // ((02.10, the owner: «Selector de imagen») Game Pictures is a choice below; each console's own, the USB's packs.)
+  settings.push_back({"Game Pictures per Console", ImageConsolesDetail(), -1, -1, SET_LOOK_IMAGE_CONSOLES});
+  settings.push_back({"Import Game Pictures", "Logos, banners, cartridges: EmuMovies' packs of a USB drive", -1, -1,
+                      SET_LOOK_IMAGE_IMPORT});
+  settings.push_back({"Game Pictures Download", PicturesStatus(), -1, -1, SET_LOOK_IMAGE_STATUS});  // (02.11)
+  settings.push_back({"Reset Appearance", "Every option of the look back as it came", -1, -1, SET_LOOK_RESET});
   if (const Settings::Setting* size = Settings::Find("menu_size"))
     settings.push_back({"Menu Size", Settings::LabelOf(*size, Settings::Get("menu_size")), -1, -1, SET_MENU_SIZE});
   choice_row("console_icons", SET_CONSOLE_ICONS);
   choice_row("icon_size", SET_ICON_SIZE);
   choice_row("help_boxes", SET_HELP_BOXES);
+  // ((02.01) Appearance's options of the look: the choices, then the boxes.)
+  for (const int look : {SET_LOOK_SHAPE, SET_LOOK_IMAGE, SET_LOOK_FOCUS, SET_LOOK_SPEED, SET_LOOK_TRANSITION, SET_LOOK_ACCENT,
+                         SET_LOOK_FONT, SET_LOOK_SOUNDS, SET_LOOK_BG_EFFECT, SET_LOOK_MUSIC_VOLUME, SET_LOOK_MUSIC_ORDER,
+                         SET_LOOK_INTRO_STYLE, SET_LOOK_WHEEL})
+    choice_row(LookKey(look), look);
+  // ((02.07) Each console's icon; the folder of songs played as a list.)
+  settings.push_back({"Icons per Console", IconsDetail(), -1, -1, SET_LOOK_ICONS});
+  settings.push_back({"Wheel Pictures per Console", WheelArtDetail(), -1, -1, SET_LOOK_WHEEL_ART});  // (02.13)
+  settings.push_back({"My Music Folder", MusicFolderDetail(), -1, -1, SET_LOOK_MUSIC_FOLDER});
+  settings.push_back({"Import From USB", "Icons, fonts and sounds of a USB drive's EmuSuNi-Apariencia folder", -1, -1,
+                      SET_LOOK_IMPORT});
+  settings.push_back({"Music per Console", MusicOffDetail(), -1, -1, SET_LOOK_MUSIC_CONSOLES});  // (02.04)
+  settings.push_back({"Song for Every Console", MusicSongDetail(), -1, -1, SET_LOOK_MUSIC_SONG});
+  for (const int look : {SET_LOOK_REFLECTION, SET_LOOK_ROUNDED, SET_LOOK_MARK_HACKS, SET_LOOK_MARK_STANDARD,
+                         SET_LOOK_REDUCE, SET_LOOK_INTRO, SET_LOOK_BACKDROP, SET_LOOK_MUSIC, SET_LOOK_MUSIC_TITLE,
+                         SET_LOOK_SLIDES, SET_LOOK_DESCRIPTION, SET_LOOK_VIDEO_SOUND, SET_LOOK_WHEEL_BOX})
+  {
+    if (const Settings::Setting* s = Settings::Find(LookKey(look)))
+      settings.push_back({s->label, s->help, -1, -1, look, -1, Settings::GetOn(LookKey(look)) ? 1 : 0});
+  }
   settings.push_back({"Clock", m_prefs.clock ? "On" : "Off", -1, -1, SET_CLOCK});
   settings.push_back({"Reset All Settings", "Every setting back to the defaults", -1, -1,
                       SET_RESET_ALL});
@@ -4933,20 +6367,27 @@ void Menu::Impl::BuildItems()
   settings.push_back({"Anonymous Statistics", UsageStats::Enabled() ? "On" : "Off", -1, -1, SET_STATS});
   settings.push_back({"How to Help", "", -1, -1, SET_HELP});  // (00.90)
   settings.push_back({"Send Log", "", -1, -1, SET_SEND_LOG});  // (00.91: src/LogReport.h)
+  settings.push_back({"Donations", "", -1, -1, SET_DONATIONS});  // ((02.06, the owner) the PayPal QR code)
   settings.push_back({"About", "", -1, -1, SET_ABOUT});
   // ((01.26, the owner) Settings' groups: every entry made as before, then the first level - Saved Data, the groups,
-  // Controls, Language, Send Log - or the open group's entries, in its order.)
+  // Controls, Language, Send Log, (02.06) Donations - or the open group's entries, in its order.)
   {
     std::vector<Item> all = std::move(settings);
     settings.clear();
-    const auto take = [&all, &settings](int setting) {
+    const auto& groups = SettingsGroups();
+    const auto take = [this, &all, &settings, &groups](int setting) {
       for (const Item& item : all)
       {
         if (item.setting == setting)
           settings.push_back(item);
       }
+      // ((02.01) A list inside this one - Appearance's -: its row, what is chosen in it beside it.)
+      for (const SettingsGroup& g : groups)
+      {
+        if (g.setting == setting && g.parent >= 0)
+          settings.push_back({g.name, LookSummary(g.setting), -1, -1, g.setting});
+      }
     };
-    const auto& groups = SettingsGroups();
     if (m_settings_group >= 0 && m_settings_group < static_cast<int>(groups.size()))
     {
       for (const int setting : groups[static_cast<size_t>(m_settings_group)].members)
@@ -4964,14 +6405,13 @@ void Menu::Impl::BuildItems()
       };
       take(SET_SAVED_DATA);
       group(SET_GROUP_GAMES);
-      group(SET_GROUP_COVERS);
       group(SET_GROUP_LOOK);
       take(SET_CONTROLS);
-      group(SET_GROUP_SOUND);
       take(SET_LANGUAGE);
       group(SET_GROUP_ONLINE);
       group(SET_GROUP_SYSTEM);
       take(SET_SEND_LOG);
+      take(SET_DONATIONS);  // ((02.06, the owner) the last)
     }
     int& selected = m_selected[static_cast<int>(Category::Settings)];
     selected = std::clamp(selected, 0, std::max(0, static_cast<int>(settings.size()) - 1));
@@ -5119,6 +6559,7 @@ void Menu::Impl::BuildItems()
   const int reading = ReadingGames();
   m_reading_shown = reading;
   const Item reading_item{"Reading your games...", reading > 0 ? std::to_string(reading) + " found so far" : ""};
+  const int reading_console = reading >= 0 ? ReadingConsole() : -1;  // ((02.04) one console's read)
   if (games.empty() && !m_search.empty())
     games.push_back({"No games match \"" + m_search + "\"", "Circle clears the search"});
   else if (games.empty() && reading >= 0)
@@ -5130,7 +6571,7 @@ void Menu::Impl::BuildItems()
     auto& list = m_items[ListOfSystem(system.id)];
     if (list.empty() && !m_search.empty())
       list.push_back({"No games match \"" + m_search + "\"", "Circle clears the search"});
-    else if (list.empty() && reading >= 0)
+    else if (list.empty() && reading >= 0 && (reading_console < 0 || reading_console == static_cast<int>(system.id)))
       list.push_back(reading_item);
     else if (list.empty())
       // (00.90: players looked for "Roms/gba" anywhere) Where exactly: the drive's root, or the PS4's storage.
@@ -5347,6 +6788,14 @@ ImTextureID Menu::Impl::StatePicture(const std::string& id, int slot, float* asp
 
 void Menu::Impl::ForgetStatePictures()
 {
+  // ((02.01) Showcase's: the games' states looked at again, their pictures read again - a game played since has new ones.)
+  m_game_facts.clear();
+  for (auto& [path, pic] : m_pictures)
+  {
+    if (pic.texture != ImTextureID{})
+      m_display.DestroyTexture(pic.texture);
+  }
+  m_pictures.clear();
   for (auto& [key, texture] : m_state_pictures)
   {
     if (texture != ImTextureID{})
@@ -5464,6 +6913,9 @@ void Menu::Impl::OpenSettingPanel(int setting)
   case SET_THEMES:
     OpenSettingsPage(Category::Themes);
     return;
+  case SET_BACKGROUNDS:
+    OpenBackgroundConsoles();  // (01.99)
+    return;
   case SET_SOUNDS:
     m_panel.title = "Sound Effects";
     m_panel.options = {"On", "Off"};
@@ -5488,11 +6940,39 @@ void Menu::Impl::OpenSettingPanel(int setting)
     break;
   }
   case SET_STYLE:
-    m_panel.title = "Menu Style";
-    m_panel.options = {"Library", "XMB"};
-    m_panel.selected = Library() ? 0 : 1;
-    m_panel.lines = {"", "Library: your covers in a row,", "tabs switched with L1 / R1.", "",
-                     "XMB: the PSP-style columns."};
+    // ((02.01, the owner: «en ajustes diga algo así como apariencia frontend») Frontend Look: the menu's styles, each
+    // seen at once behind the list as the cursor moves over it (PreviewStyle); Circle puts back the one in use.
+    m_panel.title = "Frontend Look";
+    m_panel.options = {"Library", "XMB", "Showcase", "Collection", "Wheel"};
+    m_panel.selected = StyleIndex(m_prefs.style);
+    m_style_saved = m_prefs.style;
+    m_panel.lines = {"", "The menu's look: it changes behind", "this list as you move."};
+    m_panel.helps = {"Library: your covers in a row, tabs switched with L1 / R1.", "XMB: the PSP-style columns.",
+                     "Showcase: each console's games as 3D boxes, a picture of the game and its actions beside them, "
+                     "and a Home page with your consoles and the games you played last.",
+                     "Collection: EmuSuNi's own - your games as a shelf of spines, the one chosen taken out of it; L2 / "
+                     "R2 jump a letter. Home: Continue Playing and your consoles as cartridges.",
+                     "Wheel: your games' logos turning on a wheel, the one chosen in the middle; beside it a screen "
+                     "with its video, its slides or its cover, and its card with its buttons. An arrow held turns it fast, "
+                     "then letter by letter."};
+    break;
+  case SET_LOOK_IMPORT:
+    OpenLookImport();
+    return;
+  case SET_LOOK_IMAGE_CONSOLES:  // (02.10)
+    OpenImageConsoles();
+    return;
+  case SET_LOOK_IMAGE_IMPORT:  // (02.10)
+    OpenImageImport();
+    return;
+  case SET_LOOK_IMAGE_STATUS:  // (02.11)
+    OpenPicturesStatus();
+    break;
+  case SET_LOOK_RESET:
+    m_panel.title = "Reset Appearance";
+    m_panel.options = {"Cancel", "Reset"};
+    m_panel.lines = {"", "The style, the theme, the backgrounds,", "the covers', icons' and clock's options",
+                     "and the menu's sounds as they came.", "", "Your imported backgrounds stay."};
     break;
   case SET_MENU_SIZE:
     // (00.85) The setting's choices (Settings.cpp's menu_size), the one in use chosen.
@@ -5512,10 +6992,24 @@ void Menu::Impl::OpenSettingPanel(int setting)
   case SET_CONSOLE_ICONS:
   case SET_ICON_SIZE:
   case SET_HELP_BOXES:
+  case SET_LOOK_SHAPE:  // ((02.01) Appearance's)
+  case SET_LOOK_FOCUS:
+  case SET_LOOK_SPEED:
+  case SET_LOOK_TRANSITION:
+  case SET_LOOK_ACCENT:
+  case SET_LOOK_FONT:
+  case SET_LOOK_SOUNDS:
+  case SET_LOOK_BG_EFFECT:
+  case SET_LOOK_MUSIC_VOLUME:  // (02.04)
+  case SET_LOOK_MUSIC_ORDER:   // (02.07)
+  case SET_LOOK_INTRO_STYLE:   // (02.10)
+  case SET_LOOK_WHEEL:         // (02.12) Wheel Layout
+  case SET_LOOK_IMAGE:         // (02.10) Game Pictures
   {
     // (01.26) The menu's own choices (Settings.cpp's, as Menu Size's): the one in use chosen, what the setting does under
     // them (translated, then wrapped: the panel's lines are drawn as they are). ((01.28) Tabs Shown: two boxes now.)
-    const char* key = setting == SET_CONSOLE_ICONS ? "console_icons" :
+    const char* key = LookKey(setting)                ? LookKey(setting) :
+                      setting == SET_CONSOLE_ICONS ? "console_icons" :
                       setting == SET_ICON_SIZE     ? "icon_size" :
                                                      "help_boxes";
     if (const Settings::Setting* s = Settings::Find(key))
@@ -5589,6 +7083,28 @@ void Menu::Impl::OpenSettingPanel(int setting)
                      "covers/nes, covers/md, covers/psp...).",
                      "Square in the Library reads them again."};
     break;
+  }
+  case SET_LOOK_MUSIC_CONSOLES:  // (02.04)
+    OpenMusicConsoles();
+    return;
+  case SET_LOOK_MUSIC_SONG:
+    OpenMusicSong();
+    return;
+  case SET_LOOK_ICONS:  // (02.07)
+    OpenIconConsoles();
+    return;
+  case SET_LOOK_WHEEL_ART:  // (02.13)
+    OpenWheelArtConsoles();
+    return;
+  case SET_LOOK_MUSIC_FOLDER:
+  {
+    // (02.07) My Music Folder's chooser, in the folder chosen (or EmuSuNi's musica) when it is there.
+    m_look_console.clear();
+    std::error_code error;
+    const std::string folder = MusicFolder();
+    OpenLookBrowse("folder", std::filesystem::is_directory(folder, error) ? folder : std::string());
+    Play("menu");
+    return;
   }
   case SET_CONSOLES_SHOWN:
     OpenConsolesShown();
@@ -5692,6 +7208,9 @@ void Menu::Impl::OpenSettingPanel(int setting)
   case SET_SEND_LOG:
     OpenSendLogPanel();
     return;
+  case SET_DONATIONS:
+    OpenDonationsPanel();  // ((02.06, the owner))
+    return;
   case SET_ABOUT:
     m_panel.title = "About";
     // (00.95, the owner: his name and the version only. LaunchBox's and The Bezel Project's credits are in their own
@@ -5739,6 +7258,9 @@ void Menu::Impl::BuildSettingRows()
                     "", false, true});
     if (scope == Settings::Scope::Game)
       rows.push_back({"Use for All Games", "", "__toall__"});
+    // ((01.99) Its console's menu background was a row here; (02.01, the owner: «el menú debe ir en ajustes ... en
+    // apariencia. No en el menú de triángulo sobre la carátula ni en R3 y l3») only in Settings -> Appearance ->
+    // Backgrounds and Theme -> Menu Backgrounds now, each console's there.)
   }
   // (The 3DS: its own resolution only, 1x, from 00.64 to 00.70, which a second row said; the Quality levels again since
   // 00.71. Flycast's consoles had one fixed level, Standard, from 00.53 to 00.67: the Quality levels again since 00.68.)
@@ -5783,8 +7305,11 @@ void Menu::Impl::BuildSettingRows()
       const std::string tag = m_panel.system < 0 ? Settings::SystemTag(setting) : std::string();
       if (!tag.empty())
         label = PS4Lang::T(label) + tag;
-      rows.push_back({label, Settings::LabelOf(setting, Settings::Get(setting.key, game)), setting.key, false,
-                      false, !setting.live});
+      // ((01.99) A PS1 or PSP game's Texture Pack: as it starts with it - its own choice from Updates, DLC and Mods
+      // first.)
+      const std::string own = GameTextures::PageValue(setting.key, game);
+      rows.push_back({label, Settings::LabelOf(setting, own.empty() ? Settings::Get(setting.key, game) : own),
+                      setting.key, false, false, !setting.live});
     }
   }
   rows.push_back({"", "", "", true});
@@ -5820,6 +7345,8 @@ void Menu::Impl::ChangeSettingRow(int direction)
     ChangeViewRow(direction);  // (01.18) Order and Filters
     return;
   }
+  if (m_panel.setting == SET_DESCRIPTION)
+    return;  // ((02.10) Full Description: its lines are only read)
 #ifdef EMUSUNI_3DS
   // (01.09) A game's Updates, DLC and Mods: Mods On / Off (either way), Remove the Update / the DLC ("Remove?" first),
   // the update's or DLC's row (where to install them); (01.22) one of its CIAs (Cross or Right: Open3dsCiaConfirm),
@@ -5896,6 +7423,53 @@ void Menu::Impl::ChangeSettingRow(int direction)
     return;
   }
 #endif
+  // (01.99) Menu backgrounds' lists: a console, a picture, Import Background, Remove Background.
+  if (m_panel.setting >= SET_BACKGROUNDS && m_panel.setting <= SET_BG_REMOVE_CONFIRM)
+  {
+    BackgroundsRow(row, direction);
+    return;
+  }
+  // (01.99) A PS1 or PSP game's Updates, DLC and Mods: one of its parts (its own list), Texture Pack On / Off (either
+  // way: this game's own, whatever its Apply To says - GameTextures::SetOwn, as the 3DS's), Install Textures, Remove
+  // Textures ("Remove?" first), Start the Game (after the game closed for it).
+  if (m_panel.setting == SET_DISC_EXTRAS)
+  {
+    const int index = GameIndexOf(m_disc_path);
+    if (index < 0)
+      return;
+    const Library::Game& rom = m_games[index].rom;
+    if (direction > 0 && row.key.rfind("disc:sec:", 0) == 0)
+    {
+      m_disc_section = std::atoi(row.key.c_str() + 9);
+      OpenDiscExtras(index);
+    }
+    else if (row.key == "disc:textures" && row.tag != 0)
+    {
+      const bool on = row.tag < 0;
+      GameTextures::SetOwn(rom.system, rom.key, on ? 1 : -1);
+      m_panel.rows[m_panel.selected].tag = on ? 1 : -1;
+      LogF("textures: %s: Texture Pack %s (the game's own)", rom.id.c_str(), on ? "on" : "off");
+      if (on && rom.system == SystemId::PSP)
+        ShowToast("Texture pack on: it takes more memory. If the game runs slow or closes, turn it off.", 0, 6.0f);
+    }
+    else if (direction > 0 && row.key == "disc:tex_install")
+    {
+      OpenDiscTexConfirm();
+    }
+    else if (direction > 0 && row.key == "disc:tex_remove")
+    {
+      AskDiscTexRemove();
+    }
+    else if (direction > 0 && row.key == "disc:start")
+    {
+      StartGameFromPanel(index);
+    }
+    else if (direction > 0 && row.key == "disc:none")
+    {
+      ShowToast("This console's games have no updates or DLC.", 0);
+    }
+    return;
+  }
   // (01.22) An Arcade game's Patched Romset: Start the Game, Remove It ("Remove?" first), one found (Install?), where
   // they go.
   if (m_panel.setting == SET_ARCADE_PATCHED)
@@ -5983,8 +7557,32 @@ void Menu::Impl::ChangeSettingRow(int direction)
   }
   if (m_panel.setting == SET_FIND_COVER)
   {
-    if (direction <= 0 && row.key != "find:kind")
+    if (direction <= 0 && row.key != "find:kind" && row.key != "find:type")
       return;
+    if (row.key == "find:type")
+    {
+      // ((02.12) the next kind, or the one before - Box, Logo, Banner, Cartridge or Disc -: looked for again)
+      static const int KINDS[] = {GamePictures::BOX, GamePictures::LOGO, GamePictures::BANNER, GamePictures::CART};
+      int at = 0;
+      while (at < 3 && KINDS[at] != m_find_kind)
+        at++;
+      m_find_kind = KINDS[(at + (direction < 0 ? 3 : 1)) % 4];
+      StartFind();
+      Play("menu");
+      return;
+    }
+    if (row.key == "find:undo")
+    {
+      UndoPicture(m_find_key, m_find_kind);  // ((02.12) the picture chosen here goes)
+      BuildFindRows();
+      MoveSettingRow(0);
+      return;
+    }
+    if (row.key.rfind("cand:", 0) == 0)
+    {
+      PickCandidate(static_cast<size_t>(std::atoi(row.key.c_str() + 5)));
+      return;
+    }
     if (row.key == "find:query")
     {
       AskText(
@@ -6025,6 +7623,14 @@ void Menu::Impl::ChangeSettingRow(int direction)
   if (m_panel.setting == SET_COVER_FILE)
   {
     // ((01.56) a folder: opened; a picture: the game's cover; the cover before back)
+    if (row.key == "cf:kind")
+    {
+      // ((02.10) the picture's type: Box, Logo, Banner, Cartridge or Disc, Screenshot - the next or the one before)
+      m_pick_kind = (m_pick_kind + (direction < 0 ? GamePictures::SLIDES : 1)) % (GamePictures::SLIDES + 1);
+      OpenCoverFileDir(m_pick_dir, "cf:kind");
+      Play("menu");
+      return;
+    }
     if (direction <= 0)
       return;
     if (row.key.rfind("cfdir:", 0) == 0)
@@ -6040,7 +7646,15 @@ void Menu::Impl::ChangeSettingRow(int direction)
     }
     else if (row.key == "cf:undo")
     {
-      UndoCoverFile();
+      if (m_pick_kind == GamePictures::BOX)
+      {
+        UndoCoverFile();
+      }
+      else
+      {
+        UndoPicture(m_pick_key, m_pick_kind);  // ((02.12) a logo, banner, cartridge or disc)
+        OpenCoverFileDir(m_pick_dir, {});
+      }
     }
     return;
   }
@@ -6232,6 +7846,78 @@ void Menu::Impl::ChangeSettingRow(int direction)
   }
   if (m_panel.setting == SET_RA_GAME || m_panel.setting == SET_RA_VERSIONS || m_panel.setting == SET_RA_ABOUT)
     return;  // (their rows say things; Circle goes back)
+  if (m_panel.setting == SET_LOOK_IMAGE_CONSOLES)
+  {
+    // ((02.10) Game Pictures per Console: the row's kind - all consoles': Box, Logo, Banner, Cartridge or Disc; a
+    // console's: As for All Consoles, then the same -, the next one (Cross, Right) or the one before (Left), kept at once.)
+    if (row.key.rfind("image:", 0) != 0)
+      return;
+    const std::string which = row.key.substr(6);
+    if (which == "all")
+    {
+      const int now = (m_look_image + (direction < 0 ? GamePictures::KIND_COUNT - 1 : 1)) % GamePictures::KIND_COUNT;
+      Settings::Set("look_game_image", GamePictures::KindKey(now));
+    }
+    else if (const System* console = SystemByKey(which))
+    {
+      const int own = m_look_image_per[static_cast<size_t>(console->id)];
+      const int now = (own + 1 + (direction < 0 ? GamePictures::KIND_COUNT : 1)) % (GamePictures::KIND_COUNT + 1) - 1;
+      std::string kept;
+      for (const System& each : Systems())
+      {
+        const int kind = each.id == console->id ? now : m_look_image_per[static_cast<size_t>(each.id)];
+        if (kind >= 0)
+          kept += std::string(kept.empty() ? "" : ",") + each.key + ":" + GamePictures::KindKey(kind);
+      }
+      Settings::Set("look_game_image_per", kept);
+    }
+    else
+    {
+      return;
+    }
+    UpdateLook();
+    Log("menu: game pictures: " + Settings::Get("look_game_image") + " (" + Settings::Get("look_game_image_per") + ")");
+    OpenImageConsoles();
+    return;
+  }
+  if (m_panel.setting == SET_LOOK_MUSIC_SONG)
+  {
+    // ((02.04) Song for Every Console: Cross (or Right) on a song, the one - kept at once; Left does nothing.)
+    if (direction <= 0 || row.key.rfind("song:", 0) != 0)
+      return;
+    Settings::Set("look_music_song", row.key.substr(5));
+    LogF("menu: song for every console: %s", row.key.c_str() + 5);
+    OpenMusicSong();
+    return;
+  }
+  if (m_panel.setting == SET_LOOK_MUSIC_CONSOLES)
+  {
+    // ((02.04) Music per Console: Music Volume's row, Left / Right (Cross as Right) 10% softer or louder; a tab's row,
+    // its music on or off - at once: UpdateMusic reads them each frame.)
+    if (row.key == "musicvolume")
+    {
+      const int before = MusicVolume(), now = std::clamp(before + (direction < 0 ? -10 : 10), 0, 100);
+      if (now == before)
+        return;
+      Settings::Set("look_music_volume", std::to_string(now));
+      LogF("menu: music volume %d%%", now);
+      OpenMusicConsoles();
+      return;
+    }
+    // ((02.07, Gabriel: a song per console) A tab's row: its own list - Default, No Music (its music off, as 02.04's
+    // OFF), the songs of My Music Folder, Import From USB (OpenMusicPick).)
+    if (row.key.rfind("music:", 0) != 0 || direction <= 0)
+      return;
+    OpenMusicPick(row.key.substr(6));
+    Play("menu");
+    return;
+  }
+  // ((02.07) Icons per Console, a console's icon or song, the chooser, Remove: MenuLook's below OwnIcon.)
+  if (m_panel.setting >= SET_LOOK_ICONS && m_panel.setting <= SET_LOOK_FILES_REMOVE)
+  {
+    LookFilesRow(row, direction);
+    return;
+  }
   if (m_panel.setting == SET_CONSOLES_SHOWN)
   {
     // (Global values of settings.ini, as the language; the tour's "set consoles_shown games" shows them too.)
@@ -6342,6 +8028,19 @@ void Menu::Impl::ChangeSettingRow(int direction)
                            edit, system);
         BuildControlRows();
       }
+      return;
+    }
+    if (row.key.rfind("ctlturbo:", 0) == 0 || row.key == "ctlturborate")
+    {
+      // (02.02) A button's turbo on or off (Cross, Left, Right); the Turbo Speed's next value (Left / Right), round.
+      const std::string edit = Controls::HasGameProfile(m_controls_game) ? m_controls_game : "";
+      const auto& bindings = Controls::Bindings(system);
+      const size_t index = static_cast<size_t>(std::atoi(row.key.c_str() + 9));
+      if (row.key == "ctlturborate")
+        Controls::SetTurboRate(Controls::StepTurboRate(Controls::GetTurboRate(edit, system), direction), edit, system);
+      else if (index < bindings.size())
+        Controls::SetTurbo(bindings[index], !Controls::GetTurbo(bindings[index], edit, system), edit, system);
+      BuildControlRows();
       return;
     }
     if (row.key.rfind("ctl:", 0) == 0)
@@ -6502,6 +8201,18 @@ void Menu::Impl::ChangeSettingRow(int direction)
     const int at = now == Settings::Scope::Global ? 0 : now == Settings::Scope::Console ? 1 : 2;
     Settings::SetScope(game, order[(at + (direction > 0 ? 1 : 2)) % 3]);
   }
+  else if (row.key == "__background__")
+  {
+    // ((01.99) Its console's backgrounds: their list, back to this page after.)
+    if (direction > 0 && m_panel.system >= 0)
+    {
+      m_bg_from_game = true;
+      m_bg_game = game;
+      m_bg_system = m_panel.system;
+      OpenBackgroundList(GetSystem(static_cast<SystemId>(m_panel.system)).key);
+    }
+    return;
+  }
   else if (row.key == "__toall__")
   {
     if (direction <= 0)
@@ -6535,8 +8246,12 @@ void Menu::Impl::ChangeSettingRow(int direction)
     const Settings::Setting* setting = Settings::Find(row.key);
     if (!setting)
       return;
-    // Where the game's settings come from (Apply To): the global value, its console's or its own.
-    Settings::Set(row.key, Settings::Step(*setting, Settings::Get(row.key, game), direction), game);
+    // Where the game's settings come from (Apply To): the global value, its console's or its own. ((01.99) A PS1 or
+    // PSP game's Texture Pack: from the value it starts with, its own choice from Updates, DLC and Mods cleared.)
+    const std::string own = GameTextures::PageValue(row.key, game);
+    Settings::Set(row.key, Settings::Step(*setting, own.empty() ? Settings::Get(row.key, game) : own, direction),
+                  game);
+    GameTextures::PageChanged(row.key, game);
     if (row.key == "language")
       SetLanguage(Settings::Get("language"));
   }
@@ -6601,11 +8316,25 @@ void Menu::Impl::BuildControlRows()
     }
     rows.push_back(std::move(row));
   }
+  // (02.02, the owner) Turbo: a mark for each of the console's buttons (not the D-pad or the sticks), and its speed.
+  rows.push_back({"Turbo", "", "", true});
+  for (size_t i = 0; i < bindings.size(); i++)
+  {
+    if (!Controls::CanTurbo(bindings[i]))
+      continue;
+    SettingRow row{bindings[i].label, "", "ctlturbo:" + std::to_string(i)};
+    row.tag = Controls::GetTurbo(bindings[i], edit, m_controls_system) ? 1 : -1;
+    rows.push_back(std::move(row));
+  }
+  rows.push_back(
+      {"Turbo Speed", Controls::TurboRateText(Controls::GetTurboRate(edit, m_controls_system)), "ctlturborate"});
   // (01.27) The sticks' sensitivity and dead zone (src/Controls.h: StickSetting).
   rows.push_back({"Sticks", "", "", true});
   const auto& sticks = Controls::StickSettings();
   for (size_t i = 0; i < sticks.size(); i++)
   {
+    if (!Controls::StickShown(sticks[i], m_controls_system))
+      continue;  // ((02.04) the N64's swap; (02.10) the sticks' inverts where games read sticks)
     rows.push_back({sticks[i].label,
                     Controls::StickText(sticks[i], Controls::GetStick(sticks[i], edit, m_controls_system)),
                     "ctlstick:" + std::to_string(i)});
@@ -7041,6 +8770,12 @@ void Menu::Impl::OpenGameOptions()
                      "Delete Game"};
   // (The NAOMI's and the Atomiswave's cores take no cheats. (01.26) FinalBurn Neo's own are its core's options, made as
   // the game loads: (01.27) its Cheats here says so - the in-game menu's page has them.)
+  // ((02.10) LaunchBox's description, whole: once it was read for the game - chosen a moment)
+  if (m_description_game == index && !m_description.empty())
+  {
+    const auto information = std::find(m_panel.options.begin(), m_panel.options.end(), "Information");
+    m_panel.options.insert(information == m_panel.options.end() ? information : information + 1, "Full Description");
+  }
   if (IsFlycast(game.rom.system) && game.rom.system != SystemId::DC)
     m_panel.options.erase(std::find(m_panel.options.begin(), m_panel.options.end(), "Cheats"));
   // ((01.27) OpenBOR's and the PS Vita's cores have no states: the in-game menu has no Load State for them.)
@@ -7091,6 +8826,13 @@ void Menu::Impl::OpenGameOptions()
   {
     const auto info = std::find(m_panel.options.begin(), m_panel.options.end(), "Rename");  // ((01.27) after Cheats)
     m_panel.options.insert(info, "Patched Romset");
+  }
+  // (01.99, the owner: "tal cual como se gestiona en 3ds") A PS1 or PSP game's, as the 3DS's: its texture pack
+  // (OpenDiscExtras).
+  if (game.rom.system == SystemId::PS1 || game.rom.system == SystemId::PSP)
+  {
+    const auto info = std::find(m_panel.options.begin(), m_panel.options.end(), "Rename");
+    m_panel.options.insert(info, "Updates, DLC and Mods");
   }
   // ((01.81) Rename Files With My Names: a console whose games can take them, one at least named by the player.)
   if (RenamableGames(game.rom.system) > 0)
@@ -7232,8 +8974,7 @@ void Menu::Impl::Update3dsInstall()
   {
     const int percent = progress.total > 0 ? static_cast<int>(progress.bytes * 100 / progress.total) : 0;
     add(Tr(m_panel.options.empty() ? "Cancelling..." : "Installing...") + " " + std::to_string(percent) + "%");
-    if (progress.total > 0)
-      add(ThreeDsCia::SizeText(progress.bytes) + " / " + ThreeDsCia::SizeText(progress.total));
+    ProgressLines(&m_panel.lines, progress.bytes, progress.total);  // ((02.02) its bar, the bytes, the time left)
     m_panel.lines.push_back("");
     add(Tr("Don't close EmuSuNi or turn off the PS4 until it ends."));
     return;
@@ -7241,6 +8982,7 @@ void Menu::Impl::Update3dsInstall()
   // Done: said once (its thread joined: the next frame has nothing to say).
   const int result = progress.result;
   ThreeDsCia::Forget();
+  ProgressEnd(&m_panel.lines, result == ThreeDsCia::OK ? 1 : result == ThreeDsCia::CANCELLED ? -2 : -1);
   if (result == ThreeDsCia::OK)
   {
     const bool update = file && file->info.kind == ThreeDsCia::Kind::Update;
@@ -7605,11 +9347,13 @@ void Menu::Impl::Update3dsTextures()
       if (progress.scanning)
       {
         add(Tr("Reading the pack..."));
+        ProgressLines(&m_panel.lines, 0, 0);  // ((02.02) its bar's light: how much isn't known yet)
       }
       else
       {
         const int percent = progress.bytes > 0 ? static_cast<int>(progress.bytes_done * 100 / progress.bytes) : 0;
         add(Tr(m_panel.options.empty() ? "Cancelling..." : "Installing...") + " " + std::to_string(percent) + "%");
+        ProgressLines(&m_panel.lines, progress.bytes_done, progress.bytes);
         add(Tr("Pictures: " + std::to_string(progress.files_done) + " / " + std::to_string(progress.files)));
         if (progress.reduced > 0)
           add(Tr("Made smaller: " + std::to_string(progress.reduced)));
@@ -7621,6 +9365,9 @@ void Menu::Impl::Update3dsTextures()
     // Done: said once (its thread joined: the next frame has nothing to say).
     ThreeDsTextures::Forget();
     ThreeDsTextures::ForgetCount(ThreeDsTextures::InstalledFolder(ThreeDsSaveDir(), m_3ds_title));
+    ProgressEnd(&m_panel.lines, progress.result == ThreeDsTextures::DONE      ? 1 :
+                                progress.result == ThreeDsTextures::CANCELLED ? -2 :
+                                                                                -1);
     switch (progress.result)
     {
     case ThreeDsTextures::DONE:
@@ -7645,6 +9392,8 @@ void Menu::Impl::Update3dsTextures()
     case ThreeDsTextures::NO_ROOM:
       add(Tr("Not enough free space: free some first (the PS4's storage, or the USB drive with Keep My Data on "
              "the USB Drive)."));
+      if (!progress.why.empty())
+        add(Tr(progress.why));  // (Issue 112) "Free space: X" and "It takes: Y", each line translated
       break;
     default:
       add(Tr("The texture pack couldn't be installed: a file couldn't be read or written."));
@@ -8008,6 +9757,19 @@ void Menu::Impl::OpenAfterGame(const GameExtras::AfterGame& after)
   const auto has_row = [this](const std::string& key) {
     return std::any_of(m_panel.rows.begin(), m_panel.rows.end(), [&](const SettingRow& r) { return r.key == key; });
   };
+  if (after.action.rfind("disc:", 0) == 0)
+  {
+    // ((01.99) A PS1 or PSP game's Textures: Install Textures or Remove Textures, its own confirmation.)
+    m_disc_section = DISC_SECTION_TEXTURES;
+    OpenDiscExtras(game);
+    if (after.action == "disc:tex_install" && has_row("disc:tex_install"))
+      OpenDiscTexConfirm();
+    else if (after.action == "disc:tex_remove" && has_row("disc:tex_remove"))
+      AskDiscTexRemove();
+    else if (after.action == "disc:tex_install" || after.action == "disc:tex_remove")
+      ShowToast("The file isn't there any more", 0);
+    return;
+  }
 #ifdef EMUSUNI_3DS
   if (after.action.rfind("3ds:", 0) == 0)
   {
@@ -8158,6 +9920,1413 @@ void Menu::Impl::OpenArcadePatched(int game_index, const std::string& select_key
   Play("menu");
 }
 
+// (01.99, the owner: "Donde quedó la opción para subir texturas? No veo el menú de DLC, mods y actualizaciones en ps1",
+// then "tal cual como se gestiona en 3ds") A PS1 or PSP game's Triangle -> Updates, DLC and Mods, as a 3DS game's
+// (Open3dsExtras): the list of its four parts, each one's own list opened from there. Updates and DLC: none on these
+// consoles. Mods: a mod is a game file of its own. Textures (src/GameTextures.h): where the pack goes (named as the
+// game's file or its disc's code - read once, src/DiscCode.h), Texture Pack On / Off (the game's own setting, as its
+// Game Settings set it), Install Textures (the player's pack copied into this PS4's storage, where the core looks
+// first), Remove Textures; No Texture Pack when there is none.
+void Menu::Impl::OpenDiscExtras(int game_index, const std::string& select_key)
+{
+  if (game_index < 0 || game_index >= static_cast<int>(m_games.size()))
+  {
+    m_panel = {};  // (no game there any more: the games read again meanwhile)
+    return;
+  }
+  const Library::Game& rom = m_games[game_index].rom;
+  const bool ps1 = rom.system == SystemId::PS1;
+  const std::string console = GetSystem(rom.system).key;
+  m_disc_path = rom.path;
+  // Its disc's code, read once (its first disc's: an .m3u's, a game on several discs').
+  const std::vector<std::string> discs = Library::Discs(rom);
+  const std::string disc = discs.empty() ? rom.path : discs.front();
+  auto known = m_disc_codes.find(disc);
+  if (known == m_disc_codes.end())
+    known = m_disc_codes.emplace(disc, DiscCode::Of(rom.system, disc)).first;
+  const std::string code = known->second;
+  m_disc_packs = GameTextures::Look(rom, code);
+  const bool on = GameTextures::On(rom.system, rom.key);
+  const bool readable = m_disc_packs.installed_pictures || !m_disc_packs.pack.empty();
+  LogF("textures: %s: disc code '%s'; installed %s%s; pack %s; Texture Pack %s", rom.id.c_str(), code.c_str(),
+       m_disc_packs.installed.empty() ? "none" : m_disc_packs.installed.c_str(),
+       m_disc_packs.installed.empty() || m_disc_packs.installed_pictures ? "" : " (no pictures)",
+       m_disc_packs.pack.empty() ? "none" : m_disc_packs.pack.c_str(), on ? "on" : "off");
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_DISC_EXTRAS;
+  m_panel.title = "Updates, DLC and Mods";
+  std::vector<SettingRow> rows;
+  // A part's title: where its files go, on the screen as long as its list is.
+  const auto where = [&rows](const std::string& put, const std::vector<std::string>& places) {
+    rows.push_back({put, "", "", true});
+    for (const std::string& place : places)
+      rows.push_back({place, "", "", true});
+  };
+  // Where a pack goes: a folder named as the game's file or as its disc's code.
+  std::vector<std::string> places = {"Roms/" + console + "/textures/" + rom.id};
+  if (!code.empty())
+    places.push_back("Roms/" + console + "/textures/" + code);
+  std::string put = "Put the pack on a USB drive in Roms/" + console + "/textures/" + rom.id +
+                    ", then Install Textures here.";
+  if (!code.empty())
+    put += "\nOr name its folder after the disc's code: " + code;
+  put += ps1 ? "\nIts pictures: vram-write-*.png files, as DuckStation made them." :
+               "\nA pack made for PPSSPP: textures.ini and its pictures, or textures.zip.";
+  const std::string mods_help =
+      "A mod or translation is a patched game file of its own: put it with your games, as another game.";
+  if (m_disc_section == DISC_SECTION_MODS)
+  {
+    m_panel.title = "Mods";
+    where("Put each mod with your games, as a game of its own:", {"Roms/" + console});
+    SettingRow none{"No Mods", "", "disc:nomods"};
+    none.help = mods_help;
+    rows.push_back(none);
+  }
+  else if (m_disc_section == DISC_SECTION_TEXTURES)
+  {
+    m_panel.title = "Textures";
+    where("Put the pack on a USB drive in:", places);
+    if (readable)
+    {
+      SettingRow textures{"Texture Pack", "", "disc:textures"};
+      textures.tag = on ? 1 : -1;
+      textures.help =
+          "Its pack: " + (m_disc_packs.installed_pictures ? m_disc_packs.installed : m_disc_packs.pack) + "\n" +
+          (ps1 ? "On: its pictures replace the game's backgrounds, menus and title screens, from its next start (not "
+                 "the 3D models). Sharp at PS1 Resolution 2x or more." :
+                 "On: the game draws them instead of its own textures, from its next start. It takes more memory: if "
+                 "the game runs slow or closes, turn it off.") +
+          "\nFor this game only, whatever its Apply To says. For more games: Game Settings -> Texture Pack.";
+      rows.push_back(textures);
+    }
+    if (!m_disc_packs.pack.empty())
+    {
+      SettingRow install{"Install Textures", "", "disc:tex_install"};
+      install.help = "From: " + m_disc_packs.pack + "\nCopied into this PS4, where the emulator looks first: " +
+                     GameTextures::InstalledBase(rom.system) + "/" + m_disc_packs.name;
+      rows.push_back(install);
+    }
+    if (!m_disc_packs.installed.empty())
+    {
+      SettingRow remove{"Remove Textures", "", "disc:tex_remove"};
+      remove.help = "The installed copy is deleted, with all its pictures: " + m_disc_packs.installed +
+                    "\nThe pack on the USB drive isn't touched.";
+      rows.push_back(remove);
+    }
+    if (!readable && m_disc_packs.pack.empty() && m_disc_packs.installed.empty())
+    {
+      SettingRow none{"No Texture Pack", "", "disc:notex"};
+      none.help = put;
+      rows.push_back(none);
+    }
+  }
+  else
+  {
+    // The list of them: each one's own list (Cross), with what it has now.
+    m_disc_section = DISC_SECTION_LIST;
+    if (m_extras_from_game)
+    {
+      SettingRow start{"Start the Game", "", "disc:start"};
+      start.help = "The game starts again with what it has installed now.";
+      rows.push_back(start);
+    }
+    rows.push_back({rom.title, code, "", true});
+    SettingRow updates{"Updates", "Not on This Console", "disc:none"};
+    updates.help = "This console's games have no updates or DLC.";
+    rows.push_back(updates);
+    SettingRow dlc{"DLC", "Not on This Console", "disc:none"};
+    dlc.help = updates.help;
+    rows.push_back(dlc);
+    SettingRow mods{"Mods", "", "disc:sec:" + std::to_string(DISC_SECTION_MODS)};
+    mods.help = mods_help;
+    rows.push_back(mods);
+    SettingRow textures{"Textures", readable ? std::string(on ? "On" : "Off") : std::string("None"),
+                        "disc:sec:" + std::to_string(DISC_SECTION_TEXTURES)};
+    textures.help = "Its texture pack: installed from a USB drive, on or off, removed.\n" + put;
+    rows.push_back(textures);
+  }
+  m_panel.rows = std::move(rows);
+  m_panel.selected = 0;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  if (m_panel.rows[m_panel.selected].header)
+    MoveSettingRow(1);
+  else
+    MoveSettingRow(0);
+  Play("menu");
+}
+
+// Install Textures: the player's pack and the free space, Install / Cancel.
+void Menu::Impl::OpenDiscTexConfirm()
+{
+  const int game = GameIndexOf(m_disc_path);
+  if (game < 0 || m_disc_packs.pack.empty())
+    return;
+  const Library::Game& rom = m_games[game].rom;
+  const std::string base = GameTextures::InstalledBase(rom.system);
+  MakeDirs(base);
+  const int64_t free = GameExtras::FreeBytes(base);
+  LogF("textures: Install Textures chosen for %s: %s", rom.id.c_str(), m_disc_packs.pack.c_str());
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_DISC_TEX_CONFIRM;
+  m_panel.title = "Install Textures";
+  m_panel.options = {"Install", "Cancel"};
+  const auto add = [this](const std::string& translated) {
+    std::istringstream lines(WrapText(m_font, 28, translated, 550.0f));
+    for (std::string line; std::getline(lines, line);)
+      m_panel.lines.push_back(line);
+  };
+  m_panel.lines = {"", rom.title, ""};
+  add(Tr("From: " + m_disc_packs.pack));
+  add(Tr("Free space: " + (free < 0 ? Tr("not known") : GameExtras::SizeText(static_cast<uint64_t>(free)))));
+  m_panel.lines.push_back("");
+  add(Tr(rom.system == SystemId::PSP ?
+             "Its textures.ini, textures.zip and pictures (.png, .dds, .ktx2) are copied into this PS4, where the "
+             "emulator looks first. A copy installed before is replaced. The pack on the USB drive isn't changed." :
+             "Its .png pictures are copied into this PS4, where the emulator looks first. A copy installed before is "
+             "replaced. The pack on the USB drive isn't changed."));
+  Play("menu");
+}
+
+// "Remove?" for the game's installed copy.
+void Menu::Impl::AskDiscTexRemove()
+{
+  const int game = GameIndexOf(m_disc_path);
+  if (game < 0 || m_disc_packs.installed.empty())
+    return;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_DISC_TEX_REMOVE;
+  m_panel.title = "Remove Textures";
+  m_panel.options = {"Cancel", "Remove"};
+  m_panel.lines = {"", m_games[game].rom.title, ""};
+  std::istringstream lines(WrapText(m_font, 28,
+                                    Tr("The installed copy is deleted, with all its pictures: " +
+                                       m_disc_packs.installed) +
+                                        "\n" + Tr("The pack on the USB drive isn't touched."),
+                                    550.0f));
+  for (std::string line; std::getline(lines, line);)
+    m_panel.lines.push_back(line);
+  Play("menu");
+}
+
+// Each frame: Install Textures' panel - its copy as it goes, then its result once.
+void Menu::Impl::UpdateDiscTextures()
+{
+  if (!m_panel.open || m_panel.setting != SET_DISC_TEX_INSTALL)
+    return;
+  const GameTextures::Progress progress = GameTextures::Status();
+  if (!progress.busy && !progress.done)
+    return;  // (its result said)
+  const auto add = [this](const std::string& translated) {
+    std::istringstream lines(WrapText(m_font, 28, translated, 550.0f));
+    for (std::string line; std::getline(lines, line);)
+      m_panel.lines.push_back(line);
+  };
+  m_panel.lines = {""};
+  add(m_disc_packs.pack);
+  m_panel.lines.push_back("");
+  if (progress.busy)
+  {
+    if (progress.scanning)
+    {
+      add(Tr("Reading the pack..."));
+      ProgressLines(&m_panel.lines, 0, 0);  // ((02.02) its bar's light: how much isn't known yet)
+    }
+    else
+    {
+      const int percent = progress.bytes > 0 ? static_cast<int>(progress.bytes_done * 100 / progress.bytes) : 0;
+      add(Tr(m_panel.options.empty() ? "Cancelling..." : "Installing...") + " " + std::to_string(percent) + "%");
+      ProgressLines(&m_panel.lines, progress.bytes_done, progress.bytes);
+      add(Tr("Pictures: " + std::to_string(progress.files_done) + " / " + std::to_string(progress.files)));
+    }
+    m_panel.lines.push_back("");
+    add(Tr("Don't close EmuSuNi or turn off the PS4 until it ends."));
+    return;
+  }
+  // Done: said once (its thread joined: the next frame has nothing to say).
+  GameTextures::Forget();
+  ProgressEnd(&m_panel.lines, progress.result == GameTextures::DONE      ? 1 :
+                              progress.result == GameTextures::CANCELLED ? -2 :
+                                                                           -1);
+  const int game = GameIndexOf(m_disc_path);
+  const bool psp = game >= 0 && m_games[game].rom.system == SystemId::PSP;
+  const bool on = game >= 0 && GameTextures::On(m_games[game].rom.system, m_games[game].rom.key);
+  switch (progress.result)
+  {
+  case GameTextures::DONE:
+    add(Tr("The texture pack is installed: " + std::to_string(progress.copied) + " files (" +
+           GameExtras::SizeText(progress.written) + ")"));
+    if (progress.left_out > 0)
+      add(Tr("Other files not copied: " + std::to_string(progress.left_out)));
+    m_panel.lines.push_back("");
+    add(Tr(on ? "The game uses it from its next start." : "Turn on Texture Pack to use it."));
+    break;
+  case GameTextures::CANCELLED:
+    add(Tr("The install was cancelled: the texture pack installed before stays as it was."));
+    break;
+  case GameTextures::NO_PICTURES:
+    add(Tr(psp ? "The pack has no textures.ini or textures.zip." : "The pack has no PNG pictures."));
+    break;
+  case GameTextures::NO_ROOM:
+    add(Tr("Not enough free space: free some first (the PS4's storage, or the USB drive with Keep My Data on the USB "
+           "Drive)."));
+    if (!progress.why.empty())
+      add(Tr(progress.why));  // (Issue 112) "Free space: X" and "It takes: Y", each line translated
+    break;
+  default:
+    add(Tr("The texture pack couldn't be installed: a file couldn't be read or written."));
+    break;
+  }
+  m_panel.options = {"Back"};
+  m_panel.selected = 0;
+  Play(progress.result == GameTextures::DONE ? "confirm" : "error");
+}
+
+void Menu::Impl::DiscPanelChoice()
+{
+  if (m_panel.selected < 0 || m_panel.selected >= static_cast<int>(m_panel.options.size()))
+    return;
+  const std::string choice = m_panel.options[static_cast<size_t>(m_panel.selected)];
+  const int game = GameIndexOf(m_disc_path);
+  switch (m_panel.setting)
+  {
+  case SET_DISC_TEX_CONFIRM:
+    // Install starts the copy on its thread (UpdateDiscTextures says how it goes).
+    if (choice != "Install" || game < 0)
+    {
+      OpenDiscExtras(game, "disc:tex_install");
+      Play("back");
+      return;
+    }
+    if (!GameTextures::Install(m_games[game].rom.system, m_disc_packs.pack,
+                               GameTextures::InstalledBase(m_games[game].rom.system) + "/" + m_disc_packs.name))
+    {
+      ShowToast("The texture pack couldn't be installed: a file couldn't be read or written.", 0);
+      GameTextures::Forget();
+      Play("error");
+      return;
+    }
+    m_panel.setting = SET_DISC_TEX_INSTALL;
+    m_panel.options = {"Cancel"};
+    m_panel.selected = 0;
+    UpdateDiscTextures();
+    Play("confirm");
+    return;
+  case SET_DISC_TEX_INSTALL:
+    if (choice == "Cancel")
+    {
+      GameTextures::Cancel();
+      LogLine("textures: the install cancelled by the player");
+      m_panel.options.clear();  // ("Cancelling..." until it stops)
+      Play("back");
+    }
+    else
+    {
+      OpenDiscExtras(game, "disc:textures");
+      Play("back");
+    }
+    return;
+  case SET_DISC_TEX_REMOVE:
+    if (choice == "Remove" && game >= 0)
+    {
+      std::string why;
+      const bool removed = GameTextures::Remove(m_games[game].rom.system, m_disc_packs.installed, &why);
+      if (!removed)
+        LogLine("textures: not removed: " + why);
+      ShowToast(removed ? "Texture pack removed" : "The texture pack couldn't be removed", 0);
+      OpenDiscExtras(game);
+      Play(removed ? "confirm" : "error");
+    }
+    else
+    {
+      OpenDiscExtras(game, "disc:tex_remove");
+      Play("back");
+    }
+    return;
+  default:
+    m_panel.open = false;
+    Play("back");
+  }
+}
+
+bool Menu::Impl::DiscPanelBack()
+{
+  const int game = GameIndexOf(m_disc_path);
+  switch (m_panel.setting)
+  {
+  case SET_DISC_TEX_INSTALL:
+    if (GameTextures::Status().busy)
+      return true;  // (it goes on: Cancel stops it)
+    GameTextures::Forget();
+    [[fallthrough]];
+  case SET_DISC_TEX_CONFIRM:
+  case SET_DISC_TEX_REMOVE:
+    OpenDiscExtras(game);
+    Play("back");
+    return true;
+  case SET_DISC_EXTRAS:
+  {
+    if (m_disc_section != DISC_SECTION_LIST)
+    {
+      // One of its parts: back to the list of them, on that one.
+      const int section = m_disc_section;
+      m_disc_section = DISC_SECTION_LIST;
+      OpenDiscExtras(game, "disc:sec:" + std::to_string(section));
+      Play("back");
+      return true;
+    }
+    if (m_extras_from_game)
+    {
+      // (Opened after the game closed for it: the list as it was - the game selected may be another one.)
+      m_extras_from_game = false;
+      m_panel.open = false;
+      Play("back");
+      return true;
+    }
+    OpenGameOptions();  // (the game is still the one selected)
+    const auto at = std::find(m_panel.options.begin(), m_panel.options.end(), "Updates, DLC and Mods");
+    m_panel.selected = at == m_panel.options.end() ? 0 : static_cast<int>(at - m_panel.options.begin());
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+// ---- (01.99, the owner: "Fondo de pantalla", a background per console) Menu backgrounds: src/MenuBackgrounds.h ----
+
+// A console's Roms/<console>/fondos folders: beside its games (its folders in Game Folders, its Places) and on each USB
+// drive, each once.
+std::vector<std::string> Menu::Impl::BackgroundFolders(const std::string& console) const
+{
+  std::vector<std::string> folders;
+  const auto add = [&folders](const std::string& folder) {
+    if (std::find(folders.begin(), folders.end(), folder) == folders.end())
+      folders.push_back(folder);
+  };
+  if (const System* system = SystemByKey(console))
+  {
+    for (const std::string& folder : Library::ConsoleFolders(*system, GamesFolder(system->id), m_places))
+      add(folder + "/fondos");
+  }
+  for (const std::string& drive : Library::UsbDrives())
+    add(drive + "/Roms/" + console + "/fondos");
+  return folders;
+}
+
+// A console's pictures, the imported ones first; every console's (named with their console's tab) for "all".
+std::vector<MenuBackgrounds::Picture> Menu::Impl::BackgroundPictures(const std::string& console) const
+{
+  if (console != MenuBackgrounds::ALL && console != MenuBackgrounds::FAVORITES && console != MenuBackgrounds::HOME)
+    return MenuBackgrounds::List(MenuBackgrounds::InstalledDir(console), BackgroundFolders(console));
+  // ((02.04) Choose a Picture's for every console (the Favorites tab's) first: <DATA_DIR>/fondos/all (favorites).)
+  std::vector<MenuBackgrounds::Picture> all = MenuBackgrounds::List(MenuBackgrounds::InstalledDir(console), {});
+  for (const System& system : Systems())
+  {
+    for (MenuBackgrounds::Picture& picture :
+         MenuBackgrounds::List(MenuBackgrounds::InstalledDir(system.key), BackgroundFolders(system.key)))
+    {
+      if (picture.name == MenuBackgrounds::PICKED_NAME)
+        picture.name = Tr(picture.name);  // ((02.04) its words, then its console's)
+      picture.name += std::string(" (") + system.tab + ")";
+      all.push_back(std::move(picture));
+    }
+  }
+  return all;
+}
+
+std::string Menu::Impl::BackgroundChoice(const std::string& console) const
+{
+  const auto it = m_prefs.backgrounds.find(console);
+  return it == m_prefs.backgrounds.end() ? std::string() : it->second;
+}
+
+std::string Menu::Impl::BackgroundName(const std::string& console) const
+{
+  const std::string file = BackgroundChoice(console);
+  if (const char* builtin = MenuBackgrounds::BuiltinName(file))
+    return builtin;  // ((02.02) EmuSuNi's: its name)
+  if (MenuBackgrounds::IsPicked(file))
+    return MenuBackgrounds::PICKED_NAME;  // ((02.04) Choose a Picture's)
+  if (!file.empty())
+    return std::filesystem::path(file).stem().string();
+  if (console != MenuBackgrounds::ALL && !BackgroundChoice(MenuBackgrounds::ALL).empty())
+    return "As Every Console";
+  return "Default";
+}
+
+std::string Menu::Impl::BackgroundsDetail() const
+{
+  if (!BackgroundChoice(MenuBackgrounds::ALL).empty())
+    return BackgroundName(MenuBackgrounds::ALL);
+  return m_prefs.backgrounds.empty() ? "Default" : "Per Console";
+}
+
+// Settings -> Menu Backgrounds: Every Console, then each console, with its choice (Cross: its list).
+void Menu::Impl::OpenBackgroundConsoles(const std::string& select_key)
+{
+  m_bg_from_game = false;
+  m_bg_console.clear();
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BACKGROUNDS;
+  m_panel.title = "Menu Backgrounds";
+  std::vector<SettingRow> rows;
+  // ((02.09, the owner: «fondo de pantalla personalizada a inicio y favoritos») Home's own and Favorites' on top - so
+  // they are found -, then Every Console's.)
+  SettingRow home{"Home", BackgroundName(MenuBackgrounds::HOME), std::string("bg:console:") + MenuBackgrounds::HOME};
+  home.help = "The background of Home (the Showcase and Collection styles' first tab); without one of its own, Every "
+              "Console's.";
+  rows.push_back(home);
+  // ((02.04, Gabriel via the owner) The Favorites tab's own; none: Every Console's, as before.)
+  SettingRow favorites{"Favorites", BackgroundName(MenuBackgrounds::FAVORITES),
+                       std::string("bg:console:") + MenuBackgrounds::FAVORITES};
+  favorites.help = "The background of the Favorites tab, in every style of the menu; without one of its own, Every "
+                   "Console's.";
+  rows.push_back(favorites);
+  SettingRow every{"Every Console", BackgroundName(MenuBackgrounds::ALL), "bg:console:all"};
+  every.help = "The background of the lists that aren't a console's, and of every console without one of its own.";
+  rows.push_back(every);
+  rows.push_back({"Consoles", "", "", true});
+  for (const System& system : Systems())
+  {
+    SettingRow row{system.name, BackgroundName(system.key), std::string("bg:console:") + system.key};
+    row.help = "Its background: behind its games in the XMB and the Library.";
+    rows.push_back(row);
+  }
+  m_panel.rows = std::move(rows);
+  m_panel.selected = 0;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+  Play("menu");
+}
+
+// A console's (or every console's) backgrounds: Default, its pictures (Cross: shown at once behind the list - its
+// preview), Import Background and Remove Background (a console's).
+void Menu::Impl::OpenBackgroundList(const std::string& console, const std::string& select_key)
+{
+  const bool all = console == MenuBackgrounds::ALL;
+  const bool favorites = console == MenuBackgrounds::FAVORITES;  // ((02.04) every console's pictures, as All's)
+  const bool home = console == MenuBackgrounds::HOME;            // ((02.09) Home's: the same)
+  const System* system = all || favorites || home ? nullptr : SystemByKey(console);
+  if (!all && !favorites && !home && !system)
+  {
+    m_panel = {};
+    return;
+  }
+  m_bg_console = console;
+  m_bg_from_browse = false;
+  m_bg_pictures = BackgroundPictures(console);
+  // ((02.02) Then EmuSuNi's own, in the PKG: MenuBackgrounds.h Builtins.)
+  const size_t own = m_bg_pictures.size();
+  for (MenuBackgrounds::Picture& picture : MenuBackgrounds::Builtins())
+    m_bg_pictures.push_back(std::move(picture));
+  const std::string chosen = BackgroundChoice(console);
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_LIST;
+  m_panel.title = "Menu Background";
+  std::vector<SettingRow> rows;
+  rows.push_back({all         ? std::string("Every Console") :
+                  favorites   ? std::string("Favorites") :
+                  home        ? std::string("Home") :
+                                std::string(system->name),
+                  "", "", true});
+  SettingRow standard{"Default", chosen.empty() ? "In Use" : "", "bg:default"};
+  standard.help = all ? "The theme's background (Settings -> Themes)." :
+                        "The background of Every Console, else the theme's (Settings -> Themes).";
+  rows.push_back(standard);
+  const std::string put = all       ? std::string("Every console's backgrounds: one chosen here shows for all of them.") :
+                          favorites ? std::string("Every console's backgrounds: one chosen here shows behind Favorites.") :
+                          home      ? std::string("Every console's backgrounds: one chosen here shows behind Home.") :
+                                      "Put JPG or PNG pictures in Roms/" + console +
+                                          "/fondos on a USB drive (a .txt of the same name animates one).";
+  bool imported = false;
+  size_t selected = 1;
+  const auto none_yet = [&] {
+    // (Where to put the player's own: before EmuSuNi's, when there are none.)
+    SettingRow none{m_bg_pictures.empty() ? "No Backgrounds Yet" : "None of Yours Yet", "", "bg:none"};
+    none.help = put;
+    rows.push_back(none);
+  };
+  for (size_t i = 0; i < m_bg_pictures.size(); i++)
+  {
+    const MenuBackgrounds::Picture& picture = m_bg_pictures[i];
+    if (i == own && own == 0)
+      none_yet();
+    SettingRow row{picture.name,
+                   picture.path == chosen ? "In Use" :
+                   picture.builtin        ? "EmuSuNi" :
+                   picture.installed      ? "Installed" :
+                                            "USB Drive",
+                   "bg:pick:" + std::to_string(i)};
+    if (picture.builtin)
+    {
+      row.help = "One of EmuSuNi's own backgrounds. Background Effect (Appearance) puts something moving over it.";
+    }
+    else
+    {
+      const std::string animated = MenuBackgrounds::EffectName(MenuBackgrounds::ReadLook(picture.path).effect);
+      row.help = picture.path + (animated.empty() ? std::string() : "\nAnimated: " + animated);
+    }
+    if (picture.path == chosen)
+      selected = rows.size();
+    imported = imported || picture.installed;
+    rows.push_back(row);
+  }
+  if (m_bg_pictures.empty())
+    none_yet();
+  // ((02.04, Gabriel via the owner: "elegir el fondo desde cualquier carpeta del USB") any picture of any folder, copied
+  // into this PS4 as the list's own and put in use - for every console too.)
+  SettingRow browse{"Choose a Picture...", "", "bg:browse"};
+  browse.help = "Any JPG or PNG picture, from any folder of a USB drive or of the PS4: it is copied into EmuSuNi and "
+                "shown at once. Another one chosen later takes its place.";
+  rows.push_back(browse);
+  if (system)
+  {
+    SettingRow import{"Import Background", "", "bg:import"};
+    import.help = "Copies a background from a USB drive into this PS4: it shows without the drive.\n" + put;
+    rows.push_back(import);
+    if (imported)
+    {
+      SettingRow remove{"Remove Background", "", "bg:remove"};
+      remove.help = "Deletes a background imported into this PS4 (the USB drive's isn't touched).";
+      rows.push_back(remove);
+    }
+  }
+  else
+  {
+    // ((02.09) Home's, Favorites' and Every Console's own copy - Choose a Picture's, in fondos/<its key>: Remove too.)
+    const std::string dir = MenuBackgrounds::InstalledDir(console) + "/";
+    bool own_copy = false;
+    for (size_t i = 0; i < own; i++)
+      own_copy = own_copy || m_bg_pictures[i].path.compare(0, dir.size(), dir) == 0;
+    if (own_copy)
+    {
+      SettingRow remove{"Remove Background", "", "bg:remove"};
+      remove.help = "Deletes a background imported into this PS4 (the USB drive's isn't touched).";
+      rows.push_back(remove);
+    }
+  }
+  m_panel.rows = std::move(rows);
+  m_panel.selected = static_cast<int>(selected);
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+  Play("menu");
+}
+
+// Import Background: the USB drive's pictures of the console not imported yet (Cross: Import?).
+void Menu::Impl::OpenBackgroundImport(const std::string& select_key)
+{
+  m_bg_from_browse = false;
+  m_bg_pictures = BackgroundPictures(m_bg_console);
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_IMPORT;
+  m_panel.title = "Import Background";
+  std::vector<SettingRow> rows;
+  rows.push_back({"USB Drive", "", "", true});
+  for (size_t i = 0; i < m_bg_pictures.size(); i++)
+  {
+    const MenuBackgrounds::Picture& picture = m_bg_pictures[i];
+    if (picture.installed)
+      continue;
+    std::error_code error;
+    const uint64_t size = std::filesystem::file_size(picture.path, error);
+    SettingRow row{picture.name, error ? std::string() : MenuBackgrounds::SizeText(size),
+                   "bg:imp:" + std::to_string(i)};
+    row.help = picture.path + "\nCross: copy it into this PS4.";
+    rows.push_back(row);
+  }
+  if (rows.size() == 1)
+  {
+    SettingRow none{"None on a USB Drive", "", "bg:none"};
+    none.help = "Put JPG or PNG pictures in Roms/" + m_bg_console +
+                "/fondos on a USB drive (a .txt of the same name animates one).";
+    rows.push_back(none);
+  }
+  m_panel.rows = std::move(rows);
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+  Play("menu");
+}
+
+// One to import: its size and the free space; Import / Cancel (Back only without the room).
+void Menu::Impl::OpenBackgroundImportConfirm(size_t index)
+{
+  if (index >= m_bg_pictures.size())
+    return;
+  m_bg_chosen = index;
+  const MenuBackgrounds::Picture& picture = m_bg_pictures[index];
+  const std::string dir = MenuBackgrounds::InstalledDir(m_bg_console);
+  MakeDirs(dir);
+  std::error_code error;
+  const uint64_t size = std::filesystem::file_size(picture.path, error);
+  const int64_t free = GameExtras::FreeBytes(dir);
+  const bool room = free < 0 || static_cast<uint64_t>(free) > size + (16ull << 20);
+  if (!room)  // (Issue 112) in the log too
+    LogF("menu: background %s: not enough free space in %s (%s free, %s needed)", picture.path.c_str(), dir.c_str(),
+         GameExtras::SizeText(static_cast<uint64_t>(free)).c_str(), GameExtras::SizeText(size + (16ull << 20)).c_str());
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_IMPORT_CONFIRM;
+  m_panel.title = "Import Background";
+  m_panel.options = room ? std::vector<std::string>{"Import", "Cancel"} : std::vector<std::string>{"Back"};
+  const auto add = [this](const std::string& translated) {
+    std::istringstream lines(WrapText(m_font, 28, translated, 550.0f));
+    for (std::string line; std::getline(lines, line);)
+      m_panel.lines.push_back(line);
+  };
+  m_panel.lines = {"", picture.name, ""};
+  add(Tr("From: " + picture.path));
+  add(Tr("Size: " + MenuBackgrounds::SizeText(size)));
+  add(Tr("Free space: " + (free < 0 ? Tr("not known") : GameExtras::SizeText(static_cast<uint64_t>(free)))));
+  m_panel.lines.push_back("");
+  add(Tr(room ? "Copies a background from a USB drive into this PS4: it shows without the drive." :
+                "Not enough free space: free some first (the PS4's storage, or the USB drive with Keep My Data on "
+                "the USB Drive)."));
+  Play("menu");
+}
+
+// Remove Background: the pictures imported into this PS4 (Cross: Remove?).
+void Menu::Impl::OpenBackgroundRemove(const std::string& select_key)
+{
+  m_bg_pictures = BackgroundPictures(m_bg_console);
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_REMOVE;
+  m_panel.title = "Remove Background";
+  std::vector<SettingRow> rows;
+  rows.push_back({"Installed", "", "", true});
+  // ((02.09) Home's, Favorites' and Every Console's list: only its own copy - the consoles' are theirs to remove.)
+  const std::string own_dir = MenuBackgrounds::InstalledDir(m_bg_console) + "/";
+  const bool only_own = !SystemByKey(m_bg_console);
+  for (size_t i = 0; i < m_bg_pictures.size(); i++)
+  {
+    const MenuBackgrounds::Picture& picture = m_bg_pictures[i];
+    if (!picture.installed || (only_own && picture.path.compare(0, own_dir.size(), own_dir) != 0))
+      continue;
+    std::error_code error;
+    const uint64_t size = std::filesystem::file_size(picture.path, error);
+    SettingRow row{picture.name, error ? std::string() : MenuBackgrounds::SizeText(size),
+                   "bg:rem:" + std::to_string(i)};
+    row.help = picture.path + "\nCross: delete it from this PS4.";
+    rows.push_back(row);
+  }
+  if (rows.size() == 1)
+  {
+    OpenBackgroundList(m_bg_console, "bg:import");  // (none left)
+    return;
+  }
+  m_panel.rows = std::move(rows);
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+  Play("menu");
+}
+
+// "Remove?" for an imported one.
+void Menu::Impl::AskBackgroundRemove(size_t index)
+{
+  if (index >= m_bg_pictures.size())
+    return;
+  m_bg_chosen = index;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_REMOVE_CONFIRM;
+  m_panel.title = "Remove Background";
+  m_panel.options = {"Cancel", "Remove"};
+  m_panel.lines = {"", m_bg_pictures[index].name, ""};
+  std::istringstream lines(
+      WrapText(m_font, 28, Tr("The copy in this PS4 is deleted. The USB drive's isn't touched."), 550.0f));
+  for (std::string line; std::getline(lines, line);)
+    m_panel.lines.push_back(line);
+  Play("menu");
+}
+
+// ((02.04, Gabriel via the owner: "elegir el fondo desde cualquier carpeta del USB... o si la tienes en una carpeta
+// interna de la PS4. Debería ser igual a colocar una carátula personal") Choose a Picture: the places (the USB drives,
+// EmuSuNi's storage - Cover From a File's - and the PS4's /data, where FTP puts files: Game Folder's), "..", a folder's
+// folders and JPG / PNG pictures by name (5000 at most) - a browser of its own -; Cross on a picture: its size and the
+// free space (Import Background's panels), then copied into EmuSuNi as the list's own (MenuBackgrounds::PICKED) and
+// put in use.
+void Menu::Impl::OpenBackgroundBrowse(const std::string& dir, const std::string& select_key)
+{
+  m_bg_browse_dir = dir;
+  m_bg_browse_file.clear();
+  m_bg_from_browse = false;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_BG_BROWSE;
+  m_panel.title = "Choose a Picture...";
+  std::vector<SettingRow> rows;
+  const System* system = SystemByKey(m_bg_console);
+  rows.push_back({system                                     ? std::string(system->name) :
+                  m_bg_console == MenuBackgrounds::FAVORITES ? std::string("Favorites") :
+                  m_bg_console == MenuBackgrounds::HOME      ? std::string("Home") :  // (02.09)
+                                                               std::string("Every Console"),
+                  "", "", true});
+  std::vector<std::string> places = Library::UsbDrives();
+  places.push_back(m_data_dir);
+  const std::string inside = "/data";  // (the PS4's own, as FTP shows it; read only here)
+  std::error_code inside_error;
+  if (m_data_dir != inside && std::filesystem::is_directory(inside, inside_error))
+    places.push_back(inside);
+  rows.push_back({dir.empty() ? std::string("Places") : dir, "", "", true});
+  if (dir.empty())
+  {
+    for (const std::string& place : places)
+      rows.push_back({place,
+                      place == m_data_dir ? "EmuSuNi's Storage" :
+                      place == inside     ? "Internal Storage" :
+                                            "USB Drive",
+                      "bgdir:" + place});
+  }
+  else
+  {
+    // ("..": the folder above; from a place's top the places again.)
+    const std::string parent = dir.substr(0, dir.rfind('/'));
+    const bool top = parent.empty() || std::find(places.begin(), places.end(), dir) != places.end();
+    rows.push_back({"..", top ? "Places" : parent, top ? "bgdir:" : "bgdir:" + parent});
+    const MenuBackgrounds::Folder folder = MenuBackgrounds::ReadFolder(dir);
+    if (!folder.error.empty())
+      rows.push_back({"(this folder can't be opened: " + folder.error + ")", "", "", true});
+    else if (folder.folders.empty() && folder.pictures.empty())
+      rows.push_back({"No pictures or folders here", "", "", true});
+    for (const std::string& name : folder.folders)
+      rows.push_back({name + "/", "", "bgdir:" + (dir == "/" ? "/" + name : dir + "/" + name)});
+    for (const auto& [name, bytes] : folder.pictures)
+    {
+      SettingRow row{name, MenuBackgrounds::SizeText(bytes), "bgfile:" + (dir == "/" ? "/" + name : dir + "/" + name)};
+      row.help = "Cross: this picture as the background. A copy is made in this PS4; your file stays as it is.";
+      rows.push_back(row);
+    }
+    if (folder.cut)
+      rows.push_back({"Only the first 5000 are shown", "", "", true});
+  }
+  m_panel.rows = std::move(rows);
+  // On the row asked for (the folder or picture come from), else the folder's first one after "..", else the first.
+  int at = -1, first = -1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    const SettingRow& row = m_panel.rows[i];
+    if (!select_key.empty() && row.key == select_key)
+      at = static_cast<int>(i);
+    if (first < 0 && !row.header && row.label != ".." && !row.key.empty())
+      first = static_cast<int>(i);
+  }
+  m_panel.selected = at >= 0 ? at : first >= 0 ? first : 0;
+  MoveSettingRow(0);
+}
+
+// ((02.04) Import's panels left - Cancel, Circle, Back -: Import Background's list on the picture; Choose Picture from
+// USB's: its folder on the picture, or the backgrounds' list on the one in use once it is.)
+void Menu::Impl::LeaveBackgroundImport(const std::string& select_key)
+{
+  if (!m_bg_from_browse)
+  {
+    OpenBackgroundImport(select_key);
+    return;
+  }
+  if (m_bg_browse_file.empty())
+  {
+    OpenBackgroundList(m_bg_console);
+    return;
+  }
+  const std::string file = m_bg_browse_file;
+  OpenBackgroundBrowse(m_bg_browse_dir, "bgfile:" + file);
+}
+
+// The list's console's background (""): kept in xmb.ini at once; shown behind the list from the next frame.
+void Menu::Impl::ChooseBackground(const std::string& file)
+{
+  if (file.empty())
+    m_prefs.backgrounds.erase(m_bg_console);
+  else
+    m_prefs.backgrounds[m_bg_console] = file;
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  LogF("backgrounds: %s: %s", m_bg_console.c_str(), file.empty() ? "Default" : file.c_str());
+  for (SettingRow& row : m_panel.rows)
+  {
+    if (row.key == "bg:default")
+      row.value = file.empty() ? "In Use" : "";
+    else if (row.key.rfind("bg:pick:", 0) == 0)
+    {
+      const size_t i = static_cast<size_t>(std::atoi(row.key.c_str() + 8));
+      if (i < m_bg_pictures.size())
+        row.value = m_bg_pictures[i].path == file ? "In Use" :
+                    m_bg_pictures[i].builtin      ? "EmuSuNi" :
+                    m_bg_pictures[i].installed    ? "Installed" :
+                                                    "USB Drive";
+    }
+  }
+}
+
+// Cross on a row of the lists.
+void Menu::Impl::BackgroundsRow(const SettingRow& row, int direction)
+{
+  if (direction <= 0)
+    return;
+  const auto index = [&row](size_t at) { return static_cast<size_t>(std::atoi(row.key.c_str() + at)); };
+  if (row.key.rfind("bg:console:", 0) == 0)
+  {
+    OpenBackgroundList(row.key.substr(11));
+  }
+  else if (row.key == "bg:default")
+  {
+    ChooseBackground({});
+    Play("confirm");
+  }
+  else if (row.key.rfind("bg:pick:", 0) == 0 && index(8) < m_bg_pictures.size())
+  {
+    ChooseBackground(m_bg_pictures[index(8)].path);
+    Play("confirm");
+  }
+  else if (row.key == "bg:import")
+  {
+    OpenBackgroundImport();
+  }
+  else if (row.key == "bg:remove")
+  {
+    OpenBackgroundRemove();
+  }
+  else if (row.key.rfind("bg:imp:", 0) == 0)
+  {
+    OpenBackgroundImportConfirm(index(7));
+  }
+  else if (row.key.rfind("bg:rem:", 0) == 0)
+  {
+    AskBackgroundRemove(index(7));
+  }
+  else if (row.key == "bg:none")
+  {
+    ShowToast(row.help, 0, 5.0f);
+  }
+  else if (row.key == "bg:browse")
+  {
+    // ((02.04) Choose a Picture: the folder of the last time, if it is there now - else the places.)
+    std::error_code error;
+    const bool there = !m_bg_browse_dir.empty() && std::filesystem::is_directory(m_bg_browse_dir, error);
+    OpenBackgroundBrowse(there ? m_bg_browse_dir : std::string());
+    Play("menu");
+  }
+  else if (row.key.rfind("bgdir:", 0) == 0)
+  {
+    // (Going up: on the folder it came from.)
+    const std::string dir = row.key.substr(6), from = m_bg_browse_dir;
+    OpenBackgroundBrowse(dir, from.size() > dir.size() ? "bgdir:" + from : std::string());
+    Play("menu");
+  }
+  else if (row.key.rfind("bgfile:", 0) == 0)
+  {
+    // (A picture: its size and the free space first, as Import Background's.)
+    MenuBackgrounds::Picture picture;
+    picture.path = row.key.substr(7);
+    picture.name = row.label;
+    m_bg_pictures = {picture};
+    OpenBackgroundImportConfirm(0);
+    m_panel.title = "Choose a Picture...";
+    m_bg_browse_file = picture.path;
+    m_bg_from_browse = true;
+  }
+}
+
+// Cross on Import's or Remove's options.
+void Menu::Impl::BackgroundsPanelChoice()
+{
+  if (m_panel.selected < 0 || m_panel.selected >= static_cast<int>(m_panel.options.size()))
+    return;
+  const std::string choice = m_panel.options[static_cast<size_t>(m_panel.selected)];
+  switch (m_panel.setting)
+  {
+  case SET_BG_IMPORT_CONFIRM:
+    if (choice != "Import" || m_bg_chosen >= m_bg_pictures.size())
+    {
+      LeaveBackgroundImport("bg:imp:" + std::to_string(m_bg_chosen));
+      Play("back");
+      return;
+    }
+    // ((02.04) Choose a Picture's: as the list's own, "mi-fondo.jpg" / ".png".)
+    if (!MenuBackgrounds::Import(m_bg_pictures[m_bg_chosen].path, MenuBackgrounds::InstalledDir(m_bg_console),
+                                 m_bg_from_browse ? MenuBackgrounds::PickedFile(m_bg_pictures[m_bg_chosen].path) :
+                                                    std::string()))
+    {
+      ShowToast("The background couldn't be copied: a file couldn't be read or written.", 0);
+      MenuBackgrounds::Forget();
+      Play("error");
+      return;
+    }
+    m_panel.setting = SET_BG_IMPORT_COPY;
+    m_panel.options = {"Cancel"};
+    m_panel.selected = 0;
+    UpdateBackgroundImport();
+    Play("confirm");
+    return;
+  case SET_BG_IMPORT_COPY:
+    if (choice == "Cancel")
+    {
+      MenuBackgrounds::Cancel();
+      m_panel.options.clear();  // ("Cancelling..." until it stops)
+      Play("back");
+      return;
+    }
+    if (m_bg_from_browse)
+    {
+      LeaveBackgroundImport({});  // ((02.04) the list on it in use, or its folder again)
+      Play("back");
+      return;
+    }
+    {
+      // Back: the list, on the one imported.
+      const std::string name =
+          m_bg_chosen < m_bg_pictures.size() ? m_bg_pictures[m_bg_chosen].name : std::string();
+      OpenBackgroundList(m_bg_console);
+      for (size_t i = 0; i < m_panel.rows.size(); i++)
+      {
+        if (m_panel.rows[i].label == name)
+          m_panel.selected = static_cast<int>(i);
+      }
+      Play("back");
+    }
+    return;
+  case SET_BG_REMOVE_CONFIRM:
+    if (choice == "Remove" && m_bg_chosen < m_bg_pictures.size())
+    {
+      const std::string file = m_bg_pictures[m_bg_chosen].path;
+      std::string why;
+      const bool removed = MenuBackgrounds::Remove(file, &why);
+      if (!removed)
+        LogLine("backgrounds: not removed: " + why);
+      // A console that had it: Default again.
+      bool changed = false;
+      for (auto it = m_prefs.backgrounds.begin(); it != m_prefs.backgrounds.end();)
+      {
+        if (removed && it->second == file)
+        {
+          it = m_prefs.backgrounds.erase(it);
+          changed = true;
+        }
+        else
+        {
+          ++it;
+        }
+      }
+      if (changed)
+        m_prefs.Save(UserDir() + "/xmb.ini");
+      ShowToast(removed ? "Background removed" : "The background couldn't be removed", 0);
+      OpenBackgroundRemove();
+      Play(removed ? "confirm" : "error");
+      return;
+    }
+    OpenBackgroundRemove("bg:rem:" + std::to_string(m_bg_chosen));
+    Play("back");
+    return;
+  default:
+    m_panel.open = false;
+    Play("back");
+  }
+}
+
+bool Menu::Impl::BackgroundsPanelBack()
+{
+  switch (m_panel.setting)
+  {
+  case SET_BG_IMPORT_COPY:
+    if (MenuBackgrounds::Status().busy)
+      return true;  // (it goes on: Cancel stops it)
+    MenuBackgrounds::Forget();
+    LeaveBackgroundImport({});
+    Play("back");
+    return true;
+  case SET_BG_IMPORT_CONFIRM:
+    LeaveBackgroundImport("bg:imp:" + std::to_string(m_bg_chosen));
+    Play("back");
+    return true;
+  case SET_BG_BROWSE:
+    OpenBackgroundList(m_bg_console, "bg:browse");  // ((02.04) ".." goes up a folder; Circle back to the list)
+    Play("back");
+    return true;
+  case SET_BG_REMOVE_CONFIRM:
+    OpenBackgroundRemove("bg:rem:" + std::to_string(m_bg_chosen));
+    Play("back");
+    return true;
+  case SET_BG_IMPORT:
+  case SET_BG_REMOVE:
+    OpenBackgroundList(m_bg_console, m_panel.setting == SET_BG_IMPORT ? "bg:import" : "bg:remove");
+    Play("back");
+    return true;
+  case SET_BG_LIST:
+    if (m_bg_from_game)
+    {
+      // (From a game's Settings page: that page again, on Menu Background.)
+      m_bg_from_game = false;
+      m_bg_console.clear();
+      OpenSettingsList({}, m_bg_game, m_bg_system);
+      for (size_t i = 0; i < m_panel.rows.size(); i++)
+      {
+        if (m_panel.rows[i].key == "__background__")
+          m_panel.selected = static_cast<int>(i);
+      }
+      Play("back");
+      return true;
+    }
+    OpenBackgroundConsoles("bg:console:" + m_bg_console);
+    Play("back");
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Each frame: Import Background's panel - its copy as it goes, then its result once.
+void Menu::Impl::UpdateBackgroundImport()
+{
+  if (!m_panel.open || m_panel.setting != SET_BG_IMPORT_COPY)
+    return;
+  const MenuBackgrounds::Progress progress = MenuBackgrounds::Status();
+  if (!progress.busy && !progress.done)
+    return;  // (its result said)
+  const auto add = [this](const std::string& translated) {
+    std::istringstream lines(WrapText(m_font, 28, translated, 550.0f));
+    for (std::string line; std::getline(lines, line);)
+      m_panel.lines.push_back(line);
+  };
+  m_panel.lines = {""};
+  add(m_bg_chosen < m_bg_pictures.size() ? m_bg_pictures[m_bg_chosen].name : std::string());
+  m_panel.lines.push_back("");
+  if (progress.busy)
+  {
+    const int percent = progress.total > 0 ? static_cast<int>(progress.bytes * 100 / progress.total) : 0;
+    add(Tr(m_panel.options.empty() ? "Cancelling..." : "Importing...") + " " + std::to_string(std::min(percent, 100)) +
+        "%");
+    ProgressLines(&m_panel.lines, progress.bytes, progress.total);  // ((02.02) its bar, the bytes, the time left)
+    return;
+  }
+  MenuBackgrounds::Forget();
+  const bool browse = m_bg_from_browse && !m_bg_browse_file.empty();
+  if (progress.ok && browse)
+  {
+    // ((02.04) Choose a Picture's: in use at once - read again: the one before may have had its name -, and a
+    // choice of the one before of the other kind (mi-fondo.png, gone) on the new one.)
+    const std::string now =
+        MenuBackgrounds::InstalledDir(m_bg_console) + "/" + MenuBackgrounds::PickedFile(m_bg_browse_file);
+    const std::string folder = MenuBackgrounds::InstalledDir(m_bg_console) + "/";
+    for (auto& [console, file] : m_prefs.backgrounds)
+    {
+      if (file != now && file.compare(0, folder.size(), folder) == 0 && MenuBackgrounds::IsPicked(file))
+        file = now;
+    }
+    ChooseBackground(now);
+    m_bg_seen.clear();
+    m_bg_shown.clear();
+    m_bg_failed.clear();
+    m_bg_browse_file.clear();  // (Back: the list, on it)
+  }
+  ProgressEnd(&m_panel.lines, progress.ok ? 1 : progress.cancelled ? -2 : -1);
+  add(Tr(progress.ok && browse ? "The picture is copied into this PS4 and in use." :
+         progress.ok           ? "The background is imported: it shows in the list." :
+         progress.cancelled    ? "The import was cancelled." :
+                                 "The background couldn't be copied: a file couldn't be read or written."));
+  m_panel.options = {"Back"};
+  m_panel.selected = 0;
+  Play(progress.ok ? "confirm" : "error");
+}
+
+// Each frame: the background wanted for the list shown - its console's choice, else every console's; while a list of
+// backgrounds is open, its console's (the choice seen at once) -, read beside the menu at most 1920x1080 (the menu
+// never waits for it: the one before stays until it is read), its texture then made and the one before freed; none
+// wanted: freed at once. A file not there (a USB drive taken out): the theme's background.
+void Menu::Impl::UpdateBackground()
+{
+  std::string console;
+  if (m_panel.open && m_panel.setting >= SET_BG_LIST && m_panel.setting <= SET_BG_REMOVE_CONFIRM &&
+      !m_bg_console.empty())
+    console = m_bg_console;
+  else if (const int system = SystemOfList(m_category); system >= 0)
+    console = GetSystem(static_cast<SystemId>(system)).key;
+  else if (m_category == static_cast<int>(Category::Favorites))
+    console = MenuBackgrounds::FAVORITES;  // ((02.04) its own, else Every Console's - in every style: its tab's)
+  else if (m_category == static_cast<int>(Category::Home))
+    console = MenuBackgrounds::HOME;  // ((02.09) the Showcase and Collection styles' Home: the same)
+  std::string wanted = console.empty() ? std::string() : BackgroundChoice(console);
+  if (wanted.empty() && console != MenuBackgrounds::ALL)
+    wanted = BackgroundChoice(MenuBackgrounds::ALL);
+  if (wanted.empty() && Wheel())
+    wanted = MenuBackgrounds::BuiltinDir() + "/neon.jpg";  // ((02.12, the owner: «el fondo, de los fondos propios»)
+  // (Looked at on the drive only when it changes.)
+  const std::string seen = console + "\n" + wanted;
+  if (seen != m_bg_seen)
+  {
+    m_bg_seen = seen;
+    std::error_code error;
+    if (!wanted.empty() && !std::filesystem::is_regular_file(wanted, error))
+    {
+      LogF("backgrounds: %s isn't there: the theme's background", wanted.c_str());
+      wanted.clear();
+    }
+    m_bg_wanted = wanted;
+  }
+  // A picture read: its texture now.
+  if (m_bg_thread.joinable() && m_bg_decoded.load(std::memory_order_acquire))
+  {
+    m_bg_thread.join();
+    if (!m_bg_image.empty() && m_bg_decoding == m_bg_wanted)
+    {
+      if (m_bg_texture != ImTextureID{})
+        m_display.DestroyTexture(m_bg_texture);
+      m_bg_texture = m_display.CreateTexture(m_bg_image.pixels.data(), m_bg_image.width, m_bg_image.height);
+      m_bg_w = static_cast<float>(m_bg_image.width);
+      m_bg_h = static_cast<float>(m_bg_image.height);
+      m_bg_shown = m_bg_decoding;
+      m_bg_look = MenuBackgrounds::ReadLook(m_bg_shown);
+      const char* animated = MenuBackgrounds::EffectName(m_bg_look.effect);
+      LogF("backgrounds: %s shown (%ux%u%s%s)", m_bg_shown.c_str(), m_bg_image.width, m_bg_image.height,
+           *animated ? ", " : "", animated);
+    }
+    else if (m_bg_image.empty())
+    {
+      m_bg_failed = m_bg_decoding;
+    }
+    m_bg_image = {};
+  }
+  if (m_bg_wanted.empty())
+  {
+    if (m_bg_texture != ImTextureID{})
+    {
+      m_display.DestroyTexture(m_bg_texture);
+      m_bg_texture = ImTextureID{};
+      m_bg_shown.clear();
+    }
+    return;
+  }
+  if (m_bg_wanted == m_bg_shown || m_bg_wanted == m_bg_failed || m_bg_thread.joinable())
+    return;
+  m_bg_decoding = m_bg_wanted;
+  m_bg_decoded.store(false);
+  m_bg_thread = std::thread([this, file = m_bg_wanted] {
+    ImageRGBA image;
+    std::string why;
+    if (!LoadPicture(file, &image, 1920, 1080, &why))
+    {
+      LogF("backgrounds: %s can't be read: %s", file.c_str(), why.c_str());
+      image = {};
+    }
+    m_bg_image = std::move(image);
+    m_bg_decoded.store(true, std::memory_order_release);
+  });
+}
+
+void Menu::Impl::StopBackgroundThread()
+{
+  if (m_bg_thread.joinable())
+    m_bg_thread.join();
+  if (m_art_thread.joinable())
+    m_art_thread.join();  // ((02.13) the Wheel's picture being read)
+}
+
+// ((02.04, Gabriel via the owner: "música de fondo... tal cual RetroBat") Each frame: the song of the tab's console
+// ("general" for Home, All Games, Favorites, Settings, Online) - or Song for Every Console's in every tab, the same one
+// going on as the tabs change -, none with Menu Music off, the tab's own off (Music per Console) or Music Volume at 0%;
+// the volume, Music Volume's (100%: the song's own level). Song for Every Console's list open: the row selected plays.
+// The player (src/MenuMusic.h) is told only when the song changes; it reads it beside the menu.
+// ((02.07, Gabriel) First the tab's own song (Music per Console's list: a file - one not there now, as if none); Song
+// for Every Console's My Music Folder: its songs as a list, the same one going on as the tabs change (in order or at
+// random: Playlist Order) - an empty folder: each console's, EmuSuNi's. A console's song list open: that console's, the
+// row selected heard; the chooser of songs: the song selected. A file that can't be played: said once (and in the log).
+void Menu::Impl::UpdateMusic()
+{
+  MenuMusic::Player& music = MenuMusic::Get();
+  // ((02.09, the owner) Not over the startup logo: held while it (or its sound) plays - also back from a game, when it
+  // shows again -, then faded in; a button that skips the logo lets it go at once.)
+  const bool logo = (m_intro && m_intro_time == 0.0f) || m_time < m_music_wait;
+  music.Hold(logo);
+  // ((02.10) A song started (a tab's, a list's next, a skip's): its name a few seconds - once the logo is over.)
+  if (const uint64_t started = music.StartedSerial(); !logo && started != m_now_serial)
+  {
+    m_now_serial = started;
+    ShowNowPlaying(music.Paused() ? "Music Paused" : "Now Playing", m_now_wanted);
+    m_now_wanted = false;
+  }
+  for (const auto& [file, why] : music.TakeFailures())
+  {
+    if (m_music_said.insert(file).second)
+      ShowToast(std::string(PS4Lang::T("This song can't be played:")) + " " +
+                    std::filesystem::path(file).filename().string() + " - " + PS4Lang::T(why),
+                0, 6.0f);
+  }
+  const int percent = MusicVolume();
+  // (Music per Console's: read again only when its text changes.)
+  static std::string off_text = "-";
+  static std::set<std::string> off;
+  if (const std::string now = Settings::Get("look_music_off"); now != off_text)
+  {
+    off_text = now;
+    off = MusicOff();
+  }
+  const int system = SystemOfList(ColumnOf(m_category));
+  std::string tab = system >= 0 ? GetSystem(static_cast<SystemId>(system)).key : "general";
+  if (m_panel.open && m_panel.setting == SET_LOOK_MUSIC_PICK && !m_look_console.empty())
+    tab = m_look_console;  // ((02.07) its list open: that console's song)
+  std::string song = Settings::Get("look_music_song");
+  bool on = Settings::GetOn("look_music") && !off.count(tab);
+  std::string pick;
+  if (const auto own = m_prefs.songs.find(tab); own != m_prefs.songs.end())
+    pick = own->second;
+  const int at = m_panel.selected;
+  const std::string row =
+      m_panel.open && at >= 0 && at < static_cast<int>(m_panel.rows.size()) ? m_panel.rows[static_cast<size_t>(at)].key :
+                                                                              std::string();
+  if (m_panel.setting == SET_LOOK_MUSIC_SONG && row.rfind("song:", 0) == 0)
+  {
+    song = row.substr(5);  // (trying them: heard)
+    on = true;
+    pick.clear();
+  }
+  else if (m_panel.setting == SET_LOOK_MUSIC_PICK && !row.empty())
+  {
+    // ((02.07) A console's list: its row heard - Default (Song for Every Console's, else its own), No Music, a song.)
+    on = row != "mp:off";  // (trying them: heard, as Song for Every Console's)
+    if (row == "mp:default")
+      pick.clear();
+    else if (row.rfind("mp:song:", 0) == 0)
+      pick = row.substr(8);
+  }
+  else if (m_panel.setting == SET_LOOK_BROWSE && m_look_kind != "icon" && row.rfind("lbfile:", 0) == 0)
+  {
+    pick = row.substr(7);  // ((02.07) the chooser's songs: the one selected, from the drive)
+    on = true;
+  }
+  // ((02.12, the owner: «si el video del juego suena, la música baja») A game's video heard (the Wheel's screen, Full
+  // Description's): the music at a quarter under it - reached in 0.3 s, back the same way (SetVolume).
+  music.SetVolume(static_cast<float>(percent) / 100.0f * (GameVideos::Player::Get().Heard() ? 0.25f : 1.0f));
+  const std::string folder = MusicFolder(), order = Settings::Get("look_music_order");
+  // (The files looked at only when what decides changes: a song chosen, the folder, its files.)
+  const std::string inputs = std::string(on && percent > 0 ? "on" : "off") + "\n" + tab + "\n" + song + "\n" + pick +
+                             "\n" + folder + "\n" + order + "\n" + std::to_string(m_music_changes);
+  if (inputs == m_music_inputs)
+    return;
+  m_music_inputs = inputs;
+  std::string key;
+  std::vector<std::string> places;
+  bool list = false;
+  std::error_code error;
+  if (!on || percent <= 0)
+  {
+    // (silence)
+  }
+  else if (!pick.empty() && std::filesystem::is_regular_file(pick, error))
+  {
+    key = "file:" + pick;
+    places = {pick};
+  }
+  else if (song == "folder" && !(places = MenuMusic::SongsIn(folder)).empty())
+  {
+    key = "folder:" + folder + "\n" + order;
+    list = true;
+  }
+  else if (song == "mine")
+  {
+    // (The player's own for every console: Roms/musica's, else none.)
+    key = "all:mine";
+    for (const std::string& drive : Library::UsbDrives())
+      places.push_back(drive + "/Roms/musica");
+    places.push_back(m_data_dir + "/Roms/musica");
+  }
+  else if (!song.empty() && song != "each" && song != "folder")
+  {
+    key = "all:" + song;
+    places.push_back(std::string(App::ASSETS_DIR) + "/xmb/musica/" + song + ".ogg");
+  }
+  else
+  {
+    key = tab;  // ((02.07) My Music Folder empty: each console's, as Each Console's)
+    places = MusicPlaces(tab);
+  }
+  if (key == m_music_key)
+    return;
+  m_music_key = key;
+  music.Want(key, std::move(places), list, order == "random");
+}
+
+// Where a song for `key` is looked for, in order: the player's (a console's Roms/<console>/musica folders - beside its
+// games and on each USB drive -; Roms/musica on the drives and in EmuSuNi's storage for "general"), then EmuSuNi's
+// (xmb/musica/<key>.ogg in the package), then EmuSuNi's general one.
+std::vector<std::string> Menu::Impl::MusicPlaces(const std::string& key) const
+{
+  std::vector<std::string> places;
+  const auto add = [&places](const std::string& place) {
+    if (std::find(places.begin(), places.end(), place) == places.end())
+      places.push_back(place);
+  };
+  if (const System* system = SystemByKey(key))
+  {
+    for (const std::string& folder : Library::ConsoleFolders(*system, GamesFolder(system->id), m_places))
+      add(folder + "/musica");
+    for (const std::string& drive : Library::UsbDrives())
+      add(drive + "/Roms/" + key + "/musica");
+  }
+  else
+  {
+    for (const std::string& drive : Library::UsbDrives())
+      add(drive + "/Roms/musica");
+    add(m_data_dir + "/Roms/musica");
+  }
+  const std::string own = std::string(App::ASSETS_DIR) + "/xmb/musica/";
+  add(own + key + ".ogg");
+  add(own + "general.ogg");
+  return places;
+}
+
+// The background behind the XMB or the Library: the picture filling the screen (its middle), its effect, then a veil
+// that keeps the text and the covers readable (dark, darker at the top and bottom; light for a theme of dark text).
+bool Menu::Impl::DrawMenuBackground(ImDrawList* dl, bool library)
+{
+  if (m_bg_texture == ImTextureID{})
+    return false;
+  ImVec2 uv0, uv1;
+  MenuBackgrounds::CoverUv(m_bg_w, m_bg_h, W, H, &uv0, &uv1);
+  dl->AddImage(ImTextureRef(m_bg_texture), ImVec2(0, 0), ImVec2(W, H), uv0, uv1);
+  if (!s_reduce_motion)
+  {
+    // ((02.01) Reduce Motion: no effect; Background Effect: the picture's own, or the one chosen.)
+    MenuBackgrounds::Look look = m_bg_look;
+    const std::string effect = Settings::Get("look_bg_effect");
+    if (effect != "file" && !effect.empty())
+      look.effect = MenuBackgrounds::EffectOf(effect);
+    DrawBackgroundEffect(dl, look);
+  }
+  const uint32_t veil = CurrentTheme().text != 0xFFFFFF ? 0xFFFFFF : 0x000000;
+  dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), Rgba(veil, library ? 0.46f : 0.40f));
+  dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H * 0.30f), Rgba(veil, 0.35f), Rgba(veil, 0.35f),
+                              Rgba(veil, 0.0f), Rgba(veil, 0.0f));
+  dl->AddRectFilledMultiColor(ImVec2(0, H * 0.62f), ImVec2(W, H), Rgba(veil, 0.0f), Rgba(veil, 0.0f),
+                              Rgba(veil, 0.45f), Rgba(veil, 0.45f));
+  return true;
+}
+
 // One found chosen: what it takes, the free space; Install / Cancel (only Back without the room).
 void Menu::Impl::OpenPatchedConfirm(size_t index)
 {
@@ -8171,6 +11340,9 @@ void Menu::Impl::OpenPatchedConfirm(size_t index)
   const int64_t free = GameExtras::FreeBytes(Portable::SystemDir(GetSystem(SystemId::ARCADE).key));
   const uint64_t need = file.size + (16ull << 20);
   const bool room = free < 0 || static_cast<uint64_t>(free) >= need;  // (the one in use goes once the copy is whole)
+  if (!room)  // (Issue 112) in the log too
+    LogF("arcade: patched romset %s: not enough free space (%s free, %s needed)", file.path.c_str(),
+         GameExtras::SizeText(static_cast<uint64_t>(free)).c_str(), GameExtras::SizeText(need).c_str());
   m_panel = {};
   m_panel.open = true;
   m_panel.setting = SET_ARCADE_CONFIRM;
@@ -8218,6 +11390,79 @@ void Menu::Impl::AskPatchedRemove()
   Play("menu");
 }
 
+void Menu::Impl::ProgressLines(std::vector<std::string>* lines, uint64_t done, uint64_t total)
+{
+  lines->push_back(PROGRESS_LINE);
+  m_panel.progress_end = 0;
+  if (total == 0)
+  {
+    m_panel.progress = -1.0f;
+    m_panel.progress_since = -1.0f;  // (the clock starts with the bytes: a pack's reading doesn't count)
+    return;
+  }
+  done = std::min(done, total);
+  if (m_panel.progress_since < 0.0f || done < m_panel.progress_from)
+  {
+    m_panel.progress_since = m_time;
+    m_panel.progress_from = done;
+  }
+  m_panel.progress = static_cast<float>(static_cast<double>(done) / static_cast<double>(total));
+  std::string under = GameExtras::SizeText(done) + " / " + GameExtras::SizeText(total);
+  // The time left from how fast it has gone since its start, once that says something: 3 s and 1% of it in.
+  const float seconds = m_time - m_panel.progress_since;
+  const uint64_t moved = done - m_panel.progress_from;
+  if (seconds >= 3.0f && moved > 0 && moved >= total / 100 && done < total)
+  {
+    const double left = static_cast<double>(total - done) * static_cast<double>(seconds) / static_cast<double>(moved);
+    const int minutes = std::max(1, static_cast<int>(left / 60.0 + 0.5));
+    const std::string left_text = left < 60.0 ? std::string(PS4Lang::T("Less than a minute left")) :
+                                                PS4Lang::T("About " + std::to_string(minutes) + " min left");
+    under += "  -  " + left_text;
+  }
+  lines->push_back(under);
+}
+
+void Menu::Impl::ProgressEnd(std::vector<std::string>* lines, int end)
+{
+  lines->push_back(PROGRESS_LINE);
+  m_panel.progress_end = end;
+  m_panel.progress = 1.0f;
+  m_panel.progress_since = -1.0f;
+}
+
+// The bar: its track, filled as far as it is (the theme's colour) with a light running along the filled part - all of
+// it while how far isn't known yet -; at its end full, green or red, its word on it.
+void Menu::Impl::DrawProgressBar(ImDrawList* dl, ImVec2 p0, float width)
+{
+  const Theme& theme = CurrentTheme();
+  const float alpha = m_panel.slide, h = 28.0f, r = h * 0.5f;
+  const ImVec2 p1(p0.x + width, p0.y + h);
+  dl->AddRectFilled(p0, p1, Rgba(theme.text, 0.14f * alpha), r);
+  const int end = m_panel.progress_end;
+  if (end != 0)
+  {
+    dl->AddRectFilled(p0, p1, Rgba(end > 0 ? 0x2E9E5B : 0xC9433E, alpha), r);
+    const std::string word = end > 0 ? "Done" : end == -2 ? "Cancelled" : "Failed";
+    const float tw = TextWidth(m_bold, 24, word);
+    Text(dl, m_bold, 24, ImVec2(p0.x + (width - tw) * 0.5f, p0.y + 1), Rgba(0xFFFFFF, alpha), word);
+    return;
+  }
+  const bool known = m_panel.progress >= 0.0f;
+  const float fill = known ? width * std::clamp(m_panel.progress, 0.0f, 1.0f) : width;
+  if (known && fill >= 1.0f)
+    dl->AddRectFilled(p0, ImVec2(p0.x + std::max(fill, h), p1.y), Rgba(theme.wave, alpha), r);
+  const float light = 180.0f, run = std::fmod(m_time, 1.6f) / 1.6f;
+  const float l0 = p0.x - light + (fill + light) * run, mid = l0 + light * 0.5f;
+  if (fill >= 1.0f)
+  {
+    const ImU32 none = Rgba(0xFFFFFF, 0.0f), lit = Rgba(0xFFFFFF, 0.40f * alpha);
+    dl->PushClipRect(ImVec2(p0.x, p0.y), ImVec2(p0.x + std::max(fill, h), p1.y), true);
+    dl->AddRectFilledMultiColor(ImVec2(l0, p0.y), ImVec2(mid, p1.y), none, lit, lit, none);
+    dl->AddRectFilledMultiColor(ImVec2(mid, p0.y), ImVec2(l0 + light, p1.y), lit, none, none, lit);
+    dl->PopClipRect();
+  }
+}
+
 // Each frame: the copy's panel - its progress, then its result once.
 void Menu::Impl::UpdatePatchedCopy()
 {
@@ -8238,13 +11483,13 @@ void Menu::Impl::UpdatePatchedCopy()
   {
     const int percent = progress.total > 0 ? static_cast<int>(progress.bytes * 100 / progress.total) : 0;
     add(Tr(m_panel.options.empty() ? "Cancelling..." : "Copying...") + " " + std::to_string(percent) + "%");
-    if (progress.total > 0)
-      add(GameExtras::SizeText(progress.bytes) + " / " + GameExtras::SizeText(progress.total));
+    ProgressLines(&m_panel.lines, progress.bytes, progress.total);  // ((02.02) its bar, the bytes, the time left)
     m_panel.lines.push_back("");
     add(Tr("Don't close EmuSuNi or turn off the PS4 until it ends."));
     return;
   }
   GameExtras::ForgetCopy();  // (said once: its thread joined)
+  ProgressEnd(&m_panel.lines, progress.ok ? 1 : progress.cancelled ? -2 : -1);
   if (progress.ok)
   {
     add(Tr("The patched romset is installed."));
@@ -8397,8 +11642,19 @@ void Menu::Impl::ApplySettingOption(int setting, int option)
     m_first_language = false;
     break;
   case SET_STYLE:
-    m_prefs.style = option == 0 ? "library" : "xmb";
+    SetStyle(StyleOf(option));  // ((02.01) kept: the preview's style is the chosen one)
+    m_style_saved.clear();
     break;
+  case SET_LOOK_RESET:
+    if (option == 1)
+      ResetLook();
+    return;
+  case SET_LOOK_IMPORT:
+    ImportLookFile(option);
+    return;
+  case SET_LOOK_IMAGE_IMPORT:  // (02.10)
+    ImportImagePack(option);
+    return;
   case SET_MENU_SIZE:
     // (00.85: a global value of settings.ini, as Covers Saved On; the next frame draws it - Draw reads it.)
     if (const Settings::Setting* size = Settings::Find("menu_size"))
@@ -8410,9 +11666,23 @@ void Menu::Impl::ApplySettingOption(int setting, int option)
   case SET_CONSOLE_ICONS:
   case SET_ICON_SIZE:
   case SET_HELP_BOXES:
+  case SET_LOOK_SHAPE:  // ((02.01) Appearance's)
+  case SET_LOOK_FOCUS:
+  case SET_LOOK_SPEED:
+  case SET_LOOK_TRANSITION:
+  case SET_LOOK_ACCENT:
+  case SET_LOOK_FONT:
+  case SET_LOOK_SOUNDS:
+  case SET_LOOK_BG_EFFECT:
+  case SET_LOOK_MUSIC_VOLUME:  // (02.04)
+  case SET_LOOK_MUSIC_ORDER:   // (02.07)
+  case SET_LOOK_INTRO_STYLE:   // (02.10)
+  case SET_LOOK_WHEEL:         // (02.12) Wheel Layout
+  case SET_LOOK_IMAGE:         // (02.10) Game Pictures
   {
     // ((01.26) The same: Draw reads them each frame.)
-    const char* key = setting == SET_CONSOLE_ICONS ? "console_icons" :
+    const char* key = LookKey(setting)                ? LookKey(setting) :
+                      setting == SET_CONSOLE_ICONS ? "console_icons" :
                       setting == SET_ICON_SIZE     ? "icon_size" :
                                                      "help_boxes";
     if (const Settings::Setting* s = Settings::Find(key))
@@ -8420,6 +11690,9 @@ void Menu::Impl::ApplySettingOption(int setting, int option)
       if (option >= 0 && option < static_cast<int>(s->choices.size()))
         Settings::Set(key, s->choices[static_cast<size_t>(option)].value);
     }
+    // ((02.10) Logo Entrance's None is Startup Animation off (look_intro, as before it), the others on.)
+    if (setting == SET_LOOK_INTRO_STYLE)
+      Settings::Set("look_intro", Settings::Get("look_intro_style") == "none" ? "off" : "on");
     break;
   }
   case SET_COVERS:
@@ -8429,6 +11702,8 @@ void Menu::Impl::ApplySettingOption(int setting, int option)
     const std::string folder = CoversSaveDir(true);  // made now on the drive
     Log("covers: new ones go to " + folder);
     IndexCovers();  // the place saved in wins over the other one now
+    ForgetShown();  // ((02.10) Game Pictures' too: looked for again; the automatic download goes to the new place)
+    m_shown_asked.clear();
     ShowToast(option == 1 && folder == UserDir() + "/covers" ? std::string("No USB drive: covers stay internal") :
                                                                 "Covers: " + folder,
               0);
@@ -8444,7 +11719,8 @@ void Menu::Impl::ApplySettingOption(int setting, int option)
       {
         if (key == "consoles_shown" || key == "consoles_off" || key == "covers_on" || key == "menu_size" ||
             key == "stats_notice" || key == "tabs_shown" || key == "console_icons" || key == "icon_size" ||
-            key == "help_boxes" || key == "folder_view")  // ((01.26) the menu's look too; (01.47) its folders)
+            key == "help_boxes" || key == "folder_view" || key == "jacksparrow_tab" ||  // ((01.26) the menu's look too; (01.47) its folders)
+            key == "covers_snaps" || key.rfind("look_", 0) == 0)  // ((02.01) Reset Appearance resets them)
           menu.emplace_back(key, value);
       }
       Settings::ResetAll();
@@ -8475,6 +11751,11 @@ void Menu::Impl::HandleInput(uint32_t pressed)
     OnlineAskInput(pressed);  // (00.86: a player asking to join our room)
     return;
   }
+  if (m_friend_invite_open)
+  {
+    FriendInviteInput(pressed);  // ((01.92) a friend's invitation)
+    return;
+  }
   if (m_panel.open && OnlinePanelInput(pressed))
     return;  // (00.23: online play's panels)
   if (m_panel.open)
@@ -8489,6 +11770,11 @@ void Menu::Impl::HandleInput(uint32_t pressed)
     {
       if (m_first_language && m_panel.setting == SET_LANGUAGE)
         ApplySettingOption(SET_LANGUAGE, m_panel.selected);
+      if (m_panel.setting == SET_STYLE && !m_style_saved.empty())
+      {
+        SetStyle(m_style_saved);  // ((02.01) Frontend Look's preview: the style in use back)
+        m_style_saved.clear();
+      }
 #ifdef EMUSUNI_3DS
       if (ThreeDsPanelBack())
         return;  // ((01.09) the 3DS's installer: back to its list; an install going on stays)
@@ -8510,6 +11796,12 @@ void Menu::Impl::HandleInput(uint32_t pressed)
 #endif
       if (ArcadePanelBack())
         return;  // ((01.22) an Arcade game's patched romset: back to its panel; a copy going on stays)
+      if (DiscPanelBack())
+        return;  // ((01.99) a PS1 or PSP game's Updates, DLC and Mods: back to its list; a copy going on stays)
+      if (BackgroundsPanelBack())
+        return;  // ((01.99) the menu backgrounds' lists: back to the one before; a copy going on stays)
+      if (LookFilesBack())
+        return;  // ((02.07) Icons per Console's and a console's song's lists, the chooser: the one before)
       if (m_panel.setting == SET_RA_HISTORY)
       {
         // (My Achievements, 00.75: back to Settings -> RetroAchievements, on its row.)
@@ -8636,6 +11928,8 @@ void Menu::Impl::HandleInput(uint32_t pressed)
       {
         m_panel.selected = next;
         Play("move");
+        if (m_panel.setting == SET_STYLE)
+          SetStyle(StyleOf(next));  // ((02.01) Frontend Look: seen at once behind the list, kept with Cross)
       }
     }
     if (!(pressed & BTN_CROSS))
@@ -8772,6 +12066,16 @@ void Menu::Impl::HandleInput(uint32_t pressed)
       ArcadePanelChoice();  // (01.22)
       return;
     }
+    if (m_panel.setting >= SET_DISC_EXTRAS && m_panel.setting <= SET_DISC_TEX_REMOVE)
+    {
+      DiscPanelChoice();  // (01.99)
+      return;
+    }
+    if (m_panel.setting >= SET_BACKGROUNDS && m_panel.setting <= SET_BG_REMOVE_CONFIRM)
+    {
+      BackgroundsPanelChoice();  // (01.99)
+      return;
+    }
     if (m_panel.setting >= 0)
     {
       ApplySettingOption(m_panel.setting, m_panel.selected);
@@ -8846,6 +12150,18 @@ void Menu::Impl::HandleInput(uint32_t pressed)
       if (choice == "Cover From a File")
       {
         OpenCoverFile(item.game);
+        return;
+      }
+      if (choice == "Full Description")
+      {
+        OpenDescription(item.game);  // (02.10)
+        return;
+      }
+      if (choice == "Updates, DLC and Mods" &&
+          (game.rom.system == SystemId::PS1 || game.rom.system == SystemId::PSP))
+      {
+        m_disc_section = DISC_SECTION_LIST;  // ((01.99) the list of its four parts)
+        OpenDiscExtras(item.game);
         return;
       }
 #ifdef EMUSUNI_3DS
@@ -8940,6 +12256,19 @@ void Menu::Impl::HandleInput(uint32_t pressed)
                          "Folder: " + std::filesystem::path(game.rom.path).parent_path().string()};
         if (game.rom.discs.size() > 1)
           m_panel.lines.insert(m_panel.lines.begin() + 6, "Discs: " + std::to_string(game.rom.discs.size()));
+        // ((01.95, the PS1 session's src/Ps1Textures.h) A PS1 game's HD Textures: the folder its pictures are in, or
+        // where they go - the USB drive's and this PS4's.)
+        if (game.rom.system == SystemId::PS1)
+        {
+          for (const std::string& line : Ps1Textures::InfoLines(game.rom))
+            m_panel.lines.push_back(line);
+        }
+        // ((01.95, the PSP session's src/PspTextures.h) A PSP game's HD Textures: where its pack goes, as the PS1's.)
+        if (game.rom.system == SystemId::PSP)
+        {
+          for (const std::string& line : PspTextures::InfoLines(game.rom))
+            m_panel.lines.push_back(line);
+        }
         // (01.05, the owner: "Revisar mis juegos") Whether its file is the standard version (No-Intro's, FinalBurn
         // Neo's): once NetplayLibrary has read it (it is read in the background, from here too).
         const std::string console_key = GetSystem(game.rom.system).key;
@@ -9052,7 +12381,30 @@ void Menu::Impl::HandleInput(uint32_t pressed)
   // (00.85) The Online tab's table: its rows and its buttons (the tabs' and the columns' stay as they are).
   if (m_category == static_cast<int>(Category::Online) && OnlineTabInput(pressed))
     return;
+  if (m_category == static_cast<int>(Category::JackSparrow) && JackSparrowUi::Running())
+  {
+    // (JackSparrow inside EmuSuNi) Its page: Up / Down, Cross, Circle, Triangle, Square, L2 / R2, Options.
+    static const std::pair<uint32_t, uint32_t> PAD[] = {
+        {BTN_UP, JackSparrowUi::PAD_UP},         {BTN_DOWN, JackSparrowUi::PAD_DOWN},
+        {BTN_CROSS, JackSparrowUi::PAD_CROSS},   {BTN_CIRCLE, JackSparrowUi::PAD_CIRCLE},
+        {BTN_TRIANGLE, JackSparrowUi::PAD_TRIANGLE}, {BTN_SQUARE, JackSparrowUi::PAD_SQUARE},
+        {BTN_L2, JackSparrowUi::PAD_L2},         {BTN_R2, JackSparrowUi::PAD_R2},
+        {BTN_OPTIONS, JackSparrowUi::PAD_OPTIONS}};
+    uint32_t pad = 0;
+    for (const auto& [button, mine] : PAD)
+      if (pressed & button)
+        pad |= mine;
+    if (JackSparrowUi::Input(pad))
+    {
+      Play("move");
+      return;
+    }
+    if (pressed & (BTN_OPTIONS | BTN_TOUCHPAD))
+      return;  // (nothing of a game's or Online's on this page)
+  }
 
+  if (ShowcaseInput(pressed))
+    return;  // ((02.01) the Showcase style's Home, a game's actions being chosen)
   auto& items = m_items[m_category];
   int& selected = m_selected[m_category];
   const int count = static_cast<int>(items.size());
@@ -9078,6 +12430,29 @@ void Menu::Impl::HandleInput(uint32_t pressed)
     // Up / Down jump ten games in the row.
     prev_page = games ? BTN_UP : 0;
     next_page = games ? BTN_DOWN : 0;
+  }
+  if (games && Wheel() && !WheelCarousel())
+  {
+    // ((02.12) The Wheel on the left turns up and down: Up / Down a game, Left / Right ten.)
+    prev_item = BTN_UP;
+    next_item = BTN_DOWN;
+    prev_page = BTN_LEFT;
+    next_page = BTN_RIGHT;
+  }
+  // ((02.12, the owner: «mantenido gira rápido y salta de letra») The Wheel: an arrow held turns it fast (the
+  // repeats, about 13 a second), and held on past a moment (1.5 s) it goes letter by letter, one every 0.3 s.
+  if (games && Wheel() && count > 0 && (pressed & (prev_item | next_item)) && !(pressed & (prev_tab | next_tab)))
+  {
+    constexpr int LETTERS_AFTER = 16;
+    const uint32_t arrow = (pressed & prev_item) ? prev_item : next_item;
+    if (Fresh(arrow))
+      m_wheel_repeats = 0;
+    else if (++m_wheel_repeats > LETTERS_AFTER)
+    {
+      if ((m_wheel_repeats - LETTERS_AFTER) % 4 == 1 && JumpLetter(arrow == prev_item ? -1 : 1))
+        m_wheel_letter_time = m_time;
+      return;
+    }
   }
   const int page = Library() ? 10 : 5;
   // The item `to` selected: a move round the list (the first to the last) jumps there at once, so the covers between
@@ -9137,7 +12512,13 @@ void Menu::Impl::HandleInput(uint32_t pressed)
   }
   else if ((pressed & BTN_SQUARE) && games)
   {
-    RefreshGames();
+    // ((02.04, Gabriel's 20 000 games) In a console's tab, that console's games alone; elsewhere every console's.)
+    const int only = m_games_known ? SystemOfList(m_category) : -1;
+    RefreshGames(only);
+    ShowToast(only >= 0 ? "Reading the games of " + std::string(GetSystem(static_cast<SystemId>(only)).name) +
+                              " again: the other consoles stay as they are" :
+                          std::string("Reading all your games again"),
+              0);
     Play("confirm");
   }
   else if ((pressed & BTN_OPTIONS) && games)
@@ -9169,7 +12550,18 @@ void Menu::Impl::HandleInput(uint32_t pressed)
   else if (pressed & BTN_TRIANGLE)
   {
     if (!items.empty() && items[selected].game >= 0)
-      OpenGameOptions();
+    {
+      if (NewStyle())
+      {
+        // ((02.01) the Showcase and Collection styles: the game's actions (More Options: these options))
+        m_show_actions = true;
+        m_show_action = 0;
+        m_show_game = items[selected].game;
+        Play("menu");
+      }
+      else
+        OpenGameOptions();
+    }
   }
   else if ((pressed & BTN_L2) && games)
   {
@@ -9189,7 +12581,14 @@ void Menu::Impl::HandleInput(uint32_t pressed)
     if (IsSettingsPage(m_category))
       m_category = static_cast<int>(Category::Settings);  // its row is still selected there
     else if (m_category == static_cast<int>(Category::Settings) && m_settings_group >= 0)
-      OpenSettingsGroup(-1, -1);  // ((01.26) a group's list: back to the first level, on its row)
+    {
+      // ((01.26) a group's list: back to the first level, on its row; (02.01) one of Appearance's: back to it)
+      const SettingsGroup& open = SettingsGroups()[static_cast<size_t>(m_settings_group)];
+      if (open.parent >= 0)
+        OpenSettingsGroup(GroupIndex(open.parent), open.setting);
+      else
+        OpenSettingsGroup(-1, -1);
+    }
     else if (games && !m_search.empty())
     {
       SetSearch("");
@@ -9439,7 +12838,14 @@ void Menu::Impl::ShowToast(const std::string& text, int icon, float seconds)
 // again (the box as it is now). Online Tab and Favorites Tab: UpdateHiddenTabs shows or hides the tab the next frame.
 void Menu::Impl::ToggleCheck(int setting)
 {
-  if (setting == SET_TAB_ONLINE || setting == SET_TAB_FAVORITES)
+  if (setting == SET_TAB_JACKSPARROW)
+  {
+    // (JackSparrow inside EmuSuNi) Its tab shown or hidden at once (the columns and tabs made again).
+    JackSparrowUi::SetTabOn(!JackSparrowUi::TabOn());
+    s_console_order_version++;
+    Log(std::string("menu: the JackSparrow tab ") + (JackSparrowUi::TabOn() ? "shown" : "hidden"));
+  }
+  else if (setting == SET_TAB_ONLINE || setting == SET_TAB_FAVORITES)
   {
     const bool online = setting == SET_TAB_ONLINE;
     SetTabShown(online, !TabShown(online));
@@ -9452,6 +12858,20 @@ void Menu::Impl::ToggleCheck(int setting)
     const bool on = !Settings::GetOn("covers_launchbox");
     Settings::Set("covers_launchbox", on ? "on" : "off");
     Log(std::string("menu: LaunchBox covers ") + (on ? "on" : "off"));
+  }
+  else if (LookBox(setting))
+  {
+    // ((02.01) Appearance's boxes: Draw reads them each frame.)
+    const bool on = !Settings::GetOn(LookKey(setting));
+    Settings::Set(LookKey(setting), on ? "on" : "off");
+    Log(std::string("menu: ") + LookKey(setting) + " " + (on ? "on" : "off"));
+  }
+  else if (setting == SET_SNAPS)
+  {
+    // ((02.01) Showcase's pictures: the next game looked at gets its screenshot, when it has none.)
+    const bool on = !Settings::GetOn("covers_snaps");
+    Settings::Set("covers_snaps", on ? "on" : "off");
+    Log(std::string("menu: game screenshots ") + (on ? "on" : "off"));
   }
   else if (setting == SET_FOLDER_VIEW)
   {
@@ -10240,7 +13660,13 @@ void Menu::Impl::StartAchievementMarks()
   std::vector<Achievements::LibraryFile> files;
   files.reserve(m_games.size());
   for (const Game& game : m_games)
-    files.push_back({game.rom.key, game.rom.discs.empty() ? game.rom.path : game.rom.discs.front(), game.rom.system});
+  {
+    const std::string& file = game.rom.discs.empty() ? game.rom.path : game.rom.discs.front();
+    // ((02.02, Biblioteca grande) the library read's size and date of that file when it is the game's own: no look
+    // at the drive for it - an .m3u's first disc is another file: looked at)
+    const bool own = file == game.rom.path;
+    files.push_back({game.rom.key, file, game.rom.system, own ? game.rom.file_size : 0, own ? game.rom.file_time : 0});
+  }
   Achievements::SetLibrary(files);
   RefreshAchievementMarks();
 }
@@ -10570,6 +13996,8 @@ void Menu::Impl::OpenFindCover(int index, bool back_to_list)
   m_find_return = back_to_list;
   m_find_rom = rom;
   m_find_select_first = true;
+  m_find_kind = GamePictures::BOX;  // ((02.12) its cover first, as before)
+  m_find_sources.clear();
   if (!m_find_thread.joinable())
   {
     m_find_stop = false;
@@ -10647,6 +14075,7 @@ void Menu::Impl::OpenCoverFile(int index)
   m_pick_key = rom.key;
   m_pick_title = rom.title;
   m_pick_system = rom.system;
+  m_pick_kind = GamePictures::BOX;  // ((02.10) its cover first, as before)
   if (!m_find_thread.joinable())
   {
     m_find_stop = false;
@@ -10674,12 +14103,31 @@ void Menu::Impl::OpenCoverFileDir(const std::string& dir, const std::string& sel
     Settings::Set("cover_file_dir", dir);
   std::vector<SettingRow> rows;
   rows.push_back({m_pick_title, GetSystem(m_pick_system).tab, "", true});
+  // ((02.10, the owner's 6) Which of the game's pictures the file becomes: its Box (the cover), Logo, Banner, Cartridge
+  // or Disc (Game Pictures'), Screenshot (Showcase's) - Cross, Left / Right.)
+  SettingRow kind{"Picture Type",
+                  m_pick_kind == GamePictures::SCREENSHOT ? "Screenshot" :
+                                                            GamePictures::KindLabel(m_pick_kind, static_cast<int>(m_pick_system)),
+                  "cf:kind"};
+  kind.help = "Cross, Left / Right: which of its pictures the file becomes - Box, Logo, Banner, Cartridge or Disc, "
+              "Screenshot, or one more of its Slideshow.";
+  rows.push_back(kind);
   const CoverRecord record = ReadCoverRecord(CoverRecordPath(m_pick_key));
-  if (record.there)
+  if (record.there && m_pick_kind == GamePictures::BOX)
   {
     SettingRow undo{record.before.empty() ? "Remove My Picture" : "Back to the Cover Before", "", "cf:undo"};
     undo.help = record.before.empty() ? "The picture chosen here goes: the game has no cover of its own again." :
                                         "The picture chosen here goes, and the game's cover before it comes back.";
+    rows.push_back(undo);
+  }
+  else if (const CoverRecord kept = ReadCoverRecord(GamePictures::BeforePath(UserDir(), m_pick_key, m_pick_kind, true));
+           kept.there)
+  {
+    // ((02.12) a logo, banner, cartridge or disc chosen here or by Find Cover: back to the one before, as the box)
+    SettingRow undo{kept.before.empty() ? "Remove My Picture" : "Back to the Picture Before", "", "cf:undo"};
+    undo.help = kept.before.empty() ?
+                    "The picture chosen here goes: the game has no picture of that type of its own." :
+                    "The picture chosen here goes, and the game's picture before it comes back.";
     rows.push_back(undo);
   }
   std::vector<std::string> places = Library::UsbDrives();
@@ -10737,7 +14185,10 @@ void Menu::Impl::OpenCoverFileDir(const std::string& dir, const std::string& sel
       else
         std::snprintf(size, sizeof(size), "%.1f MB", static_cast<double>(bytes) / (1 << 20));
       SettingRow row{name, size, "img:" + dir + "/" + name};
-      row.help = "Cross: this picture as the game's cover. A copy is made; your file stays as it is.";
+      row.help = m_pick_kind == GamePictures::BOX ?
+                     "Cross: this picture as the game's cover. A copy is made; your file stays as it is." :
+                     "Cross: this picture becomes the game's picture of that type. A copy is made; your file stays as "
+                     "it is.";
       rows.push_back(row);
     }
     if (cut)
@@ -10761,6 +14212,40 @@ void Menu::Impl::OpenCoverFileDir(const std::string& dir, const std::string& sel
 
 void Menu::Impl::PickCoverFile(const std::string& file)
 {
+  if (m_pick_kind != GamePictures::BOX)
+  {
+    // ((02.10, the owner's 6) Another of the game's pictures: its logo, banner, cartridge or disc - over the one there
+    // (a downloaded one too), else where Covers Saved On saves - or Showcase's screenshot (covers/<console>/snaps/).)
+    FindJob job;
+    job.type = 8;
+    job.system = m_pick_system;
+    job.text = m_pick_key;
+    job.name = file;
+    job.picture_kind = m_pick_kind;
+    if (m_pick_kind == GamePictures::SLIDES)
+    {
+      // ((02.10) one more picture of its slideshow, the player's: first in it)
+      job.path = SlideFolders(m_pick_key).front() + "/0-mine-" + std::to_string(std::time(nullptr)) + ".png";
+    }
+    else if (m_pick_kind == GamePictures::SCREENSHOT)
+    {
+      const std::string cover = CoverFiles::NewFile(UserDir() + "/covers", m_pick_key);
+      const size_t slash = cover.rfind('/');
+      job.path = cover.substr(0, slash) + "/snaps" + cover.substr(slash);
+    }
+    else
+    {
+      const std::string there = ShownPath(m_pick_key, m_pick_kind, false);
+      job.path = there.empty() ? ShownPath(m_pick_key, m_pick_kind, true) : there;
+      KeepPictureBefore(&job, m_pick_key, m_pick_kind, there);  // ((02.12) undone as the box is)
+    }
+    {
+      std::lock_guard lock(m_find_mutex);
+      m_find_jobs.push_back(std::move(job));
+    }
+    m_find_wake.notify_one();
+    return;
+  }
   const std::string key = m_pick_key, record_path = CoverRecordPath(key);
   CoverRecord record = ReadCoverRecord(record_path);
   // Where it goes, as Find Cover's: over the game's cover of its name where it is (a PNG; a JPEG of the player's own
@@ -10836,15 +14321,106 @@ void Menu::Impl::UndoCoverFile()
   OpenCoverFileDir(m_pick_dir, {});
 }
 
+// ((02.12, Gabriel via the owner: «Buscar carátula» for the other pictures - a hack without a logo given its game's) Find
+// Cover's logo, banner, cartridge or disc chosen: downloaded and saved as the game's picture of that kind - over the one
+// there (a downloaded one too), else where Covers Saved On saves -, the one it had kept aside first.
+void Menu::Impl::PickCandidate(size_t index)
+{
+  if (index >= m_find_sources.size() || m_find_kind == GamePictures::BOX)
+    return;
+  const std::string there = ShownPath(m_find_key, m_find_kind, false);
+  FindJob job;
+  job.type = 13;
+  job.system = m_find_system;
+  job.text = m_find_key;
+  job.name = m_find_sources[index];
+  job.picture_kind = m_find_kind;
+  job.path = there.empty() ? ShownPath(m_find_key, m_find_kind, true) : there;
+  KeepPictureBefore(&job, m_find_key, m_find_kind, there);
+  {
+    std::lock_guard lock(m_find_mutex);
+    m_find_jobs.push_back(std::move(job));
+  }
+  m_find_wake.notify_one();
+  ShowToast("Downloading the picture...", 0);
+}
+
+// A logo, banner, cartridge or disc about to be written by hand (Find Cover, Cover From a File): the first time, the one
+// there kept aside (GamePictures::BeforePath) and a record of what was done, as the box's (CoverRecord) - Back to the
+// Picture Before (or Remove My Picture, when it had none) undoes it.
+void Menu::Impl::KeepPictureBefore(FindJob* job, const std::string& key, int kind, const std::string& there)
+{
+  const std::string record_path = GamePictures::BeforePath(UserDir(), key, kind, true);
+  if (record_path.empty())
+    return;
+  CoverRecord record = ReadCoverRecord(record_path);
+  if (!record.there && !there.empty())
+  {
+    job->backup_from = there;
+    job->backup_to = GamePictures::BeforePath(UserDir(), key, kind, false);
+    record.before = job->backup_to;
+    record.restore = there;
+  }
+  record.saved = job->path;
+  job->record = record_path;
+  job->record_text = "saved=" + record.saved + "\nbefore=" + record.before + "\nrestore=" + record.restore + "\n";
+}
+
+void Menu::Impl::UndoPicture(const std::string& key, int kind)
+{
+  const std::string record_path = GamePictures::BeforePath(UserDir(), key, kind, true);
+  if (record_path.empty())
+    return;
+  const CoverRecord record = ReadCoverRecord(record_path);
+  if (!record.there)
+    return;
+  bool restored = false;
+  if (!record.before.empty())
+  {
+    std::ifstream file(record.before, std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    restored = !data.empty() && !record.restore.empty() && WriteDataFile(record.restore, data.data(), data.size());
+    if (!restored)
+    {
+      ShowToast("The picture before can't be put back", 0);
+      Play("error");
+      return;
+    }
+  }
+  // (Only a PNG in a covers folder goes: the record is the app's own; still.)
+  const bool ours = record.saved.size() > 4 && Lower(record.saved.substr(record.saved.size() - 4)) == ".png" &&
+                    record.saved.find("/covers/") != std::string::npos;
+  if (ours && record.saved != record.restore)
+    std::remove(record.saved.c_str());
+  if (restored)
+    std::remove(record.before.c_str());
+  std::remove(record_path.c_str());
+  ForgetShownGame(key);
+  if (const auto pic = m_pictures.find(record.saved); pic != m_pictures.end() && !pic->second.requested)
+  {
+    if (pic->second.texture != ImTextureID{})
+      m_display.DestroyTexture(pic->second.texture);
+    m_pictures.erase(pic);
+  }
+  m_game_facts.erase(key);
+  Log("pictures: " + key + "'s " + GamePictures::KindKey(kind) + " chosen by hand undone" +
+      (restored ? ": " + record.restore + " back" : std::string()));
+  ShowToast(restored ? "The picture before is back" : "Your picture was removed", 0);
+  Play("confirm");
+}
+
 // The pictures like m_find_query, looked up again.
 void Menu::Impl::StartFind()
 {
   m_find_names.clear();
   m_find_busy = true;
-  m_find_status = "Looking through libretro's pictures...";
+  m_find_sources.clear();
+  m_find_status = m_find_kind == GamePictures::BOX ? "Looking through libretro's pictures..." :
+                                                      "Looking through libretro's and LaunchBox's pictures...";
   {
     std::lock_guard lock(m_find_mutex);
-    FindJob job{0, m_find_system, m_find_titles, m_find_query, "", ""};
+    FindJob job{m_find_kind == GamePictures::BOX ? 0 : 11, m_find_system, m_find_titles, m_find_query, "", ""};
+    job.picture_kind = m_find_kind;  // ((02.12) 11: another kind's pictures, libretro's and LaunchBox's)
     job.game = m_find_rom;
     job.serial = ++m_find_serial;
     m_find_jobs.push_back(std::move(job));
@@ -10859,14 +14435,45 @@ void Menu::Impl::BuildFindRows()
 {
   std::vector<SettingRow> rows;
   rows.push_back({m_find_title, GetSystem(m_find_system).tab, "", true});
+  // ((02.12, Gabriel via the owner) Which of its pictures: Box - libretro's box art or title screens, as before -, Logo,
+  // Banner, Cartridge or Disc - libretro's logos and LaunchBox's pictures, by name -; one chosen here undone as the
+  // box's is from a file.)
+  SettingRow type{"Picture Type", GamePictures::KindLabel(m_find_kind, static_cast<int>(m_find_system)), "find:type"};
+  type.help = "Cross, Left / Right: which of its pictures to look for - Box, Logo, Banner, Cartridge or Disc.";
+  rows.push_back(type);
   rows.push_back({"Look For", m_find_query, "find:query"});
-  rows.push_back({"Pictures", m_find_titles ? "Title Screens" : "Box Art", "find:kind"});
+  const bool box = m_find_kind == GamePictures::BOX;
+  if (box)
+  {
+    rows.push_back({"Pictures", m_find_titles ? "Title Screens" : "Box Art", "find:kind"});
+  }
+  else if (const CoverRecord record =
+               ReadCoverRecord(GamePictures::BeforePath(UserDir(), m_find_key, m_find_kind, true));
+           record.there)
+  {
+    SettingRow undo{record.before.empty() ? "Remove My Picture" : "Back to the Picture Before", "", "find:undo"};
+    undo.help = record.before.empty() ?
+                    "The picture chosen here goes: the game has no picture of that type of its own." :
+                    "The picture chosen here goes, and the game's picture before it comes back.";
+    rows.push_back(undo);
+  }
   if (!m_find_status.empty())
     rows.push_back({m_find_status, "", "", true});
   else
     rows.push_back({"Pictures Found", std::to_string(m_find_names.size()), "", true});
   for (size_t i = 0; i < m_find_names.size(); i++)
-    rows.push_back({m_find_names[i], "", "pick:" + std::to_string(i)});
+  {
+    if (box)
+    {
+      rows.push_back({m_find_names[i], "", "pick:" + std::to_string(i)});
+      continue;
+    }
+    SettingRow row{m_find_names[i],
+                   i < m_find_sources.size() && m_find_sources[i].rfind("lb:", 0) == 0 ? "LaunchBox" : "libretro",
+                   "cand:" + std::to_string(i)};
+    row.help = "Cross: this picture becomes the game's picture of that type.";
+    rows.push_back(row);
+  }
   m_panel.rows = std::move(rows);
 }
 
@@ -10881,14 +14488,110 @@ void Menu::Impl::UpdateFind(float dt)
   bool shown = m_panel.open && m_panel.setting == SET_FIND_COVER;
   for (FindResult& result : results)
   {
+    if (result.type == 9)
+    {
+      // ((02.10) the chosen game's slideshow and description: shown if it is still the one)
+      if (m_slide_game >= 0 && m_slide_game < static_cast<int>(m_games.size()) &&
+          m_games[static_cast<size_t>(m_slide_game)].rom.key == result.key)
+      {
+        m_description = result.name;
+        m_description_game = m_slide_game;
+        m_description_translated = result.translated;  // (02.11)
+        m_description_whole = result.whole;
+        m_description_note = result.error;
+        if (result.ok && Settings::GetOn("look_slideshow"))
+          m_slides = GamePictures::SlideFiles(SlideFolders(result.key), SnapPath(m_games[static_cast<size_t>(m_slide_game)].rom));
+      }
+      if (result.ok)
+        m_game_facts.erase(result.key);  // (Showcase's screenshot may have come)
+      continue;
+    }
+    if (result.type == 10)
+    {
+      // ((02.11) Full Description's whole text in the menu's language: shown if it is still the game's)
+      m_description_asking = false;
+      if (m_description_game >= 0 && m_description_game < static_cast<int>(m_games.size()) &&
+          m_games[static_cast<size_t>(m_description_game)].rom.key == result.key)
+      {
+        if (!result.name.empty())
+        {
+          m_description = result.name;
+          m_description_translated = result.translated;
+        }
+        m_description_whole = true;
+        m_description_note = result.error;
+        if (m_panel.open && m_panel.setting == SET_DESCRIPTION)
+          OpenDescription(m_description_game, true);
+      }
+      continue;
+    }
+    if (result.type == 8)
+    {
+      // ((02.10) Cover From a File's other pictures: shown at once - Game Pictures' in the lists, Showcase's screenshot.)
+      if (!result.ok)
+      {
+        ShowToast(result.error.empty() ? std::string("The picture can't be used") : result.error, 0);
+        Play("error");
+        continue;
+      }
+      ForgetShownGame(result.key);
+      if (const auto pic = m_pictures.find(result.path); pic != m_pictures.end() && !pic->second.requested)
+      {
+        if (pic->second.texture != ImTextureID{})
+          m_display.DestroyTexture(pic->second.texture);
+        m_pictures.erase(pic);
+      }
+      m_game_facts.erase(result.key);
+      m_slide_asked = false;  // ((02.10) a slideshow picture: the chosen game's listed again)
+      ShowToast("Picture saved", 0);
+      Play("confirm");
+      if (m_panel.open && m_panel.setting == SET_COVER_FILE && result.key == m_pick_key)
+        OpenCoverFileDir(m_pick_dir, "img:" + result.name);
+      if (m_panel.open && m_panel.setting == SET_FIND_COVER && result.key == m_find_key)
+      {
+        // ((02.12) Find Cover's: its way back to the picture before shown; the selection stays on its row)
+        const std::string was = m_panel.selected >= 0 && m_panel.selected < static_cast<int>(m_panel.rows.size()) ?
+                                    m_panel.rows[static_cast<size_t>(m_panel.selected)].key :
+                                    std::string();
+        BuildFindRows();
+        for (size_t i = 0; i < m_panel.rows.size(); i++)
+        {
+          if (!was.empty() && m_panel.rows[i].key == was)
+            m_panel.selected = static_cast<int>(i);
+        }
+        MoveSettingRow(0);
+      }
+      continue;
+    }
+    if (result.type == 7)
+    {
+      // ((02.10) a game's picture of Game Pictures: shown once read)
+      Log("pictures: " + result.key + ": " + (result.ok ? result.name + " in " + result.path : result.error));
+      if (result.ok)
+      {
+        ForgetShownGame(result.key);
+        m_box3d_files.erase(result.key);  // ((02.12) a 3D box: looked for again)
+      }
+      continue;
+    }
+    if (result.type == 6)
+    {
+      // ((02.01) a game's screenshot for the Showcase style: looked at again, shown once read)
+      Log("covers: " + result.key + "'s screenshot: " + (result.ok ? result.name + " in " + result.path : result.error));
+      if (result.ok)
+        m_game_facts.erase(result.key);
+      continue;
+    }
     if (result.type == 0)
     {
       if (result.serial != m_find_serial)
         continue;  // a search before the latest (another game's, or another name)
       m_find_busy = false;
       m_find_names = std::move(result.names);
+      m_find_sources = std::move(result.sources);  // (02.12)
       m_find_status = !m_find_names.empty() ? "" :
                       result.ok             ? "No pictures with that name: Look For another" :
+                      m_find_kind != GamePictures::BOX ? "No pictures found: " + result.error :  // (02.12)
                                               "libretro's list can't be read: " + Net::Plain(0, result.error);
       if (shown)
       {
@@ -10902,7 +14605,7 @@ void Menu::Impl::UpdateFind(float dt)
         {
           for (size_t i = 0; i < m_panel.rows.size(); i++)
           {
-            if (m_panel.rows[i].key == "pick:0")
+            if (m_panel.rows[i].key == "pick:0" || m_panel.rows[i].key == "cand:0")
               m_panel.selected = static_cast<int>(i);
           }
           m_find_select_first = false;
@@ -10962,7 +14665,15 @@ void Menu::Impl::UpdateFind(float dt)
   {
     const std::string& key = m_panel.rows[m_panel.selected].key;
     if (shown && key.rfind("pick:", 0) == 0)
+    {
       want = m_panel.rows[m_panel.selected].label;
+    }
+    else if (shown && key.rfind("cand:", 0) == 0)
+    {
+      const size_t at = static_cast<size_t>(std::atoi(key.c_str() + 5));
+      if (at < m_find_sources.size())
+        want = m_find_sources[at];  // ((02.12) another kind's: by where it comes from)
+    }
     else if (picking && key.rfind("img:", 0) == 0)
       want = key.substr(4);
   }
@@ -10983,8 +14694,14 @@ void Menu::Impl::UpdateFind(float dt)
       m_preview_name = want;
       {
         std::lock_guard lock(m_find_mutex);
-        m_find_jobs.push_back({picking ? 4 : 1, m_find_system, m_find_titles, "", want,
-                               UserDir() + "/covers/.preview" + std::to_string(++m_preview_serial) + ".png"});
+        FindJob job{picking ? 4 : 1, m_find_system, m_find_titles, "", want,
+                    UserDir() + "/covers/.preview" + std::to_string(++m_preview_serial) + ".png"};
+        if (!picking && m_find_kind != GamePictures::BOX)
+        {
+          job.type = 12;  // ((02.12) libretro's logo or LaunchBox's picture, as it would be saved)
+          job.picture_kind = m_find_kind;
+        }
+        m_find_jobs.push_back(std::move(job));
       }
       m_find_wake.notify_one();
     }
@@ -10997,9 +14714,31 @@ void Menu::Impl::UpdateFind(float dt)
 // downloads.
 void Menu::Impl::FindWorker()
 {
-  std::map<std::pair<int, bool>, std::vector<std::string>> lists;
-  std::map<std::pair<int, bool>, std::shared_ptr<const CoverDownload::Prepared>> prepared;  // for Closest()
+  // (By console and kind: 0 the boxes, 1 the title screens, (02.01) 2 the screenshots.)
+  std::map<std::pair<int, int>, std::vector<std::string>> lists;
+  std::map<std::pair<int, int>, std::shared_ptr<const CoverDownload::Prepared>> prepared;  // for Closest()
   const std::string covers = UserDir() + "/covers", ca = m_assets_dir + "/xmb/cacert.pem";
+  // ((02.12) A picture of a kind chosen by hand: the one it had kept aside first (once; read and written whole - a
+  // picture is small), the record of it written once the new one is saved.)
+  const auto keep_before = [](const FindJob& job, std::string* error) {
+    if (job.backup_to.empty())
+      return true;
+    std::ifstream old(job.backup_from, std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(old)), std::istreambuf_iterator<char>());
+    MakeDirs(job.backup_to.substr(0, job.backup_to.rfind('/')));
+    if (data.empty() || !WriteDataFile(job.backup_to, data.data(), data.size()))
+    {
+      *error = "The picture before can't be kept";
+      return false;
+    }
+    return true;
+  };
+  const auto write_record = [](const FindJob& job) {
+    if (job.record.empty())
+      return;
+    MakeDirs(job.record.substr(0, job.record.rfind('/')));
+    WriteTextFile(job.record, job.record_text);
+  };
   for (;;)
   {
     FindJob job;
@@ -11016,6 +14755,7 @@ void Menu::Impl::FindWorker()
       // A game starts: the lists go (prepared first, it points into them); read again next time.
       prepared.clear();
       lists.clear();
+      GamePictures::Forget();  // ((02.10) libretro's logos, LaunchBox's list of pictures)
       continue;
     }
     FindResult result;
@@ -11085,9 +14825,154 @@ void Menu::Impl::FindWorker()
         Log("covers: " + job.text + "'s cover from " + job.name + " (" + std::to_string(image.width) + "x" +
             std::to_string(image.height) + ") in " + job.path);
     }
+    else if (job.type == 9)
+    {
+      // ((02.10) «Diapositivas y descripción»: the chosen game's slideshow pictures not there downloaded (titles set:
+      // once a session) - its title screen, Showcase's screenshot (name), LaunchBox's - into its folder (path), its
+      // description read (picture_kind 1).)
+      result.key = job.text;
+      if (job.titles)
+      {
+        std::string said;
+        const int saved = GamePictures::FetchSlides(job.system, job.game, job.launchbox_id, job.path, job.name, covers,
+                                                    m_data_dir, ca, &said);
+        Log("slides: " + job.text + ": " + std::to_string(saved) + " saved (" + said + ")");
+        result.ok = saved > 0;
+      }
+      if (job.picture_kind == 1)
+      {
+        result.name = GamePictures::Overview(m_data_dir, job.launchbox_id);
+        // ((02.11) in the menu's language - its beginning, what the boxes show: Full Description asks for the rest -,
+        // English if it can't be)
+        result.whole = job.lang.empty() || job.lang == "en";
+        if (!result.whole && !result.name.empty())
+        {
+          const auto stopped = [this] {
+            std::lock_guard lock(m_find_mutex);
+            return m_find_stop;
+          };
+          result.name = GamePictures::TranslatedOverview(m_data_dir, job.launchbox_id, result.name, job.lang, false, ca,
+                                                         stopped, &result.translated, &result.error);
+        }
+      }
+    }
+    else if (job.type == 10)
+    {
+      // ((02.11) Full Description in the menu's language: all of the description translated - what was before is kept
+      // -, the rest in English if it can't be.)
+      result.key = job.text;
+      result.whole = true;
+      const std::string english = GamePictures::Overview(m_data_dir, job.launchbox_id);
+      const auto stopped = [this] {
+        std::lock_guard lock(m_find_mutex);
+        return m_find_stop;
+      };
+      result.name = GamePictures::TranslatedOverview(m_data_dir, job.launchbox_id, english, job.lang, true, ca, stopped,
+                                                     &result.translated, &result.error);
+      result.ok = !result.name.empty();
+    }
+    else if (job.type == 11)
+    {
+      // ((02.12) Find Cover's other pictures: libretro's logos and LaunchBox's pictures named like it - a search's result.)
+      result.type = 0;
+      for (const GamePictures::Candidate& found :
+           GamePictures::Candidates(job.system, job.picture_kind, job.text, job.game, covers, m_data_dir,
+                                    m_assets_dir + "/xmb/ratings", ca, &result.error))
+      {
+        result.names.push_back(found.label);
+        result.sources.push_back(found.source);
+      }
+      result.ok = !result.names.empty() || result.error.empty();
+    }
+    else if (job.type == 12)
+    {
+      // ((02.12) one of them previewed (name: where it comes from), as it would be saved - type 1's way)
+      result.type = 1;
+      result.name = job.name;
+      result.path = job.path;
+      result.ok = GamePictures::FetchCandidate(job.system, job.picture_kind, job.name, job.path, ca, &result.error);
+    }
+    else if (job.type == 13)
+    {
+      // ((02.12) one of them as the game's picture of its kind - the one it had kept aside first -: shown at once, as
+      // Cover From a File's (8).)
+      result.type = 8;
+      result.key = job.text;
+      result.path = job.path;
+      result.name = job.name;
+      if (keep_before(job, &result.error))
+        result.ok = GamePictures::FetchCandidate(job.system, job.picture_kind, job.name, job.path, ca, &result.error);
+      if (result.ok)
+        write_record(job);
+      Log("pictures: " + job.text + "'s " + GamePictures::KindKey(job.picture_kind) + " from " + job.name + ": " +
+          (result.ok ? "in " + job.path : result.error));
+    }
+    else if (job.type == 8)
+    {
+      // ((02.10, the owner's 6) Cover From a File for another of the game's pictures: the player's file only read (40 MB
+      // at most), saved as its kind's - made smaller, a logo with its halo, Showcase's screenshot 640 x 480 at most.)
+      result.key = job.text;
+      result.path = job.path;
+      result.name = job.name;
+      std::error_code ec;
+      const uintmax_t bytes = std::filesystem::file_size(job.name, ec);
+      ImageRGBA image;
+      std::string why;
+      if (ec || !std::filesystem::is_regular_file(job.name, ec))
+        result.error = "The file can't be read";
+      else if (bytes > (uintmax_t{40} << 20))
+        result.error = "The file is too big: over 40 MB";
+      else if (!LoadPicture(job.name, &image, 2048, 2048, &why))
+        result.error = why.empty() ? std::string("It isn't a PNG or JPEG picture") : why;
+      else if (!keep_before(job, &result.error))
+        result.ok = false;  // ((02.12) the one before couldn't be kept aside: nothing written)
+      else if (!GamePictures::Save(std::move(image), job.picture_kind, job.path))
+        result.error = "The picture can't be written";
+      else
+        result.ok = true;
+      if (result.ok)
+        write_record(job);
+      Log("pictures: " + job.text + "'s " + std::to_string(job.picture_kind) + " from " + job.name + ": " +
+          (result.ok ? "in " + job.path : result.error));
+    }
+    else if (job.type == 7)
+    {
+      // ((02.10) Game Pictures: a game's logo, banner, cartridge or disc - libretro's logo, else LaunchBox's - into
+      // covers/<console>/logos/, banners/ or carts/.)
+      result.key = job.text;
+      result.path = job.path;
+      result.ok = GamePictures::Fetch(job.system, job.picture_kind, job.game, job.launchbox_id, covers, m_data_dir, ca,
+                                      job.path, &result.name, &result.error);
+    }
+    else if (job.type == 6)
+    {
+      // ((02.01) The Showcase style's screenshot of a game: libretro's Named_Snaps, the one named as Download Covers
+      // finds a box (never a closest guess), in covers/<console>/snaps/.)
+      const std::pair<int, int> list{static_cast<int>(job.system), 2};
+      auto& names = lists[list];
+      if (names.empty())
+        names = CoverDownload::PictureNames(job.system, 2, covers, ca, &result.error);
+      result.key = job.text;
+      result.path = job.path;
+      if (!names.empty())
+      {
+        auto& ready = prepared[list];
+        if (!ready)
+          ready = CoverDownload::Prepare(names);
+        std::string how;
+        if (const std::string* name = CoverDownload::Match(*ready, job.game, &how))
+        {
+          result.name = *name;
+          MakeDirs(job.path.substr(0, job.path.rfind('/')));
+          result.ok = CoverDownload::DownloadPicture(job.system, 2, *name, job.path, 640, 480, ca, &result.error);
+        }
+        else
+          result.error = "no screenshot named like it";
+      }
+    }
     else if (job.type == 0)
     {
-      const std::pair<int, bool> list{static_cast<int>(job.system), job.titles};
+      const std::pair<int, int> list{static_cast<int>(job.system), job.titles ? 1 : 0};
       auto& names = lists[list];
       if (names.empty())
         names = CoverDownload::PictureNames(job.system, job.titles, covers, ca, &result.error);
@@ -11789,6 +15674,15 @@ void Menu::Impl::SetDeleteGameLines()
 // What an option of a side panel does (shown at the panel's bottom).
 std::string Menu::Impl::OptionHelp(const std::string& option) const
 {
+  if (option == "Updates, DLC and Mods" && m_panel.title == "Game")
+  {
+    // ((01.99) A PS1 or PSP game's: its texture pack.)
+    const auto& items = m_items[m_category];
+    const int index = items.empty() ? -1 : items[m_selected[m_category]].game;
+    if (index >= 0 && index < static_cast<int>(m_games.size()) &&
+        (m_games[index].rom.system == SystemId::PS1 || m_games[index].rom.system == SystemId::PSP))
+      return "Its texture pack: installed from a USB drive, on or off, removed. Also in the in-game menu.";
+  }
   static const std::map<std::string, const char*> HELP = {
       {"Start", "Plays the game."},
       {"Add to Favorites", "Adds the game to the Favorites tab (L2 on a game does the same)."},
@@ -11807,13 +15701,15 @@ std::string Menu::Impl::OptionHelp(const std::string& option) const
       {"Rename Files With My Names",
        "The files of this console's games you renamed take your names, with their saves, states, cheats and covers. "
        "Asks first; a list to undo it is kept."},
-      {"Find Cover", "Choose the game's cover from libretro's pictures: the ones most like its name, or another name."},
+      {"Find Cover", "Choose the game's cover - or its logo, banner, cartridge or disc - from libretro's and LaunchBox's "
+                     "pictures: the ones most like its name, or another name."},
       // ((01.72) the PS Vita's firmware panel)
       {"Copy the Firmware", "Takes Sony's three .PUP files from Roms/psvita, checks each one and keeps it for the "
                             "first PS Vita game."},
       {"What Are .PUP Files?", "What the firmware's files are, where to get them and where to put them."},
       {"Cover From a File", "A picture of your own (PNG or JPG) on a USB drive as the game's cover: a copy is kept, "
                             "the file stays as it is."},
+      {"Full Description", "LaunchBox's description of the game, all of it, in the menu's language."},  // (02.10)
       {"Set as Default Game", "This game starts by itself when EmuSuNi opens (hold L1 to get the menu)."},
       {"Remove Default Game", "EmuSuNi opens on the menu again."},
       {"Delete Game", "Deletes the game's files from the drive (a .cue's tracks and every disc too), and its cover, name, "
@@ -11861,6 +15757,8 @@ std::string Menu::Impl::OptionHelp(const std::string& option) const
                           "same file) and you pick one; after its match, another one, without joining again."},
       {"Close Room", "Closes the room: no one can join it any more."},
       {"Leave Room", "Leaves the room."},
+      {"Ring the Host", "The host's PS4 rings and says you're waiting in its room - once every 25 seconds, 5 times a room "
+                        "at most."},  // (02.15)
       // (01.05) The room's chat.
       {"Quick Phrase", "A ready phrase for everyone in the room, each reads it in their language (L2 does the same)."},
       {"Write a Message", "A line of up to 100 letters with the keyboard, for everyone in the room (R2 does the same)."},
@@ -12084,12 +15982,80 @@ static std::string VersionText(const std::string& region, const std::string& tag
   return out;
 }
 
+// (02.02, the owner: "que en los juegos de n64 haya compatibilidad entre las versiones de usa y europea para jugar. Al
+// igual que en ps1") A version's TV family by its file's name: 1 a 60 Hz one (USA, Japan...), 2 a 50 Hz one (Europe and
+// its countries, Australia), 0 not known or both (a "USA, Europe" file). An N64's and a PS1's USA and European
+// versions are two games - their code, their speed (60 frames a second against 50) -: no match keeps them in step,
+// whatever is sent between the consoles (and no game is ever sent).
+static int RegionFamily(const std::string& version)
+{
+  std::string low;
+  for (const char c : version)
+    low += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  static const char* const SIXTY[] = {"usa", "japan", "korea", "canada", "brazil", "asia", "taiwan", "china", "hong kong"};
+  static const char* const FIFTY[] = {"europe", "germany", "france", "spain", "italy", "uk", "united kingdom",
+                                      "australia", "netherlands", "sweden", "scandinavia", "denmark", "norway",
+                                      "finland", "portugal", "greece", "poland", "russia", "belgium", "austria"};
+  bool sixty = false, fifty = false;
+  for (const char* w : SIXTY)
+    sixty = sixty || low.find(w) != std::string::npos;
+  for (const char* w : FIFTY)
+    fifty = fifty || low.find(w) != std::string::npos;
+  return sixty == fifty ? 0 : sixty ? 1 : 2;
+}
+
+// (02.02) Our file of a room's N64 or PS1 game and the host's are of the two TV families (RegionFamily): they can't play
+// together online.
+static bool RegionClash(const std::string& console, const std::string& ours, const std::string& host)
+{
+  if (console != "n64" && console != "ps1")
+    return false;
+  const int a = RegionFamily(ours), b = RegionFamily(host);
+  return a != 0 && b != 0 && a != b;
+}
+
 std::string Menu::Impl::OnlineVersionText(int game) const
 {
   if (game < 0 || game >= static_cast<int>(m_games.size()))
     return {};
   const Library::Game& rom = m_games[static_cast<size_t>(game)].rom;
   return VersionText(rom.region, rom.tags);
+}
+
+// (02.09, the owner: PAYIN left a room of Diddy Kong Racing not knowing why) RegionClash found: the host's version, its
+// file's standard name (No-Intro's, by the room's CRC32 and size: "" not known - a PS1's disc), and whether the
+// Downloads tab has it (its entries as read already: nothing is reached here - JackSparrowUi::FindGame).
+void Menu::Impl::RegionClashFound(const NetProto::GameInfo& game, const std::string& host_version,
+                                  const std::string& mine)
+{
+  m_online_region_clash = host_version;
+  m_online_region_name = NetplayLibrary::StandardName(game.console, game.crc, game.size);
+  m_online_region_offer = {};
+  m_online_region_has_offer =
+      JackSparrowUi::FindGame(game.console, game.title, host_version, m_online_region_name, &m_online_region_offer);
+  Log("online: the room's game is its " + host_version + " version" +
+      (m_online_region_name.empty() ? std::string() : " (" + m_online_region_name + ")") + ", ours " + mine +
+      ": the two TV families don't play together (RegionClash)" +
+      (m_online_region_has_offer ? "; Downloads has it: " + m_online_region_offer.label +
+                                       (m_online_region_offer.size >= 0 ?
+                                            " (" + std::to_string(m_online_region_offer.size / 1024) + " KiB)" :
+                                            std::string()) :
+                                   std::string()));
+}
+
+// (02.09) The host's version to Downloads (its queue: the Downloads tab shows it), said; once (the option goes).
+void Menu::Impl::DownloadHostVersion()
+{
+  std::string said;
+  const bool ok = m_online_region_has_offer && JackSparrowUi::DownloadGame(m_online_region_offer, &said);
+  if (said.empty())
+    said = ok ? "Downloading the host's version: the Downloads tab shows it" : "The host's version couldn't be downloaded";
+  Log("online: the host's version " + m_online_region_clash + (ok ? " put to download (" : " not put to download (") +
+      m_online_region_offer.label + ")");
+  if (ok)
+    m_online_region_has_offer = false;
+  ShowToast(said, 0);
+  Play(ok ? "confirm" : "error");
 }
 
 int Menu::Impl::StandardMark(const Game& game) const
@@ -12145,6 +16111,33 @@ float Menu::Impl::StandardMarkWidth(float r, int mark, bool label) const
   const float size = std::max(16.0f, r * 1.6f);
   const std::string word = PS4Lang::T(mark == 1 ? "Standard" : "Another version");
   return r * 2.0f + 8.0f + m_bold->CalcTextSizeA(size, FLT_MAX, 0.0f, word.c_str()).x;
+}
+
+// ((02.04, Gabriel via the owner: in Showcase and Collection "no se ven las etiquetas, Hack, RA ni si el juego es
+// estándar") The list's marks of the game, as the XMB's row draws them for the game selected and with its options
+// (Standard Version Mark, Hacks Mark, RetroAchievements' Marks on the Games): the standard version's with its word,
+// "RA", "HACKS", left to right from left_center.
+float Menu::Impl::DrawGameMarks(ImDrawList* dl, const Game& game, ImVec2 left_center, float alpha)
+{
+  constexpr float MARK_H = 26.0f, R = 10.0f, GAP = 12.0f;
+  float x = left_center.x;
+  if (const int mark = m_look_standard ? StandardMark(game) : 0)
+    x += (dl ? DrawStandardMark(dl, ImVec2(x, left_center.y), R, mark, alpha, true) : StandardMarkWidth(R, mark, true)) +
+         GAP;
+  if (m_ra_marks && game.ra.state == Achievements::LibraryInfo::State::Known)
+  {
+    if (dl)
+      DrawAchievementMark(dl, m_bold, ImVec2(x + MARK_H * 1.75f, left_center.y + MARK_H * 0.5f), MARK_H, game.ra, alpha);
+    x += MARK_H * 1.75f + GAP;
+  }
+  if (m_look_hacks && InHacksFolder(game.rom.path))
+  {
+    const float mw = HackMarkWidth(m_bold, MARK_H);
+    if (dl)
+      DrawHackMark(dl, m_bold, ImVec2(x + mw, left_center.y + MARK_H * 0.5f), MARK_H, alpha);
+    x += mw + GAP;
+  }
+  return x > left_center.x ? x - left_center.x - GAP : 0.0f;
 }
 
 // (01.05, the owner: "en el nick de la persona salga una abreviación pequeña del país") A player's country as a small
@@ -12409,6 +16402,20 @@ bool Menu::Impl::OnlineAction(const std::string& action)
   {
     Netplay::SetWorldChatOn(m_data_dir, !Netplay::WorldChatOn(m_data_dir));
     back_to_settings("ol:world");
+    Play("confirm");
+  }
+  else if (action == "friendconnected")  // ((01.92) Connected: we appear there or not)
+  {
+    Friends::SetShowConnected(!Friends::ShowConnected());
+    back_to_settings("ol:connected");
+    Play("confirm");
+  }
+  else if (action == "finvitepick")  // ((01.92) our room's Invite Friends)
+    OpenInviteFriends(0);
+  else if (action == "friendstatus")  // ((01.92) the friends: our status shown or not)
+  {
+    Friends::SetShowStatus(!Friends::ShowStatus());
+    back_to_settings("ol:friendstatus");
     Play("confirm");
   }
   else if (action == "ranking")  // (01.07: the players' ranking)
@@ -12995,7 +17002,7 @@ void Menu::Impl::StartOnlineLibrary()
     const System& system = GetSystem(game.rom.system);
     // ((01.05) the link cable rooms' too - the Game Boys': Check My Games, the marks under the stars)
     if (PlaysOnline(game.rom.system) && game.rom.discs.size() <= 1)
-      files.push_back({system.key, game.rom.path, game.rom.id});
+      files.push_back({system.key, game.rom.path, game.rom.id, game.rom.file_size, game.rom.file_time});  // ((02.02))
   }
   NetplayLibrary::Start(m_data_dir, files);
   m_online_library_sent = false;
@@ -13194,10 +17201,19 @@ void Menu::Impl::BuildOnlinePanel()
       std::string mine = OnlineVersionText(m_online_game);
       if (mine.empty() && m_online_game >= 0 && m_online_game < static_cast<int>(m_games.size()))
         mine = m_games[static_cast<size_t>(m_online_game)].rom.title;
-      lines.push_back(m_online_found == LobbyGame::Same      ? std::string("You have this game.") :
-                      m_online_found == LobbyGame::Missing   ? std::string("You haven't got this game.") :
-                      m_online_found == LobbyGame::Looking   ? std::string("Looking for it in your games...") :
-                                                                "Yours is another version: " + mine);
+      // ((02.09, the owner) RegionClash: the host's version - its file's name, when known -, ours, what to do.)
+      if (m_online_found == LobbyGame::Missing && !m_online_region_clash.empty())
+      {
+        lines.push_back(RegionHostLine());
+        lines.push_back(RegionYoursLine(mine));
+      }
+      else
+      {
+        lines.push_back(m_online_found == LobbyGame::Same    ? std::string("You have this game.") :
+                        m_online_found == LobbyGame::Missing ? std::string("You haven't got this game.") :
+                        m_online_found == LobbyGame::Looking ? std::string("Looking for it in your games...") :
+                                                               "Yours is another version: " + mine);
+      }
     }
     int guests = 0, in_room = 0;
     for (const Netplay::PlayerView& p : v.players)
@@ -13226,6 +17242,17 @@ void Menu::Impl::BuildOnlinePanel()
       }
     }
     notes_from = lines.size();  // (01.05: the room screen shows what follows as the room's notes)
+    // ((02.09, the owner: "por qué ese jugador no puede entrar o no puede jugar") The host: each player - one asking to
+    // join too - whose N64 or PS1 version is of the other TV family than the room's.)
+    if (v.host && !v.together && !v.link)
+    {
+      const std::string room_version = OnlineVersionText(m_online_game);
+      for (const Netplay::PlayerView& p : v.players)
+      {
+        if (!p.me && p.id != 0 && RegionClash(v.game.console, p.version, room_version))
+          lines.push_back(RegionGuestLine(p.nick, p.version, room_version));
+      }
+    }
     // (01.23) Back from its match: why it ended ("Ana ended the match", "Ana left the room"), until the next one.
     if (!v.together && !v.notice.empty() && v.phase == Phase::Room)
       lines.push_back(v.notice);
@@ -13279,6 +17306,10 @@ void Menu::Impl::BuildOnlinePanel()
       actions.push_back("chat:phrase");
       options.push_back("Write a Message");
       actions.push_back("chat:text");
+      // ((01.92, the owner: "que al crear una partida me aparezcan invitar a mis amigos a jugar") Our friends online,
+      // each ticked as invited.)
+      options.push_back("Invite Friends");
+      actions.push_back("finvitepick");
       for (const Netplay::PlayerView& p : v.players)
       {
         if (!p.me && !p.asking)
@@ -13325,6 +17356,11 @@ void Menu::Impl::BuildOnlinePanel()
       // (00.86) Our request to join, until the host answers (Circle or Leave Room: we stop asking).
       lines.push_back("Waiting for the host to accept you...");
       lines.push_back("The host has " + std::to_string(v.waiting_seconds) + " s to answer");
+      if (v.buzz_offered)
+      {
+        options.push_back("Ring the Host");  // ((02.15) its PS4 rings: we wait here)
+        actions.push_back("buzz");
+      }
       options.push_back("Leave Room");
       actions.push_back("leave");
     }
@@ -13341,11 +17377,22 @@ void Menu::Impl::BuildOnlinePanel()
         options.push_back("Play Anyway");
         actions.push_back("anyway");
       }
+      // ((02.09, the owner) RegionClash: the host's version, when the Downloads tab has it.)
+      if (m_online_found == LobbyGame::Missing && !m_online_region_clash.empty() && m_online_region_has_offer)
+      {
+        options.push_back("Download the Host's Version");
+        actions.push_back("regiondl");
+      }
       // (01.05) The chat, and each player's actions (mute, block).
       options.push_back("Quick Phrase");
       actions.push_back("chat:phrase");
       options.push_back("Write a Message");
       actions.push_back("chat:text");
+      if (v.buzz_offered)
+      {
+        options.push_back("Ring the Host");  // ((02.15) its PS4 rings: we wait for its start)
+        actions.push_back("buzz");
+      }
       for (const Netplay::PlayerView& p : v.players)
       {
         if (!p.me && !p.asking)
@@ -13365,7 +17412,8 @@ void Menu::Impl::BuildOnlinePanel()
     for (const std::string& l : lines)
     {
       if (l.rfind("You have this game", 0) == 0 || l.rfind("You haven't got", 0) == 0 || l.rfind("Looking for it", 0) == 0 ||
-          l.rfind("Yours is another version", 0) == 0)
+          l.rfind("Yours is another version", 0) == 0 || l.rfind("The host has the ", 0) == 0 ||
+          l.rfind("Yours is the ", 0) == 0)  // ((02.09) RegionClash's)
         m_room_notes.push_back(l);
     }
   }
@@ -13385,6 +17433,8 @@ void Menu::Impl::BuildOnlinePanel()
     if (m_online_actions[i].rfind("player:", 0) == 0)
       m_panel.helps[i] = v.host ? "Mute this player (voice and chat), block them on this PS4, or remove them." :
                                   "Mute this player (voice and chat), or block them on this PS4.";
+    else if (m_online_actions[i] == "regiondl")  // ((02.09))
+      m_panel.helps[i] = "Downloads it with your Downloads tab: once it's in your games, join the room again.";
   }
   m_panel.selected = 0;
   bool kept = false;
@@ -13878,6 +17928,22 @@ void Menu::Impl::MoveRoomSelection(uint32_t pressed)
   }
 }
 
+// ((02.15, Gabriel via the owner: «muestra también una marca de amigo») A friend's mark - two little figures in the
+// friends' green -, `h` tall from `left`, its middle at `y`; its width.
+float DrawFriendMark(ImDrawList* dl, float left, float y, float h, float alpha)
+{
+  const float r = h * 0.2f;
+  for (int k = 0; k < 2; k++)
+  {
+    const ImU32 col = Rgba(0x46C86E, alpha * (k == 0 ? 0.55f : 1.0f));
+    const float x = left + r * 1.3f + static_cast<float>(k) * r * 1.5f;
+    dl->AddCircleFilled(ImVec2(x, y - r * 0.9f), r, col, 16);
+    dl->PathArcTo(ImVec2(x, y + h * 0.45f), r * 1.6f, IM_PI, 2.0f * IM_PI, 12);
+    dl->PathFillConvex(col);
+  }
+  return r * 4.4f;
+}
+
 void Menu::Impl::DrawRoomScreen(ImDrawList* dl, float dt)
 {
   (void)dt;
@@ -13970,7 +18036,9 @@ void Menu::Impl::DrawRoomScreen(ImDrawList* dl, float dt)
     for (const std::string& note : m_room_notes)
     {
       const bool warn = note.find("haven't") != std::string::npos || note.find("another version") != std::string::npos ||
-                        note.find("wants to join") != std::string::npos;
+                        note.find("wants to join") != std::string::npos || note.rfind("The host has the ", 0) == 0 ||
+                        note.rfind("Yours is the ", 0) == 0 ||
+                        note.find(" version and the room's is ") != std::string::npos;  // ((02.09) RegionClash's)
       const std::string wrapped = WrapText(m_font, 26, PS4Lang::T(note), LEFT_W);
       const float h = 34.0f * static_cast<float>(std::count(wrapped.begin(), wrapped.end(), '\n') + 1);
       if (y + h > HELP_END - 3.0f * HELP_LINE - 12.0f)
@@ -14030,20 +18098,31 @@ void Menu::Impl::DrawRoomScreen(ImDrawList* dl, float dt)
       dl->AddRectFilled(ImVec2(MID_X, y), ImVec2(MID_X + 6, y + CARD_H), Rgba(theme.wave, a), 3.0f);
     std::string name = p.nick + (p.me ? PS4Lang::T(" (you)") : std::string());
     const float tag_w = p.country.empty() ? 0.0f : raw_w(m_bold, 20, p.country) + 16.0f + 12.0f;
-    name = Fit(m_bold, 30, name, MID_W - 190 - tag_w);
+    const bool friend_of = !p.me && Friends::IsFriend(p.friend_code);  // ((02.15) the friends' mark)
+    name = Fit(m_bold, 30, name, MID_W - 190 - tag_w - (friend_of ? 34.0f : 0.0f));
     raw(m_bold, 30, ImVec2(MID_X + 20, y + NAME_Y), p.asking ? Rgba(AMBER, a) : text, name);
     DrawCountryTag(dl, MID_X + 20 + raw_w(m_bold, 30, name) + 12.0f, y + NAME_Y + 18.0f, p.country, 20, a);
+    if (friend_of)
+      DrawFriendMark(dl, MID_X + 20 + raw_w(m_bold, 30, name) + 12.0f + tag_w, y + NAME_Y + 18.0f, 24.0f, a);
     if (with_game && !p.asking)
     {
       using NetProto::LobbyGame;
+      // ((02.09) A player's N64 or PS1 version of the other TV family than the host's (RegionClash): in red, its version.)
+      std::string host_version;
+      for (const Netplay::PlayerView& h : v.players)
+        host_version = h.id == 0 ? h.version : host_version;
+      const bool clash = p.id != 0 && RegionClash(v.game.console, p.version, host_version);
       const std::string what = p.id == 0                         ? "The room's game" :
+                               clash                             ? "Another version" :
                                p.game == LobbyGame::Same         ? "Same file" :
                                p.game == LobbyGame::Different    ? "Another version" :
                                p.game == LobbyGame::Asking       ? "Another version, choosing" :
                                p.game == LobbyGame::Missing      ? (p.me ? "Not in your games" : "Hasn't got the game") :
                                                                    "Looking for the game...";
-      const bool versioned = p.game != LobbyGame::Missing && p.game != LobbyGame::Looking && !p.version.empty();
+      const bool versioned =
+          clash || (p.game != LobbyGame::Missing && p.game != LobbyGame::Looking && !p.version.empty());
       const uint32_t color = p.id == 0                      ? theme.text :
+                             clash                          ? RED :
                              p.game == LobbyGame::Same      ? GREEN :
                              p.game == LobbyGame::Missing   ? RED :
                              p.game == LobbyGame::Looking   ? theme.text :
@@ -14194,6 +18273,12 @@ void Menu::Impl::DrawChatBox(ImDrawList* dl, const Netplay::View& v, float x0, f
     const ImU32 who = it->mine ? Rgba(theme.wave, a) : Rgba(COLOURS[std::clamp(it->from, 0, 3)], a);
     NetplayUi::DrawChatLine(dl, m_font, m_bold, 26, 34.0f, line, ImVec2(x0 + 18, y), who,
                             Rgba(theme.text, (it->phrase ? 0.95f : 0.9f) * a));
+    // ((02.15) A friend's line: its mark in the margin before it.)
+    for (const Netplay::PlayerView& pv : v.players)
+    {
+      if (!it->mine && pv.id == it->from && Friends::IsFriend(pv.friend_code))
+        DrawFriendMark(dl, x0 + 1.0f, y + 17.0f, 16.0f, a);
+    }
   }
   dl->PopClipRect();
   if (v.watching)
@@ -14318,6 +18403,127 @@ bool Menu::Impl::PickerAction(const std::string& action)
     ShowToast("Muted in the world chat (Online Settings: Muted in the World Chat)", 0);
     Play("confirm");
   }
+  else if (action.rfind("fact:", 0) == 0)  // ((01.92) the friends: "fact:<action>:<code>")
+  {
+    const size_t colon = action.find(':', 5);
+    const std::string what = action.substr(5, colon - 5), code = action.substr(colon + 1);
+    const NetProto::FriendAction act = what == "accept"  ? NetProto::FriendAction::Accept :
+                                       what == "decline" ? NetProto::FriendAction::Decline :
+                                       what == "remove"  ? NetProto::FriendAction::Remove :
+                                       what == "cancel"  ? NetProto::FriendAction::Cancel :
+                                                           NetProto::FriendAction::Request;
+    Friends::Act(act, code);
+    Log("friends: " + what + " " + code);
+    Play("confirm");
+  }
+  else if (action.rfind("finvitemark:", 0) == 0 || action == "finviteall")  // ((01.92) our room's Invite Friends)
+  {
+    const Netplay::View v = Netplay::GetView();
+    std::vector<std::string> codes;
+    if (action == "finviteall")
+    {
+      for (const NetProto::FriendEntry& e : Friends::GetView().lists[static_cast<int>(NetProto::FriendListKind::Friends)])
+      {
+        if (e.online && std::find(m_room_invited.begin(), m_room_invited.end(), e.code) == m_room_invited.end())
+          codes.push_back(e.code);
+      }
+    }
+    else
+      codes.push_back(action.substr(12));
+    for (const std::string& code : codes)
+    {
+      Friends::Invite(code, v.code, v.together ? std::string() : v.game.console, v.together ? std::string() : v.game.title);
+      if (std::find(m_room_invited.begin(), m_room_invited.end(), code) == m_room_invited.end())
+        m_room_invited.push_back(code);
+    }
+    Log("friends: " + std::to_string(codes.size()) + " friend(s) invited to our room " + v.code);
+    Play("confirm");
+    if (action != "finviteall")
+      OpenInviteFriends(m_room_picker.selected);  // (open again: the next one ticked)
+  }
+  else if (action.rfind("fmsg:", 0) == 0)  // ((02.02) "fmsg:<code>:<nickname>": a message to a friend)
+  {
+    const size_t colon = action.find(':', 5);
+    const std::string code = action.substr(5, colon - 5);
+    const std::string nick = colon == std::string::npos ? std::string() : action.substr(colon + 1);
+    AskText(PS4Lang::T("Message to " + nick), "",
+            [this, code, nick](const std::string& typed) {
+              if (typed.empty())
+                return;
+              Friends::SendMessage(code, nick, typed);
+              Log("friends: a message to " + nick);
+              m_friends_sub = SUB_CHATS;  // ((02.04) its conversation shown)
+              m_chat_focus = code;
+              Play("confirm");
+            },
+            static_cast<uint32_t>(NetProto::MAX_FRIEND_MESSAGE), TextKeyboard::Mode::Chat,
+            "Only your friend reads it. EmuSuNi's server passes it on and keeps nothing.");
+  }
+  else if (action.rfind("finvite:", 0) == 0)  // (to our room, open)
+  {
+    const Netplay::View v = Netplay::GetView();
+    Friends::Invite(action.substr(8), v.code, v.together ? std::string() : v.game.console,
+                    v.together ? std::string() : v.game.title);
+    Play("confirm");
+  }
+  else if (action.rfind("fchallenge:", 0) == 0)  // ("fchallenge:<code>:<nickname>": a room for a game, then invited)
+  {
+    const size_t colon = action.find(':', 11);
+    m_friend_challenge = action.substr(11, colon - 11);
+    m_friend_challenge_nick = colon == std::string::npos ? std::string() : action.substr(colon + 1);
+    m_friend_challenge_at = m_time;
+    ShowToast("Make a room: your friend is invited to it", 0, 3.0f);
+    if (!AskCloseRoom(false, [this] { OpenSettingPanel(SET_OL_CREATE); }))
+      OpenSettingPanel(SET_OL_CREATE);
+  }
+  else if (action.rfind("finv:", 0) == 0)  // ("finv:yes|no:<id>:<code>[:<room>]": an invitation answered)
+  {
+    std::vector<std::string> parts;
+    for (size_t at = 0; at <= action.size();)
+    {
+      const size_t colon = std::min(action.find(':', at), action.size());
+      parts.push_back(action.substr(at, colon - at));
+      at = colon + 1;
+    }
+    if (parts.size() >= 4)
+    {
+      Friends::Notice n;
+      n.id = static_cast<uint32_t>(std::strtoul(parts[2].c_str(), nullptr, 10));
+      n.code = parts[3];
+      n.room = parts.size() > 4 ? parts[4] : std::string();
+      const bool yes = parts[1] == "yes";
+      Friends::AnswerInvite(n.id, n.code, yes);
+      if (yes && !n.room.empty())
+        JoinFriendRoom(n);
+      Play(yes ? "confirm" : "back");
+    }
+  }
+  else if (action.rfind("fchatdel:", 0) == 0)  // ((02.04) "fchatdel:<code>:<nickname>": asked first)
+  {
+    const size_t colon = action.find(':', 9);
+    const std::string code = action.substr(9, colon - 9);
+    const std::string nick = colon == std::string::npos ? std::string() : action.substr(colon + 1);
+    RoomPicker& p = m_room_picker;
+    p = RoomPicker();
+    p.title = PS4Lang::T("Delete the conversation with " + nick + "?");
+    p.items = {"Delete", "Cancel"};
+    p.actions = {"fchatdel!:" + code, "fchatkeep"};
+    p.raw = {false, false};
+    p.selected = 1;
+    p.open = true;
+    Play("menu");
+  }
+  else if (action.rfind("fchatdel!:", 0) == 0)
+  {
+    const bool deleted = Friends::DeleteChat(action.substr(10));
+    ShowToast(deleted ? "Conversation deleted" : "The conversation couldn't be deleted", 0);
+    m_chats_index = 0;
+    Play(deleted ? "confirm" : "error");
+  }
+  else if (action == "fchatkeep")
+  {
+    Play("back");
+  }
   else if (action.rfind("wreport:", 0) == 0)
   {
     Netplay::WorldReport(static_cast<uint32_t>(std::strtoul(action.c_str() + 8, nullptr, 10)));
@@ -14340,13 +18546,18 @@ void Menu::Impl::DrawOnlinePages(ImDrawList* dl, float alpha, float x0, float x1
   constexpr float CHIP_H = 38.0f, CHIP_FONT = 22.0f, GLYPH_H = 34.0f, BADGE = 18.0f;
   const ImU32 plain = light ? Rgba(0xFFFFFF, alpha * 0.55f) : Rgba(0x000000, alpha * 0.22f);
   const Netplay::WorldChatView world = Netplay::GetWorldChat();
-  static const char* const NAMES[] = {"Rooms", "Chat", "Most Played", "Players", "ELO Ranking"};
+  const Friends::View friends = Friends::GetView();
+  static const char* const NAMES[] = {"Rooms",       "Chat",    "Most Played", "Players",
+                                      "ELO Ranking", "Friends", "Connected"};
   float x = x0;
   x += PS4Glyphs::Draw(dl, m_bold, "L2", x, y + CHIP_H * 0.5f, GLYPH_H, alpha) + 12.0f;
   for (int i = 0; i < ONLINE_PAGES && x < x1; i++)
   {
     const bool on = i == m_online_page;
-    const int unread = i == PAGE_CHAT && !on && world.on ? std::min(world.unread, 99) : 0;
+    const int unread = i == PAGE_CHAT && !on && world.on ? std::min(world.unread, 99) :
+                       i == PAGE_FRIENDS && !on ?  // ((01.92); (02.04) the chats' messages not read too)
+                           std::min(friends.incoming + friends.invites + Friends::ChatsUnread(), 99) :
+                                                  0;
     const std::string badge = unread > 0 ? std::to_string(unread) : std::string();
     const float badge_w = badge.empty() ? 0.0f : TextWidth(m_bold, BADGE, badge) + 18.0f;
     const float w = TextWidth(m_bold, CHIP_FONT, NAMES[i]) + 30.0f + (badge.empty() ? 0.0f : badge_w + 8.0f);
@@ -14463,6 +18674,8 @@ void Menu::Impl::DrawWorldChat(ImDrawList* dl, float alpha, float x0, float x1, 
     NetplayUi::DrawChatLine(dl, m_font, m_bold, 26, 34.0f, line, ImVec2(x0 + 18.0f, yy),
                             l.mine ? Rgba(theme.wave, alpha) : Rgba(colour_of(l.code), alpha),
                             Rgba(theme.text, 0.92f * alpha));
+    if (!l.mine && Friends::IsFriend(l.code))
+      DrawFriendMark(dl, x0 + 1.0f, yy + 17.0f, 16.0f, alpha);  // ((02.15) a friend's line: its mark in the margin)
   }
   // ((01.24) Above the oldest line, when it shows: the older ones coming, or none left.)
   if (i < 0 && yy - 40.0f > top && (world.older_loading || world.older_done))
@@ -14554,6 +18767,1086 @@ void Menu::Impl::DrawPlayersTable(ImDrawList* dl, float alpha, float x0, float x
     else
       raw(m_bold, 22, ImVec2(col_console, ty), Rgba(theme.text, alpha * 0.85f), console);
   }
+}
+
+// ---- (01.92, the owner: "crear un sistema de amigos, enviar solicitudes de amistad a los que voy jugando en línea y
+// poder desafiarlos o invitarlos a jugar, que diga si está online o no") The friends (src/Friends.h) ----
+
+// The page's rows: each section's title, then its players - invitations, requests for us, the friends (those online
+// first), our requests, the players played with lately.
+std::vector<Menu::Impl::FriendRow> Menu::Impl::FriendRows() const
+{
+  const Friends::View v = Friends::GetView();
+  std::vector<FriendRow> rows;
+  const auto section = [&](int kind, const std::string& title) {
+    const auto& list = v.lists[kind];
+    if (list.empty())
+      return;
+    FriendRow head;
+    head.header = title;
+    rows.push_back(head);
+    for (const NetProto::FriendEntry& e : list)
+    {
+      FriendRow r;
+      r.kind = kind;
+      r.e = e;
+      rows.push_back(r);
+    }
+  };
+  int online = 0;
+  for (const NetProto::FriendEntry& e : v.lists[static_cast<int>(NetProto::FriendListKind::Friends)])
+    online += e.online ? 1 : 0;
+  // ((02.04) By the page's tab: Requests - the invitations first, then the requests for us, then ours -, Friends -
+  // those online first -, Recent - the search's finds, then those played with lately. Chats: its own (DrawFriendChats);
+  // until 02.04 its last messages were a section here, while the app ran.)
+  if (m_friends_sub == SUB_REQUESTS)
+  {
+    section(static_cast<int>(NetProto::FriendListKind::Invites), "Invitations");
+    section(static_cast<int>(NetProto::FriendListKind::Incoming), "Friend Requests");
+    section(static_cast<int>(NetProto::FriendListKind::Outgoing), "Requests Sent");
+    return rows;
+  }
+  if (m_friends_sub == SUB_FRIENDS)
+  {
+    const int kind = static_cast<int>(NetProto::FriendListKind::Friends);
+    std::vector<NetProto::FriendEntry> list = v.lists[kind];
+    std::stable_partition(list.begin(), list.end(), [](const NetProto::FriendEntry& e) { return e.online; });
+    if (!list.empty())
+    {
+      FriendRow head;
+      head.header = PS4Lang::T("Friends (" + std::to_string(online) + " online)");
+      rows.push_back(head);
+    }
+    for (const NetProto::FriendEntry& e : list)
+    {
+      FriendRow r;
+      r.kind = kind;
+      r.e = e;
+      rows.push_back(r);
+    }
+    return rows;
+  }
+  if (m_friends_sub != SUB_RECENT)
+    return rows;
+  // ((02.02, the owner: "un buscador de usuarios para agregar a amigos") Square's search: what it found.)
+  if (!v.search.empty())
+  {
+    const int kind = static_cast<int>(NetProto::FriendListKind::Search);
+    if (v.lists[kind].empty())
+    {
+      FriendRow head;
+      head.header = PS4Lang::T(v.listed[kind] ? "Nobody found: " + v.search : "Searching: " + v.search);
+      rows.push_back(head);
+    }
+    else
+      section(kind, PS4Lang::T("Found: " + v.search));
+  }
+  section(static_cast<int>(NetProto::FriendListKind::Recent), "Played Recently");
+  return rows;
+}
+
+// ((02.04) The page's tabs under the pages' ones - the one shown lit -: how many chat messages not read, how many
+// requests and invitations for us.)
+void Menu::Impl::DrawFriendSubs(ImDrawList* dl, float alpha, float x0, float x1, float y)
+{
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  constexpr float CHIP_H = 34.0f, CHIP_FONT = 20.0f, BADGE = 16.0f;
+  const Friends::View v = Friends::GetView();
+  static const char* const NAMES[] = {"Chats", "Friends", "Recent", "Requests"};
+  const int counts[] = {Friends::ChatsUnread(), 0, 0, v.incoming + v.invites};
+  float x = x0;
+  for (int i = 0; i < FRIENDS_SUBS && x < x1; i++)
+  {
+    const bool on = i == m_friends_sub;
+    const std::string badge = counts[i] > 0 && !on ? std::to_string(std::min(counts[i], 99)) : std::string();
+    const float badge_w = badge.empty() ? 0.0f : TextWidth(m_bold, BADGE, badge) + 16.0f;
+    const float w = TextWidth(m_bold, CHIP_FONT, NAMES[i]) + 28.0f + (badge.empty() ? 0.0f : badge_w + 6.0f);
+    const ImVec2 p0(x, y), p1(x + w, y + CHIP_H);
+    if (on)
+    {
+      dl->AddRectFilled(p0, p1, Rgba(theme.wave, alpha * 0.35f), 8.0f);
+      dl->AddRect(p0, p1, Rgba(theme.wave, alpha * 0.9f), 8.0f, 0, 2.0f);
+    }
+    else
+    {
+      dl->AddRectFilled(p0, p1, light ? Rgba(0xFFFFFF, alpha * 0.5f) : Rgba(0x000000, alpha * 0.2f), 8.0f);
+    }
+    Text(dl, m_bold, CHIP_FONT, ImVec2(x + 14.0f, y + (CHIP_H - CHIP_FONT) * 0.5f - 2.0f),
+         Rgba(theme.text, alpha * (on ? 1.0f : 0.7f)), NAMES[i], false);
+    if (!badge.empty())
+    {
+      const float bx = x + w - badge_w - 8.0f;
+      dl->AddRectFilled(ImVec2(bx, y + 7.0f), ImVec2(bx + badge_w, y + CHIP_H - 7.0f), Rgba(0xE0453A, alpha), 10.0f);
+      dl->AddText(m_bold, BADGE, ImVec2(bx + 8.0f, y + (CHIP_H - BADGE) * 0.5f - 1.0f), Rgba(0xFFFFFF, alpha),
+                  badge.c_str());
+    }
+    x += w + 10.0f;
+  }
+  // ((02.06, the owner) Beside Requests, how to go through them: Cross + L2, the arrows, Cross + R2 - when it fits.)
+  constexpr float GLYPH_H = 26.0f, PLUS = 20.0f, ARROW = 9.0f;
+  const float plus_w = TextWidth(m_bold, PLUS, "+") + 6.0f;
+  const float need = 4.0f + 2.0f * (PS4Glyphs::Width("Cross", GLYPH_H) + plus_w) + PS4Glyphs::Width("L2", GLYPH_H) +
+                     PS4Glyphs::Width("R2", GLYPH_H) + 4.0f * ARROW + 30.0f;
+  if (x + need > x1)
+    return;
+  const float cy = y + CHIP_H * 0.5f;
+  const ImU32 ink = Rgba(theme.text, alpha * 0.75f);
+  const auto glyph = [&](const char* name) { x += PS4Glyphs::Draw(dl, m_bold, name, x, cy, GLYPH_H, alpha * 0.9f); };
+  const auto plus = [&] {
+    Text(dl, m_bold, PLUS, ImVec2(x + 3.0f, cy - PLUS * 0.5f - 2.0f), ink, "+", false);
+    x += plus_w;
+  };
+  const auto arrow = [&](bool right) {
+    const float l = x, r = x + ARROW * 1.6f;
+    if (right)
+      dl->AddTriangleFilled(ImVec2(l, cy - ARROW), ImVec2(l, cy + ARROW), ImVec2(r, cy), ink);
+    else
+      dl->AddTriangleFilled(ImVec2(r, cy - ARROW), ImVec2(r, cy + ARROW), ImVec2(l, cy), ink);
+    x = r;
+  };
+  x += 4.0f;
+  glyph("Cross");
+  plus();
+  glyph("L2");
+  x += 8.0f;
+  arrow(false);
+  x += 6.0f;
+  arrow(true);
+  x += 8.0f;
+  glyph("Cross");
+  plus();
+  glyph("R2");
+}
+
+// ((02.04, the owner: «estilo Messenger») Chats: on the left the people chatted with - nickname, the newest message,
+// those not read -, the newest first; on the right the selected one's conversation, the newest at the bottom (read as
+// it shows: UpdateFriends). Cross: write to them (a friend online: the server passes it on to a friend online only)
+// or delete the conversation.
+void Menu::Impl::DrawFriendChats(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom)
+{
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  const std::vector<Friends::Chat> chats = Friends::Chats();
+  const ImU32 dim = Rgba(theme.text, 0.6f * alpha);
+  if (chats.empty())
+  {
+    const std::string wrapped =
+        WrapText(m_font, 26,
+                 PS4Lang::T("No chats yet: send a message to a friend from Friends, or wait for theirs. The last 200 "
+                            "messages with each friend are kept on this PS4."),
+                 std::min(1100.0f, x1 - x0 - 80.0f));
+    std::stringstream lines(wrapped);
+    float at = y + std::min(150.0f, (bottom - y) * 0.3f);
+    for (std::string one; std::getline(lines, one); at += 36.0f)
+      dl->AddText(m_font, 26, ImVec2((x0 + x1 - TextWidth(m_font, 26, one)) * 0.5f, at), dim, one.c_str());
+    return;
+  }
+  if (!m_chat_focus.empty())
+  {
+    for (size_t i = 0; i < chats.size(); i++)
+    {
+      if (chats[i].code == m_chat_focus)
+        m_chats_index = static_cast<int>(i);
+    }
+    m_chat_focus.clear();
+  }
+  m_chats_index = std::clamp(m_chats_index, 0, static_cast<int>(chats.size()) - 1);
+  const Friends::Chat& open = chats[static_cast<size_t>(m_chats_index)];
+  // The people (the selected one in view).
+  const float list_x1 = x0 + std::min(560.0f, (x1 - x0) * 0.36f);
+  constexpr float ROW_H = 78.0f;
+  const int visible = std::max(1, static_cast<int>((bottom - y) / ROW_H));
+  const int first = std::clamp(m_chats_index - visible / 3, 0, std::max(0, static_cast<int>(chats.size()) - visible));
+  float ry = y;
+  for (int i = first; i < static_cast<int>(chats.size()) && ry + ROW_H <= bottom + 4.0f; i++, ry += ROW_H)
+  {
+    const Friends::Chat& c = chats[static_cast<size_t>(i)];
+    const bool sel = i == m_chats_index;
+    const ImVec2 r0(x0, ry), r1(list_x1, ry + ROW_H - 8.0f);
+    dl->AddRectFilled(r0, r1, sel ? Rgba(theme.wave, alpha * 0.22f) :
+                                    light ? Rgba(0xFFFFFF, alpha * 0.5f) : Rgba(0x000000, alpha * 0.2f), 12.0f);
+    if (sel)
+      dl->AddRect(r0, r1, Rgba(theme.wave, alpha), 12.0f, 0, 2.0f);
+    float name_right = list_x1 - 16.0f;
+    if (c.unread > 0 && !sel)
+    {
+      const std::string n = std::to_string(std::min(c.unread, 99));
+      const float bw = TextWidth(m_bold, 18, n) + 18.0f;
+      dl->AddRectFilled(ImVec2(name_right - bw, ry + 12.0f), ImVec2(name_right, ry + 38.0f), Rgba(0xE0453A, alpha),
+                        13.0f);
+      dl->AddText(m_bold, 18, ImVec2(name_right - bw + 9.0f, ry + 15.0f), Rgba(0xFFFFFF, alpha), n.c_str());
+      name_right -= bw + 10.0f;
+    }
+    const std::string nick = Fit(m_bold, 26, c.nick, name_right - x0 - 20.0f);
+    dl->AddText(m_bold, 26, ImVec2(x0 + 16.0f, ry + 8.0f), Rgba(theme.text, alpha), nick.c_str());
+    const std::string last = Fit(m_font, 21, c.last_mine ? PS4Lang::T("You: " + c.last) : c.last, list_x1 - x0 - 32.0f);
+    dl->AddText(m_font, 21, ImVec2(x0 + 16.0f, ry + 40.0f), c.unread > 0 && !sel ? Rgba(theme.text, alpha) : dim,
+                last.c_str());
+  }
+  // The conversation: its friend (online or not), then its messages from the bottom up.
+  const float px0 = list_x1 + 18.0f;
+  dl->AddRectFilled(ImVec2(px0, y), ImVec2(x1, bottom), light ? Rgba(0x000000, 0.05f * alpha) : Rgba(0xFFFFFF, 0.05f * alpha),
+                    12.0f);
+  bool online = false;
+  for (const NetProto::FriendEntry& e : Friends::GetView().lists[static_cast<int>(NetProto::FriendListKind::Friends)])
+    online = online || (e.code == open.code && e.online);
+  const uint32_t GREEN = light ? 0x1E7F46 : 0x5BD38A;
+  dl->AddCircleFilled(ImVec2(px0 + 24.0f, y + 26.0f), 8.0f, online ? Rgba(GREEN, alpha) : Rgba(theme.text, alpha * 0.25f));
+  dl->AddText(m_bold, 26, ImVec2(px0 + 42.0f, y + 11.0f), Rgba(theme.text, alpha), open.nick.c_str());
+  const std::string state = PS4Lang::T(online ? std::string("Online: Cross to write") :
+                                                std::string("Offline: a message reaches a friend online"));
+  const float sw = TextWidth(m_font, 21, state);
+  dl->AddText(m_font, 21, ImVec2(x1 - sw - 16.0f, y + 15.0f), dim, state.c_str());
+  dl->AddLine(ImVec2(px0 + 12.0f, y + 50.0f), ImVec2(x1 - 12.0f, y + 50.0f), Rgba(theme.text, alpha * 0.12f), 1.5f);
+  const std::vector<Friends::ChatLine> lines = Friends::ChatLines(open.code);
+  const float wrap_w = x1 - px0 - 40.0f;
+  float yy = bottom - 12.0f;
+  dl->PushClipRect(ImVec2(px0, y + 54.0f), ImVec2(x1, bottom - 4.0f), true);
+  for (int i = static_cast<int>(lines.size()) - 1; i >= 0 && yy > y + 54.0f; i--)
+  {
+    const Friends::ChatLine& l = lines[static_cast<size_t>(i)];
+    const NetplayUi::ChatLine line =
+        NetplayUi::LayoutChatLine(m_font, m_bold, 24, 32.0f, l.mine ? PS4Lang::T("You") : l.nick, l.text, wrap_w);
+    yy -= line.height + 8.0f;
+    NetplayUi::DrawChatLine(dl, m_font, m_bold, 24, 32.0f, line, ImVec2(px0 + 20.0f, yy),
+                            l.mine ? Rgba(theme.wave, alpha) : Rgba(GREEN, alpha), Rgba(theme.text, 0.92f * alpha));
+  }
+  dl->PopClipRect();
+}
+
+// ((02.04) Chats' buttons: Up / Down the people, Cross what to do with the selected one.)
+bool Menu::Impl::FriendChatsInput(uint32_t pressed)
+{
+  const std::vector<Friends::Chat> chats = Friends::Chats();
+  const int n = static_cast<int>(chats.size());
+  if (pressed & (BTN_UP | BTN_DOWN))
+  {
+    const uint32_t button = (pressed & BTN_UP) ? BTN_UP : BTN_DOWN;
+    const int to = n == 0 ? 0 : MenuNav::Step(m_chats_index, button == BTN_UP ? -1 : 1, n, Fresh(button));
+    if (to != m_chats_index)
+    {
+      m_chats_index = to;
+      Play("move");
+    }
+    return true;
+  }
+  if (!(pressed & BTN_CROSS))
+    return false;
+  if (n == 0)
+  {
+    Play("error");
+    return true;
+  }
+  const Friends::Chat& c = chats[static_cast<size_t>(std::clamp(m_chats_index, 0, n - 1))];
+  bool online = false;
+  for (const NetProto::FriendEntry& e : Friends::GetView().lists[static_cast<int>(NetProto::FriendListKind::Friends)])
+    online = online || (e.code == c.code && e.online);
+  RoomPicker& p = m_room_picker;
+  p = RoomPicker();
+  p.title = c.nick;
+  const auto add = [&](const char* item, const std::string& action) {
+    p.items.push_back(item);
+    p.actions.push_back(action);
+    p.raw.push_back(false);
+  };
+  if (online)
+    add("Write a Message", "fmsg:" + c.code + ":" + c.nick);
+  add("Delete Conversation", "fchatdel:" + c.code + ":" + c.nick);
+  p.open = true;
+  Play("menu");
+  return true;
+}
+
+// What a row says of its player, by its section: a friend's status (online - and what it plays -, offline), a request,
+// an invitation's game, when we played.
+static std::string FriendStatusText(int kind, const NetProto::FriendEntry& e)
+{
+  using NetProto::FriendActivity;
+  using NetProto::FriendListKind;
+  const auto ago = [](uint32_t seconds) {
+    if (seconds == 0xFFFFFFFF)
+      return std::string();
+    const uint32_t minutes = seconds / 60, hours = minutes / 60, days = hours / 24;
+    return days > 0    ? PS4Lang::T(std::to_string(days) + " d ago") :
+           hours > 0   ? PS4Lang::T(std::to_string(hours) + " h ago") :
+           minutes > 0 ? PS4Lang::T(std::to_string(minutes) + " min ago") :
+                         PS4Lang::T("just now");
+  };
+  switch (static_cast<FriendListKind>(kind))
+  {
+  case FriendListKind::Connected:  // (always online: what it does)
+  case FriendListKind::Friends:
+    if (!e.online)
+      return PS4Lang::T("Offline");
+    switch (static_cast<FriendActivity>(e.activity))
+    {
+    case FriendActivity::Room:
+      return PS4Lang::T("In a room");
+    case FriendActivity::Playing:
+      return e.game.empty() ? PS4Lang::T("Playing") : PS4Lang::T("Playing " + e.game);
+    case FriendActivity::Online:
+      return e.game.empty() ? PS4Lang::T("Playing online") : PS4Lang::T("Playing online: " + e.game);
+    case FriendActivity::Watching:
+      return PS4Lang::T("Watching a match");
+    default:
+      return PS4Lang::T("Online");
+    }
+  case FriendListKind::Incoming:
+    return PS4Lang::T("Wants to be your friend");
+  case FriendListKind::Outgoing:
+    return std::string(PS4Lang::T("Request sent")) + "  ·  " + ago(e.seconds);
+  case FriendListKind::Recent:
+  {
+    const std::string relation = e.relation == 1 ? PS4Lang::T("Friend") :
+                                 e.relation == 2 ? PS4Lang::T("Request sent") :
+                                 e.relation == 3 ? PS4Lang::T("Wants to be your friend") :
+                                                   std::string();
+    std::string text = e.game.empty() ? ago(e.seconds) : e.game + "  ·  " + ago(e.seconds);
+    return relation.empty() ? text : relation + "  ·  " + text;
+  }
+  case FriendListKind::Invites:
+    return e.game.empty() ? PS4Lang::T("Invites you to their room") : PS4Lang::T("Invites you to play " + e.game);
+  case FriendListKind::Search:  // ((02.02) online or not, and what we are to each other)
+  {
+    const std::string relation = e.relation == 1 ? PS4Lang::T("Friend") :
+                                 e.relation == 2 ? PS4Lang::T("Request sent") :
+                                 e.relation == 3 ? PS4Lang::T("Wants to be your friend") :
+                                                   std::string();
+    const std::string state = e.online ? PS4Lang::T("Online") : std::string();
+    return relation.empty() ? state : state.empty() ? relation : relation + "  ·  " + state;
+  }
+  default:
+    break;
+  }
+  return std::string();
+}
+
+void Menu::Impl::DrawFriendsTable(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom)
+{
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  const Friends::View v = Friends::GetView();
+  const uint32_t GREEN = light ? 0x1E7F46 : 0x5BD38A;
+  const auto raw = [dl](ImFont* font, float size, ImVec2 at, ImU32 color, const std::string& text) {
+    dl->AddText(font, size, at, color, text.c_str());
+  };
+  // Our code (what a friend types to add us) and how to add one by its code.
+  const std::string mine =
+      v.code.empty() ? PS4Lang::T("Your friend code: ...") : PS4Lang::T("Your friend code: " + v.code);
+  raw(m_bold, 26, ImVec2(x0 + 2.0f, y), Rgba(theme.wave, alpha), mine);
+  const std::string add = PS4Lang::T("Add by Code");
+  const float add_w = TextWidth(m_font, 22, add);
+  PS4Glyphs::Draw(dl, m_bold, "Triangle", x1 - add_w - 44.0f, y + 15.0f, 30.0f, alpha * 0.8f);
+  raw(m_font, 22, ImVec2(x1 - add_w - 4.0f, y + 3.0f), Rgba(theme.text, alpha * 0.75f), add);
+  y += 50.0f;
+  // ((02.04) The page's tabs; Chats its own layout.)
+  DrawFriendSubs(dl, alpha, x0, x1, y);
+  y += 50.0f;
+  if (m_friends_sub == SUB_CHATS)
+  {
+    DrawFriendChats(dl, alpha, x0, x1, y, bottom);
+    return;
+  }
+  const float cx = (x0 + x1) * 0.5f;
+  const std::vector<FriendRow> rows = FriendRows();
+  if (rows.empty())
+  {
+    const float cy = y + std::min(150.0f, (bottom - y) * 0.3f);
+    DrawCategoryIcon(dl, Category::Online, ImVec2(cx, cy), 84.0f, Rgba(theme.text, alpha * 0.22f));
+    // (A server before 01.92 never answers: said after a few seconds.)
+    const std::string& line = PS4Lang::T(
+        !v.answered && v.asked_for > 12.0 ? "Friends aren't on EmuSuNi's server yet" :
+        !v.answered                       ? "Connecting to your friends..." :
+        m_friends_sub == SUB_REQUESTS     ? "No requests or invitations" :
+        m_friends_sub == SUB_RECENT       ? "Nobody played with lately: Square finds players by their nickname" :
+                                            "No friends yet: send a request to a player you played with, or add a "
+                                            "friend by their code");
+    const std::string wrapped = WrapText(m_bold, 28, line, std::min(1100.0f, x1 - x0 - 80.0f));
+    std::stringstream lines(wrapped);
+    float at = cy + 62.0f;
+    for (std::string one; std::getline(lines, one); at += 38.0f)
+      raw(m_bold, 28, ImVec2(cx - TextWidth(m_bold, 28, one) * 0.5f, at), Rgba(theme.text, alpha * 0.85f), one);
+    return;
+  }
+  // The selectable rows (the players'); the selected one in view.
+  std::vector<int> selectable;
+  for (size_t i = 0; i < rows.size(); i++)
+  {
+    if (rows[i].kind >= 0)
+      selectable.push_back(static_cast<int>(i));
+  }
+  m_friends_index = std::clamp(m_friends_index, 0, std::max(0, static_cast<int>(selectable.size()) - 1));
+  const int selected_row = selectable.empty() ? -1 : selectable[static_cast<size_t>(m_friends_index)];
+  constexpr float ROW_H = 58.0f, HEAD_H = 44.0f;
+  const auto row_h = [&](const FriendRow& r) { return r.kind < 0 ? HEAD_H : ROW_H; };
+  // (The first row drawn: the selected one about a third down when the list is longer than the box.)
+  int first = 0;
+  {
+    float above = 0.0f;
+    for (int i = selected_row; i > 0; i--)
+    {
+      above += row_h(rows[static_cast<size_t>(i - 1)]);
+      if (above > (bottom - y) * 0.35f)
+      {
+        first = i;
+        break;
+      }
+    }
+  }
+  const float col_status = x0 + (x1 - x0) * 0.46f;
+  for (int i = first; i < static_cast<int>(rows.size()) && y + row_h(rows[static_cast<size_t>(i)]) <= bottom; i++)
+  {
+    const FriendRow& r = rows[static_cast<size_t>(i)];
+    if (r.kind < 0)
+    {
+      Text(dl, m_bold, 22, ImVec2(x0 + 8.0f, y + 12.0f), Rgba(theme.text, alpha * 0.55f), r.header, false);
+      dl->AddLine(ImVec2(x0, y + HEAD_H - 4.0f), ImVec2(x1, y + HEAD_H - 4.0f), Rgba(theme.text, alpha * 0.10f),
+                  1.5f);
+      y += HEAD_H;
+      continue;
+    }
+    const bool sel = i == selected_row;
+    const ImVec2 r0(x0, y), r1(x1, y + ROW_H - 8.0f);
+    dl->AddRectFilled(r0, r1, sel ? Rgba(theme.wave, alpha * 0.22f) :
+                                    light ? Rgba(0xFFFFFF, alpha * 0.5f) : Rgba(0x000000, alpha * 0.2f), 12.0f);
+    if (sel)
+      dl->AddRect(r0, r1, Rgba(theme.wave, alpha), 12.0f, 0, 2.0f);
+    const float ty = y + (ROW_H - 8.0f - 30.0f) * 0.5f;
+    // A friend's dot: green online, grey offline.
+    if (r.kind == static_cast<int>(NetProto::FriendListKind::Friends))
+      dl->AddCircleFilled(ImVec2(x0 + 30.0f, ty + 15.0f), 9.0f,
+                          r.e.online ? Rgba(GREEN, alpha) : Rgba(theme.text, alpha * 0.25f));
+    const float nx = x0 + 56.0f;
+    const std::string nick = Fit(m_font, 28, r.e.nick.empty() ? std::string("-") : r.e.nick, col_status - nx - 70.0f);
+    raw(m_font, 28, ImVec2(nx, ty - 2.0f), Rgba(theme.text, alpha), nick);
+    DrawCountryTag(dl, nx + TextWidth(m_font, 28, nick) + 12.0f, ty + 15.0f, r.e.country, 18.0f, alpha);
+    const std::string status =
+        Fit(m_font, 24, r.kind == MESSAGE_ROW ? (r.mine ? PS4Lang::T("You: " + r.text) : r.text) :
+                                                FriendStatusText(r.kind, r.e),
+            x1 - col_status - 16.0f);
+    const bool lit = (r.kind == static_cast<int>(NetProto::FriendListKind::Friends) && r.e.online) ||
+                     r.kind == static_cast<int>(NetProto::FriendListKind::Invites) ||
+                     r.kind == static_cast<int>(NetProto::FriendListKind::Incoming);
+    raw(m_font, 24, ImVec2(col_status, ty + 1.0f),
+        lit ? Rgba(r.kind == static_cast<int>(NetProto::FriendListKind::Friends) ? GREEN : theme.wave, alpha) :
+              Rgba(theme.text, alpha * 0.7f),
+        status);
+    y += ROW_H;
+  }
+}
+
+// A row's actions (the picker): an invitation's, a request's, a friend's, ours, a player played with.
+void Menu::Impl::OpenFriendActions(const FriendRow& row)
+{
+  using NetProto::FriendListKind;
+  RoomPicker& p = m_room_picker;
+  p = RoomPicker();
+  p.title = row.e.nick.empty() ? row.e.code : row.e.nick;
+  const std::string& code = row.e.code;
+  const auto add = [&](const char* item, const std::string& action) {
+    p.items.push_back(item);
+    p.actions.push_back(action);
+    p.raw.push_back(false);
+  };
+  int kind = row.kind;
+  const Netplay::View view = Netplay::GetView();
+  const bool room_open = view.phase == Netplay::Phase::Room && !view.code.empty();
+  // ((02.02) A message: answer it.)
+  if (kind == MESSAGE_ROW)
+  {
+    add("Reply", "fmsg:" + code + ":" + row.e.nick);
+    p.open = true;
+    Play("menu");
+    return;
+  }
+  // ((01.92) Connected: invite or challenge anyone there first; then a request, as with a player played with.)
+  if (kind == static_cast<int>(FriendListKind::Connected))
+  {
+    if (room_open)
+      add("Invite to My Room", "finvite:" + code);
+    else
+      add("Challenge: Choose a Game", "fchallenge:" + code + ":" + row.e.nick);
+    if (row.e.relation == 1)
+    {
+      p.open = true;
+      Play("menu");
+      return;
+    }
+  }
+  // (A player played with lately, or one in Connected - (02.02) or found by the search -: by what we are to each other.)
+  if (kind == static_cast<int>(FriendListKind::Recent) || kind == static_cast<int>(FriendListKind::Connected) ||
+      kind == static_cast<int>(FriendListKind::Search))
+    kind = row.e.relation == 1 ? static_cast<int>(FriendListKind::Friends) :
+           row.e.relation == 2 ? static_cast<int>(FriendListKind::Outgoing) :
+           row.e.relation == 3 ? static_cast<int>(FriendListKind::Incoming) :
+                                 -1;
+  const Netplay::View v = Netplay::GetView();
+  const bool our_room = v.phase == Netplay::Phase::Room && !v.code.empty();
+  switch (kind)
+  {
+  case static_cast<int>(FriendListKind::Invites):
+    add("Accept and Join", "finv:yes:" + std::to_string(row.e.id) + ":" + code + ":" + row.e.room);
+    add("Decline", "finv:no:" + std::to_string(row.e.id) + ":" + code);
+    break;
+  case static_cast<int>(FriendListKind::Incoming):
+    add("Accept", "fact:accept:" + code);
+    add("Decline", "fact:decline:" + code);
+    break;
+  case static_cast<int>(FriendListKind::Friends):
+    if (our_room)
+      add("Invite to My Room", "finvite:" + code);
+    else
+      add("Challenge: Choose a Game", "fchallenge:" + code + ":" + row.e.nick);
+    if (row.e.online)
+      add("Send a Message", "fmsg:" + code + ":" + row.e.nick);  // ((02.02))
+    add("Remove Friend", "fact:remove:" + code);
+    break;
+  case static_cast<int>(FriendListKind::Outgoing):
+    add("Cancel Request", "fact:cancel:" + code);
+    break;
+  default:
+    add("Send Friend Request", "fact:request:" + code);
+    break;
+  }
+  p.open = true;
+  Play("menu");
+}
+
+// The page's buttons: Up / Down its players, Cross a player's actions, Triangle a friend by code.
+bool Menu::Impl::FriendsInput(uint32_t pressed)
+{
+  if (m_friends_sub == SUB_CHATS && FriendChatsInput(pressed))  // ((02.04))
+    return true;
+  const std::vector<FriendRow> rows = FriendRows();
+  std::vector<int> selectable;
+  for (size_t i = 0; i < rows.size(); i++)
+  {
+    if (rows[i].kind >= 0)
+      selectable.push_back(static_cast<int>(i));
+  }
+  const int n = static_cast<int>(selectable.size());
+  if (pressed & (BTN_UP | BTN_DOWN))
+  {
+    const uint32_t button = (pressed & BTN_UP) ? BTN_UP : BTN_DOWN;
+    const int to = n == 0 ? 0 : MenuNav::Step(m_friends_index, button == BTN_UP ? -1 : 1, n, Fresh(button));
+    if (to != m_friends_index)
+    {
+      m_friends_index = to;
+      Play("move");
+    }
+    return true;
+  }
+  if (pressed & BTN_CROSS)
+  {
+    if (n > 0)
+      OpenFriendActions(rows[static_cast<size_t>(selectable[static_cast<size_t>(std::clamp(m_friends_index, 0, n - 1))])]);
+    else
+      Play("error");
+    return true;
+  }
+  if (pressed & BTN_SQUARE)
+  {
+    // ((02.02, the owner: "un buscador de usuarios para agregar a amigos") Players by their nickname.)
+    AskText(
+        "Search Players", Friends::GetView().search,
+        [this](const std::string& typed) {
+          std::string words = typed;
+          while (!words.empty() && words.back() == ' ')
+            words.pop_back();
+          if (words.size() < NetProto::FRIEND_SEARCH_MIN)
+          {
+            if (!words.empty())
+            {
+              ShowToast("Type 3 letters or more of the nickname", 0);
+              Play("error");
+            }
+            return;
+          }
+          Friends::Search(words);
+          m_friends_index = 0;
+          m_friends_sub = SUB_RECENT;  // ((02.04) what it finds shows there)
+          Play("confirm");
+        },
+        static_cast<uint32_t>(NetProto::MAX_NICK), TextKeyboard::Mode::Plain,
+        "Players online in Connected, and those in the players' ranking, by part of their nickname.");
+    return true;
+  }
+  if (pressed & BTN_TRIANGLE)
+  {
+    AskText(
+        "Add a Friend by Code", "",
+        [this](const std::string& typed) {
+          std::string code;
+          for (const char c : typed)
+          {
+            if (std::isalnum(static_cast<unsigned char>(c)))
+              code += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+          }
+          if (code.empty())
+            return;
+          if (!NetProto::IsPlayerCode(code))
+          {
+            ShowToast("A friend code has 8 letters and numbers", 0);
+            Play("error");
+            return;
+          }
+          Friends::Act(NetProto::FriendAction::Request, code);
+          Log("friends: a request to " + code + " (typed)");
+          Play("confirm");
+        },
+        10, TextKeyboard::Mode::Plain, "Your friend's code: the Online tab's Friends page, on their PS4.");
+    return true;
+  }
+  if (pressed & BTN_CIRCLE)
+    return true;
+  return false;
+}
+
+// Accepting an invitation: our room closed first (asked), then the friend's room joined by its code - none typed.
+void Menu::Impl::JoinFriendRoom(const Friends::Notice& n)
+{
+  if (AskCloseRoom(true, [this, n] { JoinFriendRoom(n); }))
+    return;
+  m_category = static_cast<int>(Category::Online);
+  m_online_page = PAGE_ROOMS;
+  m_online_found = NetProto::LobbyGame::Looking;
+  m_online_game = -1;
+  m_online_library_sent = false;
+  Netplay::Join(n.room, m_data_dir);
+  Log("friends: joining " + n.nick + "'s room " + n.room + " (their invitation)");
+  OpenOnlineRoom();
+}
+
+// (01.92) Every frame: who we are and what we do told to the friends' thread, their news said (an invitation: its
+// notice over the menu), the answers to what we asked, a challenge's invitation once our room is made.
+void Menu::Impl::UpdateFriends()
+{
+  using NetProto::FriendPushKind;
+  using NetProto::FriendResult;
+  if (m_time - m_friends_identity_at > 5.0f)
+  {
+    m_friends_identity_at = m_time;
+    Friends::SetIdentity(Netplay::ChatKeyHex(m_data_dir), Netplay::GetNickname(m_data_dir),
+                         Netplay::ShowCountry(m_data_dir));
+  }
+  {
+    // ((02.15, Gabriel via the owner) Our nickname is another player's (the server keeps names for their first player):
+    // the others see it marked - said once a session for that name; Online Settings' Nickname says it too.)
+    const Friends::View fv = Friends::GetView();
+    if (fv.nick_taken && fv.nick_shown != m_nick_taken_said && !m_keyboard && m_launch < 0 && !m_intro)
+    {
+      m_nick_taken_said = fv.nick_shown;
+      ShowToast("Another player uses the name " + Netplay::GetNickname(m_data_dir) + ": the others see you as " +
+                    fv.nick_shown + ". Choose another name in Online Settings.",
+                0, 8.0f);
+    }
+  }
+  const Netplay::View v = Netplay::GetView();
+  if (v.phase == Netplay::Phase::Room || v.phase == Netplay::Phase::Starting)
+    Friends::SetActivity(NetProto::FriendActivity::Room, v.together ? std::string() : v.game.console,
+                         v.together ? std::string() : v.game.title);
+  else if (v.phase != Netplay::Phase::Playing)
+    Friends::SetActivity(NetProto::FriendActivity::Menu, "", "");
+  const bool online_tab = m_category == static_cast<int>(Category::Online);
+  const bool room_shown = m_panel.open && m_panel.setting == SET_ONLINE_ROOM;
+  // (The friends' lists for their page and for our room's Invite Friends; Connected for its own page.)
+  Friends::WantLists((online_tab && m_online_page == PAGE_FRIENDS) || room_shown);
+  // ((02.04) A conversation shown on Chats: its messages read.)
+  if (online_tab && m_online_page == PAGE_FRIENDS && m_friends_sub == SUB_CHATS && !m_panel.open)
+  {
+    const std::vector<Friends::Chat> chats = Friends::Chats();
+    if (!chats.empty())
+    {
+      const Friends::Chat& c = chats[static_cast<size_t>(std::clamp(m_chats_index, 0, static_cast<int>(chats.size()) - 1))];
+      if (c.unread > 0)
+        Friends::ChatShown(c.code);
+    }
+  }
+  Friends::WantConnected(online_tab && m_online_page == PAGE_CONNECTED);
+  if (v.code != m_room_invited_code)
+  {
+    m_room_invited_code = v.code;
+    m_room_invited.clear();
+  }
+  // A challenge: our room made (its code) - the friend invited to it.
+  if (!m_friend_challenge.empty())
+  {
+    if (v.host && v.phase == Netplay::Phase::Room && !v.code.empty())
+    {
+      Friends::Invite(m_friend_challenge, v.code, v.together ? std::string() : v.game.console,
+                      v.together ? std::string() : v.game.title);
+      Log("friends: " + m_friend_challenge_nick + " invited to our new room " + v.code);
+      m_friend_challenge.clear();
+    }
+    else if (m_time - m_friend_challenge_at > 300.0f)
+      m_friend_challenge.clear();
+  }
+  for (const Friends::Notice& n : Friends::TakeNotices())
+  {
+    switch (n.kind)
+    {
+    case FriendPushKind::Request:
+      ShowToast(n.nick + " sent you a friend request: Online tab, Friends", 0, 4.0f);
+      Play("menu");
+      break;
+    case FriendPushKind::Accepted:
+      ShowToast(n.nick + " accepted your friend request", 0, 4.0f);
+      Play("menu");
+      break;
+    case FriendPushKind::Answered:
+      ShowToast(n.yes ? n.nick + " accepted your invitation" : n.nick + " declined your invitation", 0, 4.0f);
+      break;
+    case FriendPushKind::Invite:
+      m_friend_invites.push_back(n);
+      break;
+    case FriendPushKind::Removed:
+      break;
+    case FriendPushKind::Message:  // ((02.02) the Friends page's Messages keep it: Cross answers there)
+      ShowToast(PS4Lang::T("Message from " + n.nick + ":") + " " + n.text, 0, 6.0f);
+      Play("menu");
+      break;
+    }
+  }
+  for (const Friends::Result& r : Friends::TakeResults())
+  {
+    if (!r.answered)
+    {
+      ShowToast("EmuSuNi's server didn't answer", 0);
+      continue;
+    }
+    if (r.result == FriendResult::Done)
+    {
+      switch (r.action)
+      {
+      case NetProto::FriendAction::Request:
+        ShowToast("Friend request sent", 0);
+        break;
+      case NetProto::FriendAction::Accept:
+        ShowToast("You are friends now", 0);
+        break;
+      case NetProto::FriendAction::Remove:
+        ShowToast("Friend removed", 0);
+        break;
+      case NetProto::FriendAction::Cancel:
+        ShowToast("Request cancelled", 0);
+        break;
+      case NetProto::FriendAction::Invite:
+        ShowToast("Invitation sent", 0);
+        break;
+      case NetProto::FriendAction::Message:
+        ShowToast("Message sent", 0);  // ((02.02))
+        break;
+      default:
+        break;
+      }
+      continue;
+    }
+    if (r.action == NetProto::FriendAction::Message)  // ((02.02))
+    {
+      ShowToast(r.result == FriendResult::Offline    ? "Your friend isn't online, or their EmuSuNi doesn't get messages" :
+                r.result == FriendResult::TooMany    ? "Wait a moment before the next message" :
+                r.result == FriendResult::NotFriends ? "Only your friends get your messages" :
+                                                       "The message wasn't sent",
+                0, 4.0f);
+      Play("error");
+      continue;
+    }
+    ShowToast(r.result == FriendResult::Unknown    ? "No player with that code (or it's gone)" :
+              r.result == FriendResult::TooMany    ? "Too many friends or requests" :
+              r.result == FriendResult::NotFriends ? "Only your friends can be invited" :
+              r.result == FriendResult::Already    ? "Already friends, or the request is already sent" :
+              r.result == FriendResult::Offline    ? "Your friend isn't online" :
+              r.result == FriendResult::Declined   ? "That player declined your request lately" :
+                                                     "That's your own code",
+              0);
+    Play("error");
+  }
+  // An invitation's notice, once nothing else is in the way; one that ended meanwhile dropped.
+  const double now = Friends::Seconds();
+  if (m_friend_invite_open && now > m_friend_invite.until)
+  {
+    m_friend_invite_open = false;
+    ShowToast("The invitation expired", 0);
+  }
+  while (!m_friend_invites.empty() && now > m_friend_invites.front().until)
+    m_friend_invites.erase(m_friend_invites.begin());
+  if (!m_friend_invite_open && !m_friend_invites.empty() && !m_keyboard && !m_capture && m_launch < 0 && !m_intro &&
+      !Tour::Active() && m_online_ask < 0)
+  {
+    m_friend_invite = m_friend_invites.front();
+    m_friend_invites.erase(m_friend_invites.begin());
+    m_friend_invite_open = true;
+    m_friend_invite_choice = 0;
+    Log("friends: " + m_friend_invite.nick + " invites us to room " + m_friend_invite.room);
+    Play("menu");
+  }
+}
+
+// The invitation's notice: Left / Right choose Accept or Decline, Cross does it, Circle leaves it for later (the Friends
+// page's Invitations, while it lasts).
+void Menu::Impl::FriendInviteInput(uint32_t pressed)
+{
+  if (pressed & (BTN_LEFT | BTN_RIGHT | BTN_UP | BTN_DOWN))
+  {
+    m_friend_invite_choice = 1 - m_friend_invite_choice;
+    Play("move");
+    return;
+  }
+  if (pressed & BTN_CIRCLE)
+  {
+    m_friend_invite_open = false;
+    ShowToast("Answer it later: Online tab, Friends", 0);
+    Play("back");
+    return;
+  }
+  if (!(pressed & BTN_CROSS))
+    return;
+  m_friend_invite_open = false;
+  const Friends::Notice n = m_friend_invite;
+  const bool yes = m_friend_invite_choice == 0;
+  Friends::AnswerInvite(n.id, n.code, yes);
+  if (yes)
+  {
+    JoinFriendRoom(n);
+    Play("confirm");
+  }
+  else
+    Play("back");
+}
+
+void Menu::Impl::DrawFriendInvite(ImDrawList* dl, float dt)
+{
+  if (!m_friend_invite_open)
+  {
+    m_friend_invite_slide = 0.0f;
+    return;
+  }
+  Approach(m_friend_invite_slide, 1.0f, 14.0f, dt);
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  const float a = std::min(1.0f, m_friend_invite_slide * 1.5f);
+  dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), Rgba(0x000000, 0.50f * a));
+  constexpr float BOX_W = 1000.0f, BOX_H = 400.0f, PAD = 44.0f;
+  const float x0 = W * 0.5f - BOX_W * 0.5f;
+  const float y0 = H * 0.5f - BOX_H * 0.5f + (1.0f - m_friend_invite_slide) * 40.0f;
+  dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + BOX_W, y0 + BOX_H),
+                    light ? Rgba(0xFFFFFF, 0.96f * a) : Rgba(0x0B0A14, 0.94f * a), 22.0f);
+  dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + BOX_W, y0 + BOX_H), Rgba(theme.wave, 0.9f * a), 22.0f, 0, 2.5f);
+  const Friends::Notice& n = m_friend_invite;
+  float y = y0 + PAD - 6.0f;
+  Text(dl, m_bold, 34, ImVec2(x0 + PAD, y), Rgba(theme.wave, a), "Invitation", false);
+  y += 62.0f;
+  const std::string who = n.nick + (n.country.empty() ? "" : " (" + n.country + ")") + " invites you to play";
+  Text(dl, m_bold, 32, ImVec2(x0 + PAD, y), Rgba(theme.text, a), Fit(m_bold, 32, who, BOX_W - PAD * 2), false);
+  y += 52.0f;
+  const System* system = SystemByKey(n.console);
+  const std::string game = n.game.empty() ? std::string("Choose Together: you pick a game you both have.") :
+                                            "Game: " + n.game + (system ? std::string(" (") + system->tab + ")" : "");
+  Text(dl, m_font, 28, ImVec2(x0 + PAD, y), Rgba(theme.text, 0.85f * a), Fit(m_font, 28, game, BOX_W - PAD * 2),
+       false);
+  y += 44.0f;
+  const int left = std::max(0, static_cast<int>(n.until - Friends::Seconds()));
+  Text(dl, m_font, 26, ImVec2(x0 + PAD, y), Rgba(theme.text, 0.6f * a),
+       "Answer within " + std::to_string(left) + " s", false);
+  constexpr float BTN_W = 300.0f, BTN_H = 66.0f, GAP = 40.0f;
+  const float by = y0 + BOX_H - PAD - BTN_H;
+  const float bx = W * 0.5f - BTN_W - GAP * 0.5f;
+  static const char* const LABELS[] = {"Accept and Join", "Decline"};
+  for (int i = 0; i < 2; i++)
+  {
+    const bool sel = i == m_friend_invite_choice;
+    const ImVec2 p0(bx + static_cast<float>(i) * (BTN_W + GAP), by), p1(p0.x + BTN_W, by + BTN_H);
+    dl->AddRectFilled(p0, p1, sel ? Rgba(theme.wave, 0.35f * a) : Rgba(theme.text, 0.06f * a), 14.0f);
+    dl->AddRect(p0, p1, sel ? Rgba(theme.wave, a) : Rgba(theme.text, 0.25f * a), 14.0f, 0, sel ? 2.5f : 1.5f);
+    const std::string& label = PS4Lang::T(LABELS[i]);
+    const float tw = TextWidth(sel ? m_bold : m_font, 30, label);
+    dl->AddText(sel ? m_bold : m_font, 30, ImVec2(p0.x + (BTN_W - tw) * 0.5f, by + (BTN_H - 30.0f) * 0.5f - 4.0f),
+                Rgba(theme.text, a), label.c_str());
+  }
+}
+
+// ((01.92, the owner: "una subpestaña de online a todos los conectados para enviar solicitud de amistad e invitarlo a
+// jugar o desafiarlo") The Connected page: every player online now that appears there (Friends' list, those in a room
+// first) - its nickname and what it plays, never its country or address -, and what it is to us; Cross: its actions.
+void Menu::Impl::DrawConnectedTable(ImDrawList* dl, float alpha, float x0, float x1, float y, float bottom)
+{
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  const Friends::View v = Friends::GetView();
+  const uint32_t GREEN = light ? 0x1E7F46 : 0x5BD38A;
+  const auto raw = [dl](ImFont* font, float size, ImVec2 at, ImU32 color, const std::string& text) {
+    dl->AddText(font, size, at, color, text.c_str());
+  };
+  const auto& list = v.lists[static_cast<int>(NetProto::FriendListKind::Connected)];
+  const std::string title = PS4Lang::T("Players online now: " + std::to_string(list.size()));
+  raw(m_bold, 26, ImVec2(x0 + 2.0f, y), Rgba(theme.wave, alpha), title);
+  // (Ourselves not there: said, with where it changes.)
+  if (!Friends::ShowConnected())
+  {
+    const std::string& off = PS4Lang::T("You don't appear here (Online Settings: Appear in Connected)");
+    raw(m_font, 22, ImVec2(x1 - TextWidth(m_font, 22, off) - 4.0f, y + 4.0f), Rgba(theme.text, alpha * 0.6f), off);
+  }
+  y += 50.0f;
+  const float cx = (x0 + x1) * 0.5f;
+  // ((01.99) The players of older versions: how many more are online (they never appear here but as their rooms'
+  // hosts) - said under the list, or why it is empty.)
+  const std::string older_line =
+      v.older_more > 0 ? PS4Lang::T(std::to_string(v.older_more) +
+                                    " more players online use an older EmuSuNi: they appear here once they update") :
+      v.older_more < 0 && v.listed[static_cast<int>(NetProto::FriendListKind::Connected)] ?
+                         PS4Lang::T("Players of older EmuSuNi versions don't appear here") :
+                         std::string();
+  if (list.empty())
+  {
+    const float cy = y + std::min(150.0f, (bottom - y) * 0.3f);
+    DrawCategoryIcon(dl, Category::Online, ImVec2(cx, cy), 84.0f, Rgba(theme.text, alpha * 0.22f));
+    // ((01.99) Why: no answer from the server (the connection), the list on its way, or nobody of this version.)
+    const bool no_answer = !v.answered && (v.asked_for > 12.0 || v.up_for > 25.0);
+    const std::string& line =
+        PS4Lang::T(no_answer ? "No answer from EmuSuNi's server" :
+                   !v.answered || !v.listed[static_cast<int>(NetProto::FriendListKind::Connected)] ?
+                               "Asking the server who is connected..." :
+                               "Nobody else with this EmuSuNi version is connected right now");
+    raw(m_bold, 28, ImVec2(cx - TextWidth(m_bold, 28, line) * 0.5f, cy + 62.0f), Rgba(theme.text, alpha * 0.85f), line);
+    const std::string why = no_answer ? PS4Lang::T("Check the PS4's internet connection: the list comes when it answers") :
+                                        older_line;
+    float wy = cy + 108.0f;
+    const std::string wrapped = WrapText(m_font, 24, why, (x1 - x0) * 0.8f);
+    size_t start = 0;
+    while (!why.empty() && start <= wrapped.size())
+    {
+      const size_t end = wrapped.find('\n', start);
+      const std::string piece = wrapped.substr(start, end == std::string::npos ? end : end - start);
+      raw(m_font, 24, ImVec2(cx - TextWidth(m_font, 24, piece) * 0.5f, wy), Rgba(theme.text, alpha * 0.65f), piece);
+      wy += 32.0f;
+      if (end == std::string::npos)
+        break;
+      start = end + 1;
+    }
+    return;
+  }
+  if (!older_line.empty())
+  {
+    bottom -= 40.0f;
+    raw(m_font, 22, ImVec2(x0 + 4.0f, bottom + 6.0f), Rgba(theme.text, alpha * 0.6f),
+        Fit(m_font, 22, older_line, x1 - x0 - 8.0f));
+  }
+  constexpr float ROW_H = 58.0f;
+  const int n = static_cast<int>(list.size());
+  m_connected_index = std::clamp(m_connected_index, 0, n - 1);
+  const int visible = std::max(1, static_cast<int>((bottom - y) / ROW_H));
+  const int first = std::clamp(m_connected_index - visible / 2, 0, std::max(0, n - visible));
+  const float col_status = x0 + (x1 - x0) * 0.40f, col_relation = x1 - 16.0f;
+  for (int i = first; i < n && i < first + visible; i++, y += ROW_H)
+  {
+    const NetProto::FriendEntry& e = list[static_cast<size_t>(i)];
+    const bool sel = i == m_connected_index;
+    const ImVec2 r0(x0, y), r1(x1, y + ROW_H - 8.0f);
+    dl->AddRectFilled(r0, r1, sel ? Rgba(theme.wave, alpha * 0.22f) :
+                                    light ? Rgba(0xFFFFFF, alpha * 0.5f) : Rgba(0x000000, alpha * 0.2f), 12.0f);
+    if (sel)
+      dl->AddRect(r0, r1, Rgba(theme.wave, alpha), 12.0f, 0, 2.0f);
+    const float ty = y + (ROW_H - 8.0f - 30.0f) * 0.5f;
+    // ((01.99) A player of an older version (its room's host): grey, its version at the right - nothing reaches it.)
+    const bool older = e.relation == NetProto::FRIEND_RELATION_OLDER;
+    dl->AddCircleFilled(ImVec2(x0 + 30.0f, ty + 15.0f), 9.0f, older ? Rgba(theme.text, alpha * 0.35f) : Rgba(GREEN, alpha));
+    const bool friend_of = !older && Friends::IsFriend(e.code);  // ((02.15) the friends' mark)
+    const std::string nick = Fit(m_font, 28, e.nick.empty() ? std::string("-") : e.nick,
+                                 col_status - x0 - 76.0f - (friend_of ? 32.0f : 0.0f));
+    raw(m_font, 28, ImVec2(x0 + 56.0f, ty - 2.0f), Rgba(theme.text, alpha * (older ? 0.7f : 1.0f)), nick);
+    if (friend_of)
+      DrawFriendMark(dl, x0 + 56.0f + TextWidth(m_font, 28, nick) + 10.0f, ty + 15.0f, 22.0f, alpha);
+    // What it is to us, at the right; what it does, beside its nickname.
+    const std::string relation = older           ? PS4Lang::T("EmuSuNi " + e.version + ": needs to update") :
+                                 e.relation == 1 ? PS4Lang::T("Friend") :
+                                 e.relation == 2 ? PS4Lang::T("Request sent") :
+                                 e.relation == 3 ? PS4Lang::T("Wants to be your friend") :
+                                                   std::string();
+    const float rel_w = relation.empty() ? 0.0f : TextWidth(m_font, 22, relation);
+    if (!relation.empty())
+      raw(m_font, 22, ImVec2(col_relation - rel_w, ty + 3.0f), Rgba(theme.wave, alpha * 0.9f), relation);
+    NetProto::FriendEntry shown = e;
+    shown.online = true;
+    const std::string status = Fit(m_font, 24, FriendStatusText(static_cast<int>(NetProto::FriendListKind::Friends), shown),
+                                   col_relation - rel_w - col_status - 24.0f);
+    raw(m_font, 24, ImVec2(col_status, ty + 1.0f), Rgba(theme.text, alpha * 0.8f), status);
+  }
+}
+
+bool Menu::Impl::ConnectedInput(uint32_t pressed)
+{
+  const auto& list = Friends::GetView().lists[static_cast<int>(NetProto::FriendListKind::Connected)];
+  const int n = static_cast<int>(list.size());
+  if (pressed & (BTN_UP | BTN_DOWN))
+  {
+    const uint32_t button = (pressed & BTN_UP) ? BTN_UP : BTN_DOWN;
+    const int to = n == 0 ? 0 : MenuNav::Step(m_connected_index, button == BTN_UP ? -1 : 1, n, Fresh(button));
+    if (to != m_connected_index)
+    {
+      m_connected_index = to;
+      Play("move");
+    }
+    return true;
+  }
+  if (pressed & BTN_CROSS)
+  {
+    if (n == 0)
+    {
+      Play("error");
+      return true;
+    }
+    FriendRow row;
+    row.kind = static_cast<int>(NetProto::FriendListKind::Connected);
+    row.e = list[static_cast<size_t>(std::clamp(m_connected_index, 0, n - 1))];
+    // ((01.99) A player of an older version: no invitation or request reaches it - said why.)
+    if (row.e.relation == NetProto::FRIEND_RELATION_OLDER)
+    {
+      ShowToast("EmuSuNi " + row.e.version + ": invitations and friend requests reach them once they update", 0, 4.0f);
+      Play("error");
+      return true;
+    }
+    OpenFriendActions(row);
+    return true;
+  }
+  if (pressed & (BTN_CIRCLE | BTN_TRIANGLE))
+    return true;
+  return false;
+}
+
+// ((01.92, the owner: "que tbn al crear una partida me aparezcan invitar a mis amigos a jugar") Our room's Invite
+// Friends: all of them at once, or one by one - each ticked once invited, the picker open again for the next.
+void Menu::Impl::OpenInviteFriends(int selected)
+{
+  std::vector<NetProto::FriendEntry> online;
+  for (const NetProto::FriendEntry& e : Friends::GetView().lists[static_cast<int>(NetProto::FriendListKind::Friends)])
+  {
+    if (e.online)
+      online.push_back(e);
+  }
+  if (online.empty())
+  {
+    ShowToast(Friends::GetView().answered ? "No friends online right now" : "Friends aren't on EmuSuNi's server yet", 0);
+    Play("error");
+    return;
+  }
+  RoomPicker& p = m_room_picker;
+  p = RoomPicker();
+  p.title = "Invite Friends";
+  p.items.push_back(PS4Lang::T("All Friends Online (" + std::to_string(online.size()) + ")"));
+  p.actions.push_back("finviteall");
+  p.raw.push_back(true);
+  for (const NetProto::FriendEntry& e : online)
+  {
+    const bool done = std::find(m_room_invited.begin(), m_room_invited.end(), e.code) != m_room_invited.end();
+    p.items.push_back((done ? std::string(PS4Lang::T("Invited")) + ": " : std::string()) + e.nick +
+                      (e.game.empty() ? "" : "  ·  " + e.game));
+    p.actions.push_back("finvitemark:" + e.code);
+    p.raw.push_back(true);
+  }
+  p.selected = std::clamp(selected, 0, static_cast<int>(p.items.size()) - 1);
+  p.open = true;
+  Play("menu");
 }
 
 // (01.91, the owner: "un ranking ELO de los 10 juegos más jugados en línea") The ELO ranking: one page per game (its
@@ -14875,6 +20168,24 @@ void Menu::Impl::OpenPlayerActions(int member)
       p.items.push_back("Block on This PS4");
       p.actions.push_back("block:" + id);
     }
+    // ((02.02, the owner: "que en la misma sala haya una opción para agregar de amigo a los que están") A friend request
+    // to that player, by its code the server gave (a server or an app before it: none, as before).
+    if (NetProto::IsPlayerCode(pl.friend_code))
+    {
+      const Friends::View fv = Friends::GetView();
+      const auto listed = [&](NetProto::FriendListKind kind) {
+        const auto& list = fv.lists[static_cast<int>(kind)];
+        return std::any_of(list.begin(), list.end(),
+                           [&](const NetProto::FriendEntry& e) { return e.code == pl.friend_code; });
+      };
+      if (pl.friend_code != fv.code && !listed(NetProto::FriendListKind::Friends) &&
+          !listed(NetProto::FriendListKind::Outgoing))
+      {
+        p.items.push_back(listed(NetProto::FriendListKind::Incoming) ? "Accept Friend Request" : "Send Friend Request");
+        p.actions.push_back((listed(NetProto::FriendListKind::Incoming) ? "fact:accept:" : "fact:request:") +
+                            pl.friend_code);
+      }
+    }
     if (v.host)
     {
       p.items.push_back("Remove from the Room");
@@ -15147,6 +20458,13 @@ void Menu::Impl::BuildOnlineTable()
       }
       row.found = mark->second.first;
       row.game = mark->second.second;
+      // ((02.02) An N64's or a PS1's of the other TV family's version than ours: not joined, its version said.)
+      if (row.found == LobbyGame::Different && !room.version.empty() &&
+          RegionClash(room.game.console, OnlineVersionText(row.game), room.version))
+      {
+        row.found = LobbyGame::Missing;
+        row.needs_version = room.version;
+      }
     }
     rows.push_back(std::move(row));
   }
@@ -15178,7 +20496,12 @@ bool Menu::Impl::OnlinePageInput(uint32_t pressed)
 {
   if (!(pressed & (BTN_L2 | BTN_R2)))
     return false;
-  const int to = (m_online_page + ((pressed & BTN_L2) ? -1 : 1) + ONLINE_PAGES) % ONLINE_PAGES;
+  // ((02.06, the owner) The pages alone - the Friends page's tabs are Cross + L2 / R2's (CrossChordInput); coming back
+  // to it, the tab it had.)
+  const int step = (pressed & BTN_L2) ? -1 : 1;
+  const int to = (m_online_page + step + ONLINE_PAGES) % ONLINE_PAGES;
+  if (to == PAGE_FRIENDS)
+    m_friends_index = 0;
   m_online_page = to;
   m_world_index = -1;
   m_room_picker.open = false;
@@ -15188,10 +20511,123 @@ bool Menu::Impl::OnlinePageInput(uint32_t pressed)
     BuildTopTable();
   }
   static const char* const NAMES[] = {"the rooms", "the world chat", "the games most played online", "the players",
-                                      "the ELO ranking"};
+                                      "the ELO ranking", "the friends", "the players online now"};
   Log(std::string("online: ") + NAMES[to]);
   Play("category");
   return true;
+}
+
+// ((02.06, the owner) The Friends page, nothing over it (a panel, a picker, the keyboard, a question): Cross + L2 / R2
+// its tabs; Cross's own action on its release, when nothing else came while it was held (src/CrossChord.h). Elsewhere
+// the presses as they are.
+uint32_t Menu::Impl::CrossChordInput(uint32_t pressed, uint32_t held)
+{
+  const bool active = m_category == static_cast<int>(Category::Online) && m_online_page == PAGE_FRIENDS &&
+                      !m_panel.open && !m_keyboard && m_online_ask < 0 && !m_friend_invite_open &&
+                      !m_room_picker.open && m_launch < 0;
+  int tab = 0;
+  pressed = m_cross_chord.Apply(active, held, pressed, BTN_CROSS, BTN_L2, BTN_R2, &tab);
+  if (tab != 0)
+    StepFriendsSub(tab);
+  return pressed;
+}
+
+// ((02.10, Gabriel: «mantener R2 y apretar R1 o L1») The menu's music as a player, nothing over the menu (a panel, the
+// keyboard, a question, a game's actions, the Together screen) and Menu Music on: R2 held + R1 the next song, + L1 the
+// one before, + Square pause / play (src/MenuMusic.h Chord). R2's own - Search in a list of games, Collection's next
+// letter - on its release when none came meanwhile; L1 / R1 (the tabs) and Square as ever without R2. Not on the Online
+// tab (L2 / R2 its pages, Cross + L2 / R2 the Friends page's tabs) nor the Downloads tab (its own buttons).
+uint32_t Menu::Impl::MusicChordInput(uint32_t pressed, uint32_t held, uint32_t repeated)
+{
+  const bool active = !m_panel.open && !m_keyboard && m_online_ask < 0 && !m_friend_invite_open &&
+                      !m_room_picker.open && m_launch < 0 && !m_together.on && !m_show_actions &&
+                      m_category != static_cast<int>(Category::Online) &&
+                      m_category != static_cast<int>(Category::JackSparrow) && Settings::GetOn("look_music") &&
+                      MusicVolume() > 0;
+  MenuMusic::Chord::Action action = MenuMusic::Chord::NONE;
+  pressed = m_music_chord.Apply(active, held, pressed, repeated, BTN_R2, BTN_L1, BTN_R1, BTN_SQUARE, &action);
+  if (action != MenuMusic::Chord::NONE)
+    MusicButton(action);
+  return pressed;
+}
+
+// R2 + R1 / L1 / Square: the song after or before (a list's - My Music Folder's; one song alone: said so), or pause.
+void Menu::Impl::MusicButton(MenuMusic::Chord::Action action)
+{
+  MenuMusic::Player& music = MenuMusic::Get();
+  if (action == MenuMusic::Chord::PAUSE)
+  {
+    const bool pause = !music.Paused();
+    music.SetPaused(pause);
+    LogF("menu: music %s (R2 + Square)", pause ? "paused" : "playing again");
+    ShowNowPlaying(pause ? "Music Paused" : "Now Playing", true);
+    return;
+  }
+  const bool next = action == MenuMusic::Chord::NEXT;
+  if (music.Skip(next ? 1 : -1))
+  {
+    LogF("menu: music: the %s song (R2 + %s)", next ? "next" : "previous", next ? "R1" : "L1");
+    m_now_label = next ? "Next Song..." : "Previous Song...";
+    m_now_name.clear();
+    m_now_time = m_time;
+    m_now_wanted = true;  // (its name when it starts, Song Name on Screen or not)
+    return;
+  }
+  ShowNowPlaying("One song here: My Music Folder plays a list", true);
+}
+
+// The song playing's name a few seconds under the clock (DrawNowPlaying), with `label` over it - `always`: a button
+// asked, else only with Song Name on Screen on. EmuSuNi's own songs (xmb/musica/<console>.ogg): its console's name.
+void Menu::Impl::ShowNowPlaying(const std::string& label, bool always)
+{
+  if (!always && !Settings::GetOn("look_music_title"))
+    return;
+  const MenuMusic::Player::Playing playing = MenuMusic::Get().NowPlaying();
+  std::string name = std::filesystem::path(playing.path).stem().string();
+  const std::string own = std::string(App::ASSETS_DIR) + "/xmb/musica/";
+  if (playing.path.compare(0, own.size(), own) == 0)
+  {
+    const System* system = SystemByKey(name);
+    name = std::string("EmuSuNi - ") + (system ? std::string(system->name) :
+                                                 std::string(PS4Lang::T("Home, All Games and Favorites")));
+  }
+  if (name.empty() && !always)
+    return;
+  m_now_label = label;
+  m_now_name = name;
+  m_now_time = m_time;
+}
+
+// ((02.11, the owner: «prefiero que aparezca arriba a la izquierda», «falta la leyenda de los controles») At the top
+// left, the logo left free: under EmuSuNi's logo (the Library, Showcase and Collection: their top bar's emblem, name
+// and version end at y 122), beside the XMB's emblem (under it, the XMB's row of icons); a note, the label and the
+// song's name, the music's buttons under them (MenuShowcase::DrawNowPlaying) - 4 s, faded in and out; not over the
+// startup logo or a game starting. Not over the legend at the bottom nor the clock (top right).
+void Menu::Impl::DrawNowPlaying(ImDrawList* dl)
+{
+  constexpr float SHOWN = 4.0f;
+  const float t = m_time - m_now_time;
+  if (t < 0.0f || t > SHOWN || m_intro || m_launch >= 0)
+    return;
+  MenuShowcase::NowPlaying now;
+  now.label = PS4Lang::T(m_now_label);
+  now.name = m_now_name;
+  now.keys = {{"R1", PS4Lang::T("Next")}, {"L1", PS4Lang::T("Previous")}, {"Square", PS4Lang::T("Pause")}};
+  now.accent = CurrentTheme().wave;
+  now.alpha = std::clamp(std::min(t / 0.25f, (SHOWN - t) / 0.5f), 0.0f, 1.0f);
+  const ImVec2 at = Library() ? ImVec2(90.0f, 128.0f) : ImVec2(172.0f, 52.0f);
+  MenuShowcase::DrawNowPlaying(dl, ShowcaseUi(), now, at, &PS4Glyphs::Width, &PS4Glyphs::Draw);
+}
+
+// The Friends page's tab before or after (round: after Requests, Chats again - as the pages go round).
+void Menu::Impl::StepFriendsSub(int step)
+{
+  m_friends_sub = (m_friends_sub + step + FRIENDS_SUBS) % FRIENDS_SUBS;
+  m_friends_index = 0;
+  m_room_picker.open = false;
+  static const char* const NAMES[] = {"Chats", "Friends", "Recent", "Requests"};
+  Log(std::string("friends: the ") + NAMES[m_friends_sub] + " tab (Cross + " + (step < 0 ? "L2" : "R2") + ")");
+  Play("category");
 }
 
 // The tab's buttons (true: the press was its): (01.08) L2 / R2 its pages; in the rooms' Up / Down the rooms, Cross
@@ -15204,7 +20640,7 @@ bool Menu::Impl::OnlineTabInput(uint32_t pressed)
   // by the room's screen is closed here).
   if (m_room_picker.open && !m_panel.open)
   {
-    if (m_online_page == PAGE_CHAT)
+    if (m_online_page == PAGE_CHAT || m_online_page == PAGE_FRIENDS || m_online_page == PAGE_CONNECTED)
       return RoomPickerInput(pressed);
     m_room_picker.open = false;
   }
@@ -15243,6 +20679,11 @@ bool Menu::Impl::OnlineTabInput(uint32_t pressed)
     if (pressed & (BTN_CROSS | BTN_CIRCLE))
       return true;
   }
+  // ((01.92) The friends: Up / Down its players, Cross a player's actions, Triangle a friend by code.)
+  if (m_online_page == PAGE_FRIENDS && FriendsInput(pressed))
+    return true;
+  if (m_online_page == PAGE_CONNECTED && ConnectedInput(pressed))
+    return true;
   // ((01.91) The ELO ranking: Up / Down its rows, Triangle the next game, Square the one before.)
   if (m_online_page == PAGE_ELO)
   {
@@ -15311,6 +20752,18 @@ bool Menu::Impl::OnlineTabInput(uint32_t pressed)
       if (m_top_index >= 0 && m_top_index < n && m_top_rows[static_cast<size_t>(m_top_index)].game >= 0)
       {
         const TopRow& row = m_top_rows[static_cast<size_t>(m_top_index)];
+        // ((02.00) Only a console this app plays online: until 01.99 any listed game made its room - a PS1 game among
+        // the most played (23-11: "Gab"'s Crash Bash of a modified app) would have made a PS1 room. The PS1's and the
+        // N64's for testers only.)
+        if (!row.link && !Netplay::PlaysOnline(row.top.console))
+        {
+          NetProto::RoomEntry room;
+          room.game.console = row.top.console;
+          room.app_version = App::VERSION;
+          ShowToast(Netplay::CantJoinWhy(room), 0, 4.0f);
+          Play("error");
+          return true;
+        }
         OpenOnlineHost(row.game, row.link);
         Play("menu");
       }
@@ -15413,14 +20866,20 @@ void Menu::Impl::JoinOnlineRow(const OnlineRow& row, bool as_watcher)
                                     (room.playing || room.players >= room.max_players));
   // ((01.06) Another version's when this one plays its console's matches alike: Netplay::CanJoinVersion.)
   if (!Netplay::CanJoinVersion(room))
-    why = "This room is for EmuSuNi " + room.app_version +
-          (Netplay::RoomIsOlder(room.app_version) ? ": its host needs to update" : "");
+    why = Netplay::CantJoinWhy(room);  // ((01.99) which console's online play changed, and who updates)
   // ((01.15) Watched by choice: a room without spectators (its host's choice, or an EmuSuNi before 01.05), or with all
   // of them, says so - the server's own words when it refuses.)
   else if (as_watcher && (row.together || !room.watchable))
     why = "That room's host doesn't let anyone watch";
   else if (as_watcher && room.watchers >= NetProto::MAX_WATCHERS)
     why = "That room has its spectators already";
+  // ((02.09, the owner) An N64's or a PS1's room of the other TV family's version than ours: why, in a panel - with the
+  // host's version to download, when the Downloads tab has it.)
+  else if (!row.needs_version.empty())
+  {
+    OpenRegionNotice(row);
+    return;
+  }
   else if ((watch || late) && row.found == LobbyGame::Missing)
     why = "You haven't got this game";
   else if (watch || late)
@@ -15500,7 +20959,7 @@ std::string Menu::Impl::OnlineSettingsSignature() const
 {
   const UsageStats::Profile profile = UsageStats::GetProfile();
   return std::string(profile.on ? "1" : "0") + (profile.is_public ? "1" : "0") + (profile.deleting ? "1" : "0") +
-         profile.code;
+         profile.code + (Friends::GetView().nick_taken ? "t" : "");  // ((02.15) our nickname another's)
 }
 
 void Menu::Impl::BuildOnlineSettingsRows()
@@ -15517,8 +20976,15 @@ void Menu::Impl::BuildOnlineSettingsRows()
     row.help = help;
     rows.push_back(std::move(row));
   };
-  add("Nickname", Netplay::GetNickname(m_data_dir), "ol:nick",
-      "The name other players see in rooms (16 letters at most). Left empty: your PS4 user's name.");
+  // ((02.15) Our nickname another player's: said beside it, how the others see us in the help.)
+  const Friends::View friends_view = Friends::GetView();
+  add("Nickname",
+      Netplay::GetNickname(m_data_dir) + (friends_view.nick_taken ? "  -  Another player's name" : std::string()),
+      "ol:nick",
+      friends_view.nick_taken ?
+          "Another player has used this name first: the others see you as " + friends_view.nick_shown +
+              ". Choose another one." :
+          std::string("The name other players see in rooms (16 letters at most). Left empty: your PS4 user's name."));
   add("Hide My Address", hide ? "On" : "Off", "ol:hide",
       hide ? "Everything goes through EmuSuNi's server: the other player never sees your address (a little more delay)." :
              "Your connection goes straight to the other console when it can (the least delay).");
@@ -15550,6 +21016,13 @@ void Menu::Impl::BuildOnlineSettingsRows()
   if (world_muted > 0)
     add("Muted in the World Chat", std::to_string(world_muted), "ol:worldmuted",
         "The players you muted in the world chat (a message's actions): Cross reads them again.");
+  // ((01.92) The friends: our status - online, what we play - seen by our friends, or offline for them.)
+  add("Appear in Connected", Friends::ShowConnected() ? "Yes" : "No", "ol:connected",
+      "Yes: every player on the Online tab's Connected page sees your nickname and what you play, and can send you a "
+      "friend request or invite you to a room. No: you aren't there.");
+  add("Show My Status to My Friends", Friends::ShowStatus() ? "Yes" : "No", "ol:friendstatus",
+      "Yes: your friends see when you're online and what you play, and can invite you to their rooms. No: they see you "
+      "offline.");
   // (01.07, the owner) The players' ranking (the Online tab's Players page).
   add("Appear in the Ranking", Netplay::Ranked(m_data_dir) ? "Yes" : "No", "ol:ranking",
       "Yes: EmuSuNi's server counts your time in online matches for the players' ranking (your nickname, your country "
@@ -15575,6 +21048,30 @@ void Menu::Impl::BuildOnlineSettingsRows()
       "Which of your games are the standard versions (No-Intro's; FinalBurn Neo 1.0.0.03's for the Arcade), the files "
       "most players have: a room finds the same game only with the same version. Your files are read once, in the "
       "background.");
+  // ((02.02, the owner: "los tester no tienen opción de enviar archivos por ftp a su consola") The testers' build's Test
+  // Options (Netplay::TestOptions, in netplay.ini; /data/EmuSuNi/online-testers over them): never in the public one.
+  if (Netplay::TestersBuild())
+  {
+    const Netplay::TestOptions t = Netplay::GetTestOptions(m_data_dir);
+    add("Test Options", "", "ol:t_head",
+        "Only in this testers' version: online play's tests. What the room's host chooses is what its match uses.");
+    add("PS1 Rollback", t.ps1_rollback == 0 ? "Off" : t.ps1_rollback == 1 ? "1 Frame" : "2 Frames", "ol:t_ps1rb",
+        "Test: the PS1's matches you host roll back up to this many frames instead of waiting for the other's inputs. "
+        "Off: as in the public version.");
+    add("PS1 Software Rendering for the Rollback", t.ps1_software ? "Yes" : "No", "ol:t_ps1sw",
+        "Test: with the PS1 rollback on, the matches you host draw with the software renderer (native resolution): "
+        "its state saves faster.");
+    add("Run Again Without Drawing", t.dark ? "Yes" : "No", "ol:t_dark",
+        "Test: the frames a rollback runs again aren't drawn, on the consoles where the match stays the same: each "
+        "rollback costs less. Your console's own.");
+    add("Save the PS1's State Every", t.save_every == 1 ? "1 Frame" : "2 Frames", "ol:t_every",
+        "Test: the PS1's rollback state saved every frame or every second frame: each frame costs less, a rollback runs "
+        "a frame more. The other consoles save every frame (no gain there). Your console's own.");
+    // ((02.07, the owner's "Si" to the N64's rollback) Netplay::TestersN64Rollback.)
+    add("N64 Rollback", t.n64_rollback == 0 ? "Off" : t.n64_rollback == 1 ? "1 Frame" : "2 Frames", "ol:t_n64rb",
+        "Test: the N64's matches you host roll back up to this many frames instead of waiting for the other's inputs, "
+        "with the core's own quick states. Off: as in the public version.");
+  }
   m_panel.rows = std::move(rows);
   m_panel.selected = 0;
   for (size_t i = 0; i < m_panel.rows.size(); i++)
@@ -15637,6 +21134,16 @@ void Menu::Impl::DrawOnlineTable(ImDrawList* dl, float alpha, float x0, float x1
   if (m_online_page == PAGE_ELO)
   {
     DrawEloTable(dl, alpha, x0, x1, y, bottom);
+    return;
+  }
+  if (m_online_page == PAGE_FRIENDS || m_online_page == PAGE_CONNECTED)
+  {
+    if (m_online_page == PAGE_FRIENDS)
+      DrawFriendsTable(dl, alpha, x0, x1, y, bottom);  // ((01.92))
+    else
+      DrawConnectedTable(dl, alpha, x0, x1, y, bottom);
+    if (m_room_picker.open && !m_panel.open)
+      DrawRoomPicker(dl, alpha);  // (a player's actions)
     return;
   }
   constexpr float GLYPH_H = 34.0f;
@@ -15837,9 +21344,9 @@ void Menu::Impl::DrawOnlineTable(ImDrawList* dl, float alpha, float x0, float x1
     }
     else if (other_version)
     {
-      // ((01.06) who updates: the host of an older one, else we)
-      sub = Netplay::RoomIsOlder(room.app_version) ? "EmuSuNi " + room.app_version + ": its host needs to update" :
-                                                     "Needs EmuSuNi " + room.app_version;
+      // ((01.06) who updates: the host of an older one, else we; (02.00) "Testers only" (the PS1's and the N64's
+      // without the testers' switch), "From a modified EmuSuNi" - Netplay::CantJoinShort)
+      sub = Netplay::CantJoinShort(room);
       sub_color = AMBER;
     }
     else if (row.together)
@@ -15855,6 +21362,11 @@ void Menu::Impl::DrawOnlineTable(ImDrawList* dl, float alpha, float x0, float x1
     else if (row.found == LobbyGame::Different)
     {
       sub = "Another version in your games";
+      sub_color = AMBER;
+    }
+    else if (!row.needs_version.empty())
+    {
+      sub = "Needs its " + row.needs_version + " version";  // ((02.02) RegionClash)
       sub_color = AMBER;
     }
     // ((01.05, the owner) the versions as the files' names say them: the same file - its one -, ours and the host's
@@ -15895,9 +21407,13 @@ void Menu::Impl::DrawOnlineTable(ImDrawList* dl, float alpha, float x0, float x1
       return font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str()).x;
     };
     const float tag_w = host_country.empty() ? 0.0f : raw_w(m_bold, 18, host_country) + 14.4f + 10.0f;
-    const std::string host_name = Fit(m_font, 26, room.host.empty() ? std::string("-") : room.host, host_w - tag_w);
+    const bool friend_of = !row.mine && Friends::IsFriend(room.host_code);  // ((02.15) the friends' mark)
+    const std::string host_name = Fit(m_font, 26, room.host.empty() ? std::string("-") : room.host,
+                                      host_w - tag_w - (friend_of ? 30.0f : 0.0f));
     raw(m_font, 26, ImVec2(col_host, ry + 9.0f), Rgba(theme.text, a), host_name);
     DrawCountryTag(dl, col_host + raw_w(m_font, 26, host_name) + 10.0f, ry + 25.0f, host_country, 18, a);
+    if (friend_of)
+      DrawFriendMark(dl, col_host + raw_w(m_font, 26, host_name) + 10.0f + tag_w, ry + 25.0f, 20.0f, a);
     if (!room.region.empty())
       raw(m_font, 22, ImVec2(col_host, ry + 42.0f), Rgba(theme.text, a * 0.55f), room.region);
     // The players: a figure for each place (lit: taken), and how many. (00.95: four smaller and closer, to fit.)
@@ -15985,6 +21501,23 @@ void Menu::Impl::UpdateOnline()
     m_online_marks.clear();  // (the rooms' games looked for again: the games may have changed meanwhile)
   }
   m_online_tab_entered = on_tab;
+  // (JackSparrow inside EmuSuNi) Its service starts when its tab is entered (once a menu session: Stop at a game's
+  // start); the web's address and key typed on the app's keyboard.
+  if (m_category == static_cast<int>(Category::JackSparrow) && !JackSparrowUi::Running())
+    JackSparrowUi::Start(UserDir() + "/jacksparrow", App::VERSION);
+  // (Downloads in the background) A download that ended, wherever the player is in the menu.
+  if (const std::string jsp_notice = JackSparrowUi::TakeNotice(); !jsp_notice.empty())
+    ShowToast(jsp_notice, 0, 3.5f);
+  // (26-11) Games downloaded (the host's version in a room, or any download): that console's games read again, so the
+  // library - and the room - find them without leaving.
+  for (const std::string& jsp_console : JackSparrowUi::TakeGamesArrived())
+    if (const System* system = SystemByKey(jsp_console))
+      RefreshGames(static_cast<int>(system->id));
+  JackSparrowUi::TextRequest jsp_request;
+  if (!m_keyboard && JackSparrowUi::TakeTextRequest(&jsp_request))
+    AskText(PS4Lang::T(jsp_request.title), jsp_request.text,
+            [id = jsp_request.id](const std::string& text) { JackSparrowUi::TextEntered(id, text, true); },
+            jsp_request.max_length, TextKeyboard::Mode::Plain, PS4Lang::T(jsp_request.help));
   if (m_panel.open && m_panel.setting == SET_OL_SETTINGS && OnlineSettingsSignature() != m_online_signature)
     BuildOnlineSettingsRows();
   // ((01.05) Check My Games as the files are read; the games most played online once the server's list comes)
@@ -16122,6 +21655,14 @@ void Menu::Impl::UpdateOnline()
       Play("menu");
     }
   }
+  // ((02.15, Gabriel via the owner: «hace sonar un aviso en la PS4 del anfitrión ... aunque esté en el menú o en otra
+  // pestaña») A player rang us, the host: its bell and who waits, over whatever shows.
+  for (std::string who; Netplay::TakeBuzz(&who);)
+  {
+    Log("online: " + who + " rings us: they wait in our room");
+    ShowToast(who + " is waiting for you in your room", 0, 5.0f);
+    Play("buzz");
+  }
   // ((01.88, the owner: the host never saw the guest's suggestion - its mark only, on one card of hundreds, none while
   // its number of players isn't known) A Choose Together room's new suggestion, the host's: a notice once - the same
   // game again says nothing -, and its game selected, first in the grid (BuildTogetherRows) on its console's tab or
@@ -16180,10 +21721,27 @@ void Menu::Impl::UpdateOnline()
       !v.game.console.empty())
   {
     m_online_found = FindOnlineGame(v.game, &m_online_game);
+    // ((02.02) An N64's or a PS1's of the other TV family's version than the host's: no Play Anyway - said why.)
+    m_online_region_clash.clear();
+    m_online_region_name.clear();
+    m_online_region_has_offer = false;
+    if (m_online_found == LobbyGame::Different)
+    {
+      for (const Netplay::PlayerView& p : v.players)
+      {
+        if (p.id == 0 && RegionClash(v.game.console, OnlineVersionText(m_online_game), p.version))
+        {
+          RegionClashFound(v.game, p.version, OnlineVersionText(m_online_game));  // ((02.09))
+          m_online_found = LobbyGame::Missing;
+        }
+      }
+    }
     if (m_online_found == LobbyGame::Different)
       m_online_found = LobbyGame::Asking;  // (the player says: Play Anyway)
-    // ((01.05) our file's version, for every player's card)
-    Netplay::SetGameVersion(m_online_found == LobbyGame::Missing ? std::string() : OnlineVersionText(m_online_game));
+    // ((01.05) our file's version, for every player's card; (02.09) with RegionClash's Missing too: the host says why)
+    Netplay::SetGameVersion(m_online_found == LobbyGame::Missing && m_online_region_clash.empty() ?
+                                std::string() :
+                                OnlineVersionText(m_online_game));
     Netplay::SetLobbyGame(m_online_found);
     Log(std::string("online: the room's game ") + v.game.title + ": " +
         (m_online_found == LobbyGame::Same     ? "the same file here" :
@@ -16191,6 +21749,50 @@ void Menu::Impl::UpdateOnline()
                                                   "not here"));
     m_online_link_game = -1;
     m_online_link_said = false;
+  }
+  // ((02.09, the owner: PAYIN's "another version, choosing") The host's version comes with its GameVersion, often after
+  // the room's game was looked for (02.02 looked once): looked at again while ours is another version - Play Anyway
+  // chosen or not -, until the match. RegionClash: Missing, our version with it (the host says why), said.)
+  if (v.phase == Netplay::Phase::Room && !v.host && !v.together && !v.watching && m_online_region_clash.empty() &&
+      (m_online_found == LobbyGame::Asking || m_online_found == LobbyGame::Different))
+  {
+    const std::string mine = OnlineVersionText(m_online_game);
+    for (const Netplay::PlayerView& p : v.players)
+    {
+      if (p.id != 0 || !RegionClash(v.game.console, mine, p.version))
+        continue;
+      RegionClashFound(v.game, p.version, mine);
+      m_online_found = LobbyGame::Missing;
+      Netplay::SetGameVersion(mine);
+      Netplay::SetLobbyGame(LobbyGame::Missing);
+      if (m_online_region_has_offer)
+        m_online_prefer = "regiondl";
+      ShowToast("The host has the " + p.version + " version and yours is the " + mine +
+                    ": on N64 and PS1 both need the same one",
+                0);
+      Play("error");
+    }
+  }
+  // ((02.09, the owner) The host: a player whose N64 or PS1 version is of the other TV family than the room's - why it
+  // can't play, once a room for each player and version (its card and the room's notes say it while it is there).)
+  if (v.host && v.phase == Netplay::Phase::Room && !v.together && !v.link)
+  {
+    const std::string room_version = OnlineVersionText(m_online_game);
+    for (const Netplay::PlayerView& p : v.players)
+    {
+      if (p.me || p.id == 0 || !RegionClash(v.game.console, p.version, room_version))
+        continue;
+      if (m_online_clash_told.insert(std::to_string(p.id) + '\n' + p.nick + '\n' + p.version).second)
+      {
+        ShowToast(RegionGuestLine(p.nick, p.version, room_version), 0);
+        Log("online: " + p.nick + "'s version " + p.version + ", the room's " + room_version +
+            ": the two TV families don't play together (RegionClash)");
+      }
+    }
+  }
+  else if (v.phase == Netplay::Phase::Off)
+  {
+    m_online_clash_told.clear();
   }
   // (00.95) A Game Boy link cable room. A guest: its game for Game Boy 2 - at first the room's - and its save, said
   // once it has the room's game. The host: the guest's game looked for among ours.
@@ -16246,6 +21848,7 @@ bool Menu::Impl::OnlinePanelInput(uint32_t pressed)
   if (setting != SET_ONLINE && setting != SET_ONLINE_HOST && setting != SET_ONLINE_ROOM && setting != SET_OL_SETTINGS &&
       setting != SET_OL_CREATE && setting != SET_OL_PROFILE && setting != SET_OL_PUBLIC && setting != SET_OL_CODE &&
       setting != SET_OL_DELETE && setting != SET_MY_STATS && setting != SET_OL_REPLACE && setting != SET_OL_LINKGAME &&
+      setting != SET_OL_REGION &&
       setting != SET_OL_CHECK && setting != SET_OL_CHECK_LIST)
     return false;
   // (01.05) Check My Games: Up / Down its rows; Cross a console's games; Circle back (Check My Games to Online
@@ -16376,8 +21979,33 @@ bool Menu::Impl::OnlinePanelInput(uint32_t pressed)
       OnlineAction("world");  // (01.07)
     else if (key == "ol:ranking" && (pressed & (BTN_CROSS | BTN_LEFT | BTN_RIGHT)))
       OnlineAction("ranking");
+    else if (key == "ol:friendstatus" && (pressed & (BTN_CROSS | BTN_LEFT | BTN_RIGHT)))
+      OnlineAction("friendstatus");  // ((01.92))
+    else if (key == "ol:connected" && (pressed & (BTN_CROSS | BTN_LEFT | BTN_RIGHT)))
+      OnlineAction("friendconnected");
     else if (key == "ol:worldmuted" && (pressed & BTN_CROSS))
       OnlineAction("worldmuted");
+    else if (key.rfind("ol:t_", 0) == 0)
+    {
+      // ((02.02) The testers' Test Options: Cross and Right to the next value, Left to the one before.)
+      if (key == "ol:t_head" || !(pressed & (BTN_CROSS | BTN_LEFT | BTN_RIGHT)))
+        return true;
+      const int step = (pressed & BTN_LEFT) ? -1 : 1;
+      Netplay::TestOptions t = Netplay::GetTestOptions(m_data_dir);
+      if (key == "ol:t_ps1rb")
+        t.ps1_rollback = (t.ps1_rollback + step + 3) % 3;
+      else if (key == "ol:t_ps1sw")
+        t.ps1_software = !t.ps1_software;
+      else if (key == "ol:t_dark")
+        t.dark = !t.dark;
+      else if (key == "ol:t_every")
+        t.save_every = t.save_every == 1 ? 2 : 1;
+      else if (key == "ol:t_n64rb")
+        t.n64_rollback = (t.n64_rollback + step + 3) % 3;
+      Netplay::SetTestOptions(m_data_dir, t);
+      OpenOnlineSettings(key);
+      Play("confirm");
+    }
     else if (!(pressed & BTN_CROSS))
       return true;
     else if (key == "ol:nick")
@@ -16513,6 +22141,46 @@ bool Menu::Impl::OnlinePanelInput(uint32_t pressed)
     Netplay::Refuse(std::atoi(action.c_str() + 7));
     ShowToast(v.asking_nick + " was not accepted", 0);
     Play("back");
+  }
+  else if (action == "regiondl")
+  {
+    // ((02.09, the owner) the host's version to Downloads: from the room, or from the table's panel - closed)
+    const bool notice = m_panel.setting == SET_OL_REGION;
+    DownloadHostVersion();
+    if (notice)
+      m_panel.open = false;
+  }
+  else if (action == "regionclose")
+  {
+    m_panel.open = false;
+    Play("back");
+  }
+  else if (action == "buzz")
+  {
+    // ((02.15, Gabriel via the owner) Ring the Host: its PS4 sounds a bell and says we wait here.)
+    int wait = 0;
+    switch (Netplay::Buzz(&wait))
+    {
+    case Netplay::BuzzResult::Sent:
+      ShowToast("The host's PS4 is ringing", 0, 3.0f);
+      Play("confirm");
+      break;
+    case Netplay::BuzzResult::TooSoon:
+      ShowToast("You can ring again in " + std::to_string(std::max(1, wait)) + " s", 0);
+      Play("error");
+      break;
+    case Netplay::BuzzResult::NoMore:
+      ShowToast("You rang the host enough times in this room", 0);
+      Play("error");
+      break;
+    case Netplay::BuzzResult::HostCant:
+      ShowToast("The host's EmuSuNi is older: it can't be rung", 0, 4.0f);
+      Play("error");
+      break;
+    default:
+      Play("error");
+      break;
+    }
   }
   else if (action == "anyway")
   {
@@ -16833,6 +22501,8 @@ void Menu::Impl::BuildVitaFirmwarePanel()
     add(s.phase == Vita::Phase::Verifying ? "Checking the file that came..." : "Copying...", 2);
     lines.push_back("File " + std::to_string(std::clamp(s.part, 0, Vita::PART_COUNT - 1) + 1) + " of 3");
     lines.push_back(std::to_string(std::clamp<int64_t>(s.done * 100 / std::max<int64_t>(s.total, 1), 0, 100)) + "%");
+    ProgressLines(&lines, static_cast<uint64_t>(std::max<int64_t>(s.done, 0)),
+                  static_cast<uint64_t>(std::max<int64_t>(s.total, 0)));  // ((02.02) its bar, the bytes, the time left)
     options = {"Stop"};
   }
   else
@@ -17238,6 +22908,52 @@ void Menu::Impl::OpenHelpPanel()
     m_telegram_qr = LoadPngTexture(m_assets_dir + "/xmb/telegram-qr.png");  // (01.04)
 }
 
+// (02.06, the owner: «agrega al menu ajustes una nueva que diga donaciones y coloca este QR») Settings -> Donations:
+// the owner's PayPal QR code, big - a phone reads it from the sofa -, under a short line (DrawSidePanel). The PS4 opens
+// no link and reaches nothing here: a picture (assets/xmb/donate-qr.png, its modules 10 pixels each, loaded the first
+// time it opens). In every version, the public one too.
+void Menu::Impl::OpenDonationsPanel()
+{
+  m_panel.title = "Donations";
+  std::vector<std::string> lines = {""};
+  AddWrapped([this](const std::string& line) { return WrapText(m_font, 28, line, 550.0f); },
+             "Scan the code with your phone to donate with PayPal.", &lines);
+  m_panel.lines = std::move(lines);
+  if (m_donate_qr == ImTextureID{})
+    m_donate_qr = LoadPngTexture(m_assets_dir + "/xmb/donate-qr.png");
+  Log(m_donate_qr == ImTextureID{} ? "donations: its QR code couldn't be read" : "donations: the QR code shown");
+}
+
+// (02.09, the owner) Cross on a listed room whose N64 or PS1 game is of the other TV family's version than ours (its
+// row: "Needs its Europe version"): why - the host's version, its file's name, ours -, and Download the Host's Version
+// when the Downloads tab has it; Close (or Circle) back to the table.
+void Menu::Impl::OpenRegionNotice(const OnlineRow& row)
+{
+  const std::string mine = OnlineVersionText(row.game);
+  RegionClashFound(row.room.game, row.needs_version, mine);
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_OL_REGION;
+  m_panel.title = "Join a Room";
+  std::vector<std::string> lines = {""};
+  const auto wrap = [this](const std::string& line) { return WrapText(m_font, 28, line, 550.0f); };
+  AddWrapped(wrap, RegionHostLine(), &lines);
+  lines.push_back("");
+  AddWrapped(wrap, RegionYoursLine(mine), &lines);
+  m_panel.lines = std::move(lines);
+  m_panel.options.clear();
+  m_online_actions.clear();
+  if (m_online_region_has_offer)
+  {
+    m_panel.options.push_back("Download the Host's Version");
+    m_online_actions.push_back("regiondl");
+  }
+  m_panel.options.push_back("Close");
+  m_online_actions.push_back("regionclose");
+  m_panel.selected = 0;
+  Play("error");
+}
+
 // ---- Send Log (00.91, src/LogReport.h) ----
 
 // Settings -> Send Log: what goes and Send (a send under way: how it goes).
@@ -17483,7 +23199,6 @@ void Menu::Impl::BuildPortableCopyPanel()
   std::vector<std::string> lines = {""};
   const auto wrap = [this](const std::string& text) { return WrapText(m_font, 28, text, 550.0f); };
   auto add = [&](const std::string& text) { AddWrapped(wrap, text, &lines); };
-  auto mb = [](uint64_t bytes) { return std::to_string((bytes + (1u << 19)) >> 20); };
   if (!m_portable_ended)
   {
     lines.push_back(to_drive ? m_portable_plan.to : m_portable_plan.from);
@@ -17491,11 +23206,12 @@ void Menu::Impl::BuildPortableCopyPanel()
     if (p.listing.load())
     {
       lines.push_back("Looking at your data...");
+      ProgressLines(&lines, 0, 0);  // ((02.02) its bar's light: how much isn't known yet)
     }
     else
     {
       lines.push_back(std::to_string(p.looked.load()) + " of " + std::to_string(p.files.load()) + " files");
-      lines.push_back(mb(p.bytes_done.load()) + " of " + mb(p.bytes_total.load()) + " MB");
+      ProgressLines(&lines, p.bytes_done.load(), p.bytes_total.load());  // ((02.02) its bar, the bytes, the time left)
     }
     lines.push_back("");
     add("A copy: nothing is deleted.");
@@ -17505,6 +23221,7 @@ void Menu::Impl::BuildPortableCopyPanel()
   }
   else if (m_portable_ok)
   {
+    ProgressEnd(&lines, 1);
     add(to_drive ? "Done: your data is on the drive." : "Done: the drive's data is on this PS4.");
     lines.push_back("");
     lines.push_back(std::to_string(p.copied.load()) + " files copied");
@@ -17527,6 +23244,7 @@ void Menu::Impl::BuildPortableCopyPanel()
       std::lock_guard lock(p.mutex);
       error = p.error;
     }
+    ProgressEnd(&lines, error == "stopped" ? -2 : -1);
     if (error == "stopped")
     {
       add("Stopped: nothing was turned on or off.");
@@ -17826,7 +23544,12 @@ void Menu::Impl::TourCommand(const std::string& command)
   }
   else if (word == "style")
   {
-    m_prefs.style = rest == "xmb" ? "xmb" : "library";
+    m_prefs.style = StyleOf(StyleIndex(rest));  // ((02.01) library, xmb or showcase)
+    s_tabs_home = NewStyle();
+    s_console_order_version++;
+    MenuShowcase::LoadingLook().store(LoadingLookOf());
+    if (!NewStyle() && m_category == static_cast<int>(Category::Home))
+      m_category = static_cast<int>(Category::Games);
     ApplyPreferences();
     BuildItems();
     m_category_pos = static_cast<float>(ColumnIndex(m_category));
@@ -18023,8 +23746,11 @@ std::string Menu::Impl::Fit(ImFont* font, float size, std::string text, float wi
 
 void Menu::Impl::DrawBackground()
 {
+  const float mt = s_reduce_motion ? 3.0f : m_time;  // ((02.01) Reduce Motion: still)
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   const Theme& theme = CurrentTheme();
+  if (DrawMenuBackground(dl, false))
+    return;  // ((01.99) the console's background)
   if (m_wallpaper != ImTextureID{})
   {
     dl->AddImage(ImTextureRef(m_wallpaper), ImVec2(0, 0), ImVec2(W, H));
@@ -18037,6 +23763,8 @@ void Menu::Impl::DrawBackground()
   }
   const ImU32 top = Rgba(theme.top), bottom = Rgba(theme.bottom);
   dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), top, top, bottom, bottom);
+  if (!ThemeWaves())
+    return;  // ((02.04) Background Effect None, or another one in their place)
 
   // Waves: translucent ribbons drifting across the middle of the screen.
   struct Wave
@@ -18056,11 +23784,11 @@ void Menu::Impl::DrawBackground()
     std::vector<ImVec2> edge;
     for (float x = -step; x <= W + step; x += step)
     {
-      const float t = m_time * wave.speed;
+      const float t = mt * wave.speed;
       const float y = wave.base + wave.amplitude * std::sin(x * k + t + wave.phase) +
                       wave.amplitude * 0.35f * std::sin(x * k * 2.3f - t * 1.7f + wave.phase);
       const float thick =
-          wave.thickness * (0.65f + 0.35f * std::sin(x * k * 0.6f + m_time * 0.4f + wave.phase));
+          wave.thickness * (0.65f + 0.35f * std::sin(x * k * 0.6f + mt * 0.4f + wave.phase));
       const ImVec2 p_top(x, y), p_bottom(x, y + thick);
       if (x > -step)
       {
@@ -18076,16 +23804,16 @@ void Menu::Impl::DrawBackground()
   }
 }
 
-void Menu::Impl::DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 c, float s, ImU32 color)
+void Menu::Impl::DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 c, float s, ImU32 color, bool always)
 {
   // ((01.26, a player and the owner) Settings -> Console Icons: a console's list drawn as the console, its controller,
   // or not at all - src/ConsoleArt.h's drawings, else the ones below.)
-  if (const int system = SystemOfList(static_cast<int>(category)); system >= 0)
+  if (const int system = SystemOfList(static_cast<int>(category)); system >= 0 && !always)
   {
-    const std::string mode = Settings::Get("console_icons");
-    if (mode == "none")
+    // ((02.07) Icons per Console's choice, else Console Icons': DrawConsoleIcon.)
+    if (IconChoice(GetSystem(static_cast<SystemId>(system)).key) == "none")
       return;
-    if (DrawConsoleArt(dl, static_cast<SystemId>(system), mode == "controller", c, s, color))
+    if (DrawConsoleIcon(dl, static_cast<SystemId>(system), c, s, color, false))
       return;
   }
   const float r = s * 0.5f;
@@ -18111,6 +23839,8 @@ void Menu::Impl::DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 c, f
   }
   case Category::Games:
   {
+    if (DrawAllIcon(dl, c, s, color))
+      break;  // ((02.14, Gabriel) its own picture, chosen in Icons per Console)
     // Every console's games: three game boxes side by side, the middle one in front.
     const ImU32 shade = IM_COL32(0, 0, 0, 100);
     for (int i : {-1, 1, 0})
@@ -18624,9 +24354,62 @@ void Menu::Impl::DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 c, f
     break;
   }
 #endif
-  case Category::Favorites:
-    DrawStar(dl, c, r * 0.95f, color);
+#if !defined(EMUSUNI_OPENBOR) && (defined(EMUSUNI_VITA) || defined(EMUSUNI_MUGEN))
+  case Category::NoOpenborGames:  // (01.95: with-vita or with-mugen without with-openbor: OpenBOR's place; never shown)
     break;
+#endif
+#ifdef EMUSUNI_GAMECUBE
+#ifndef EMUSUNI_MUGEN
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA)
+  case Category::NoOpenborGames:
+#endif
+#ifndef EMUSUNI_VITA
+  case Category::NoVitaGames:
+#endif
+  case Category::NoMugenGames:  // (with-gamecube: the places of consoles this build hasn't; never shown)
+    break;
+#endif
+  case Category::GamecubeGames:
+  {
+    // (with-gamecube) A cube-shaped console seen from above: its square body, the round disc lid in the middle and the
+    // handle's slot at the back (no overlap: the colour can be see-through). A stand-in until Frontend draws its own.
+    const ImU32 hole = IM_COL32(0, 0, 0, 130);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.82f, c.y - r * 0.82f), ImVec2(c.x + r * 0.82f, c.y + r * 0.82f), color,
+                      r * 0.18f);
+    dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.1f), r * 0.44f, hole, 28);  // the disc lid
+    dl->AddRectFilled(ImVec2(c.x - r * 0.5f, c.y - r * 0.7f), ImVec2(c.x + r * 0.5f, c.y - r * 0.56f), hole,
+                      r * 0.05f);  // the handle's slot
+    break;
+  }
+#endif
+  case Category::Favorites:
+    DrawFavoritesIcon(dl, c, s, r * 0.95f, color);  // ((02.09) its own picture, else the star)
+    break;
+  case Category::JackSparrow:
+  {
+    // (JackSparrow inside EmuSuNi) A download: an arrow down into a tray.
+    dl->AddRectFilled(ImVec2(c.x - r * 0.12f, c.y - r * 0.85f), ImVec2(c.x + r * 0.12f, c.y + r * 0.1f), color,
+                      r * 0.06f);
+    dl->AddTriangleFilled(ImVec2(c.x - r * 0.45f, c.y - r * 0.05f), ImVec2(c.x + r * 0.45f, c.y - r * 0.05f),
+                          ImVec2(c.x, c.y + r * 0.42f), color);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.85f, c.y + r * 0.6f), ImVec2(c.x + r * 0.85f, c.y + r * 0.8f), color,
+                      r * 0.08f);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.85f, c.y + r * 0.25f), ImVec2(c.x - r * 0.65f, c.y + r * 0.8f), color,
+                      r * 0.08f);
+    dl->AddRectFilled(ImVec2(c.x + r * 0.65f, c.y + r * 0.25f), ImVec2(c.x + r * 0.85f, c.y + r * 0.8f), color,
+                      r * 0.08f);
+    break;
+  }
+  case Category::Home:
+  {
+    // ((02.01) The Showcase style's Home: a house - its roof, its walls, the door.)
+    dl->AddTriangleFilled(ImVec2(c.x, c.y - r * 0.85f), ImVec2(c.x + r * 0.9f, c.y - r * 0.05f),
+                          ImVec2(c.x - r * 0.9f, c.y - r * 0.05f), color);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.62f, c.y - r * 0.1f), ImVec2(c.x - r * 0.12f, c.y + r * 0.8f), color);
+    dl->AddRectFilled(ImVec2(c.x + r * 0.12f, c.y - r * 0.1f), ImVec2(c.x + r * 0.62f, c.y + r * 0.8f), color);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.12f, c.y - r * 0.1f), ImVec2(c.x + r * 0.12f, c.y + r * 0.2f), color);
+    break;
+  }
   case Category::Online:
   {
     // (00.23) A globe: its outline, the equator and two meridians.
@@ -18699,16 +24482,23 @@ void Menu::Impl::DrawItem(ImDrawList* dl, const Item& item, float y, bool select
   if (item.game >= 0)
   {
     float aspect = 0.7f;
-    const ImTextureID cover = Cover(item.game, &aspect);
+    bool flat = false;  // ((02.10) Game Pictures: its own shape, as wide as the row's tile at most; no shadow)
+    const ImTextureID cover = ShownCover(item.game, &aspect, &flat);
     if (cover != ImTextureID{})
     {
-      const float ch = selected ? 150.0f : 112.0f;
-      const float cw = ch * aspect;
+      float ch = selected ? 150.0f : 112.0f;
+      float cw = ch * aspect;
+      if (flat && cw > icon_w)
+      {
+        cw = icon_w;
+        ch = cw / aspect;
+      }
       const ImVec2 cmin(x - cw * 0.5f, y - ch * 0.5f), cmax(x + cw * 0.5f, y + ch * 0.5f);
-      dl->AddRectFilled(ImVec2(cmin.x + 4, cmin.y + 6), ImVec2(cmax.x + 4, cmax.y + 6),
-                        IM_COL32(0, 0, 0, static_cast<int>(alpha * 90)), 6.0f);
+      if (!flat)
+        dl->AddRectFilled(ImVec2(cmin.x + 4, cmin.y + 6), ImVec2(cmax.x + 4, cmax.y + 6),
+                          IM_COL32(0, 0, 0, static_cast<int>(alpha * 90)), 6.0f);
       dl->AddImageRounded(ImTextureRef(cover), cmin, cmax, ImVec2(0, 0), ImVec2(1, 1),
-                          IM_COL32(255, 255, 255, static_cast<int>(alpha * 255)), 6.0f);
+                          IM_COL32(255, 255, 255, static_cast<int>(alpha * 255)), flat ? 0.0f : 6.0f);
       if (selected)
         dl->AddRect(cmin, cmax, Rgba(theme.text, alpha * 0.9f), 6.0f, 0, 3.0f);
     }
@@ -18782,7 +24572,7 @@ void Menu::Impl::DrawItem(ImDrawList* dl, const Item& item, float y, bool select
     }
     // (01.05, the owner) Its file the standard version or not, right after the stars (under them is the next row): its
     // word too for the game selected.
-    if (const int mark = StandardMark(game))
+    if (const int mark = m_look_standard ? StandardMark(game) : 0)  // ((02.01) Standard Version Mark)
       sx += DrawStandardMark(dl, ImVec2(sx, sub_y + 17), 10.0f, mark, alpha, selected) + 16;
     // RetroAchievements' mark (00.77): its achievements' "RA" after them.
     if (m_ra_marks && game.ra.state == Achievements::LibraryInfo::State::Known)
@@ -18792,7 +24582,7 @@ void Menu::Impl::DrawItem(ImDrawList* dl, const Item& item, float y, bool select
       sx += MARK_H * 1.75f + 16;
     }
     // ((01.36) A hack - its path through a "hacks" folder: "HACKS" after them.)
-    if (InHacksFolder(game.rom.path))
+    if (m_look_hacks && InHacksFolder(game.rom.path))  // ((02.01) Hacks Mark)
     {
       constexpr float MARK_H = 26.0f;
       const float mw = HackMarkWidth(m_bold, MARK_H);
@@ -18833,6 +24623,12 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
       DrawRoomScreen(dl, dt);
       return;
     }
+  }
+  // ((02.12, Gabriel via the owner) Full Description: the whole screen - its picture big, its text beside it.)
+  if (m_panel.setting == SET_DESCRIPTION)
+  {
+    DrawDescriptionScreen(dl, dt);
+    return;
   }
   const Theme& theme = CurrentTheme();
   const float width = m_panel.rows.empty() ? 640.0f : 880.0f;
@@ -18925,6 +24721,12 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
   const float line_size = crowded ? 26.0f : 28.0f;
   for (const std::string& line : m_panel.lines)
   {
+    if (line == PROGRESS_LINE)  // ((02.02) an install's bar)
+    {
+      DrawProgressBar(dl, ImVec2(x0 + 50, y + 4), width - 100);
+      y += line_step;
+      continue;
+    }
     // Information's rating: its stars at the line's end.
     constexpr float STAR_R = 12.0f;
     const bool stars = m_panel.stars >= 0 && line == m_panel.stars_line;
@@ -18945,6 +24747,20 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
     if (!label.empty())
       Text(dl, m_bold, 26, ImVec2(p0.x + (QR - TextWidth(m_bold, 26, label)) * 0.5f, p0.y + QR + 6), text, label);
   };
+  if (m_panel.setting == SET_DONATIONS && m_donate_qr != ImTextureID{})
+  {
+    // ((02.06, the owner) Donations: the QR code big at its own size (450: sharp - no smoothing, every module 10
+    // pixels, on whole pixels), centred, its white margin with it; the short address under it.)
+    constexpr float DONATE_QR = 450.0f, DONATE_LABEL = 26.0f;
+    const float qx = std::floor(x0 + (width - DONATE_QR) * 0.5f);
+    const float qy = std::floor(std::min(y + 10.0f, H - 150.0f - DONATE_QR - DONATE_LABEL - 12.0f));
+    dl->AddImage(ImTextureRef(m_donate_qr), ImVec2(qx, qy), ImVec2(qx + DONATE_QR, qy + DONATE_QR), ImVec2(0, 0),
+                 ImVec2(1, 1), IM_COL32(255, 255, 255, static_cast<int>(255 * m_panel.slide)));
+    const std::string address = "paypal.com/donate";
+    Text(dl, m_bold, DONATE_LABEL,
+         ImVec2(std::floor(qx + (DONATE_QR - TextWidth(m_bold, DONATE_LABEL, address)) * 0.5f), qy + DONATE_QR + 10.0f),
+         text, address);
+  }
   if (m_panel.setting == SET_HELP && m_help_qr != ImTextureID{})
   {
     // (00.90) How to Help: the project's website as a QR code; (01.04, the owner) the group on Telegram's beside it.
@@ -19134,6 +24950,12 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
                    "any case.";
         }
       }
+      else if (row.key.rfind("ctlturbo:", 0) == 0)  // (02.02)
+        help = "Turbo: while its button is held, the game sees it pressed again and again (a shooting game's fire). "
+               "Cross: on or off.";
+      else if (row.key == "ctlturborate")
+        help = "How many times a second a turbo button is pressed while it is held. If a game misses some presses, "
+               "choose a slower one.";
       else if (row.key.rfind("load:", 0) == 0)
         help = "Cross: starts the game in this state.";  // (01.27: Triangle -> Load State)
       else if (row.key.rfind("ctlstick:", 0) == 0)
@@ -19257,7 +25079,9 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
           shown = PS4Lang::T(Controls::FastForwardHelp(m_panel.game_id, static_cast<SystemId>(m_panel.system)));
         if (!setting->live)
           shown += std::string(" ") + PS4Lang::T("(Next game start.)");
-        const Settings::Choice* choice = Settings::FindChoice(*setting, Settings::Get(row.key, m_panel.game_id));
+        const std::string own = GameTextures::PageValue(row.key, m_panel.game_id);  // ((01.99) Texture Pack's)
+        const Settings::Choice* choice =
+            Settings::FindChoice(*setting, own.empty() ? Settings::Get(row.key, m_panel.game_id) : own);
         // Quality on a game's page: what the level does on that console.
         const std::string level = choice && row.key == "quality" && m_panel.system >= 0 ?
                                       Settings::QualityHelp(choice->value, static_cast<SystemId>(m_panel.system)) :
@@ -19333,11 +25157,19 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
       x -= 40.0f;
     }
   }
-  else if (m_online_ask >= 0)
+  else if (m_online_ask >= 0 || m_friend_invite_open)
   {
-    // (00.86) A player asking to join: the notice's buttons.
+    // (00.86) A player asking to join, (01.92) a friend's invitation: the notice's buttons.
     hint("Later", "Circle");
     hint("Select", "Cross");
+  }
+  else if (m_music_chord.Waiting())
+  {
+    // ((02.11, the owner) R2 held: the music's buttons (from the right: they read R2, R1, L1, Square).)
+    hint("Pause / Play", "Square");
+    hint("Previous Song", "L1");
+    hint("Next Song", "R1");
+    hint("Menu Music", "R2");
   }
   else if (m_panel.open && m_panel.setting == SET_ONLINE_ROOM && m_together.on)
   {
@@ -19364,7 +25196,13 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
     if (!m_panel.options.empty())
       hint("Select", "Cross");
     if (!m_panel.rows.empty())
-      hint(m_panel.setting == SET_NO_COVER ? "Select" : "Change", "Cross");
+      hint(m_panel.setting == SET_NO_COVER ||
+                   (m_panel.setting >= SET_BACKGROUNDS && m_panel.setting <= SET_BG_REMOVE_CONFIRM) ||
+                   (m_panel.setting >= SET_LOOK_ICONS && m_panel.setting <= SET_LOOK_FILES_REMOVE) ||
+                   m_panel.setting == SET_LOOK_MUSIC_CONSOLES ?
+               "Select" :
+               "Change",
+           "Cross");
   }
   else if (m_category == static_cast<int>(Category::Online))
   {
@@ -19399,6 +25237,18 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
       hint("Previous Game", "Square");
       return;
     }
+    if (m_online_page == PAGE_FRIENDS)
+    {
+      hint("Add by Code", "Triangle");  // ((01.92) the friends)
+      hint("Search Players", "Square");  // ((02.02))
+      hint("Select", "Cross");
+      return;
+    }
+    if (m_online_page == PAGE_CONNECTED)
+    {
+      hint("Select", "Cross");  // ((01.92) every player online now)
+      return;
+    }
     hint("Join with Code", "Triangle");
     hint("Create Room", "Square");
     // (00.86: Cross on our own room goes back to it.)
@@ -19408,6 +25258,50 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
     if (!mine && OnlineRowCanWatch() && !OnlineRowWatch())
       hint("Watch", "Touchpad");
     hint(mine ? "Go to Your Room" : OnlineRowWatch() ? "Watch" : "Join", "Cross");
+  }
+  else if (m_category == static_cast<int>(Category::JackSparrow))
+  {
+    // (JackSparrow inside EmuSuNi) Its page's buttons (src/JackSparrowUi.h), in reading order: drawn from the right,
+    // so the last first; a second glyph (L2) before its first (R2), the Online tab's way.
+    const std::vector<JackSparrowUi::Hint> jsp_hints = JackSparrowUi::Hints();
+    for (auto it = jsp_hints.rbegin(); it != jsp_hints.rend(); ++it)
+    {
+      hint(it->label, it->glyph.c_str());
+      if (!it->glyph2.empty())
+      {
+        x += 32.0f - PS4Glyphs::Width(it->glyph2.c_str(), 36);
+        PS4Glyphs::Draw(dl, m_bold, it->glyph2.c_str(), x, y, 36, 0.9f);
+        x -= 40.0f;
+      }
+    }
+  }
+  else if (NewStyle() && m_category == static_cast<int>(Category::Home))
+  {
+    // ((02.01) the Showcase and Collection styles' Home: a console's tab, a game continued (Collection: or started)
+    // ((02.09, the owner) The game chosen: Cross continues it from its newest state, Square plays it from the start -
+    // both styles; one without a state (or whose console has none): Cross plays it.)
+    if (m_home_row == 1 && m_home_recent >= 0 && m_home_recent < static_cast<int>(m_home_recents.size()))
+    {
+      if (HomeContinues(m_home_recent))
+      {
+        hint("Play From the Start", "Square");
+        hint("Continue", "Cross");
+      }
+      else
+      {
+        hint("Play", "Cross");
+      }
+    }
+    else
+    {
+      hint("Open", "Cross");
+    }
+  }
+  else if (NewStyle() && m_show_actions)
+  {
+    // ((02.01) a game's actions being chosen in its panel)
+    hint("Back", "Circle");
+    hint("Select", "Cross");
   }
   else
   {
@@ -19420,9 +25314,20 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
         hint("Clear Search", "Circle");
       else if (!FolderLine(m_category).empty())
         hint("Back", "Circle");  // ((01.47) up to the folder above)
-      hint("Search", "R2");
-      if (game)
-        hint("Favorite", "L2");
+      if (Collection())
+      {
+        // ((02.01) Collection: L2 / R2 the previous and next letter; Search and Favorite in Triangle's actions)
+        hint("Previous / Next Letter", "R2");
+        x += 32.0f - PS4Glyphs::Width("L2", 36);
+        PS4Glyphs::Draw(dl, m_bold, "L2", x, y, 36, 0.9f);
+        x -= 40.0f;
+      }
+      else
+      {
+        hint("Search", "R2");
+        if (game)
+          hint("Favorite", "L2");
+      }
       hint("Refresh", "Square");
       hint("Order and Filters", "Options");  // ((01.18) until 01.17: Sort, the next order at once)
       if (m_ra_marks)
@@ -19431,7 +25336,7 @@ void Menu::Impl::DrawHints(ImDrawList* dl)
     if (IsSettingsPage(m_category) || (m_category == static_cast<int>(Category::Settings) && m_settings_group >= 0))
       hint("Back", "Circle");
     if (game)
-      hint("Options", "Triangle");
+      hint(NewStyle() ? "Actions" : "Options", "Triangle");  // ((02.01) the new styles: the game's actions)
     hint(game ? "Play" : folder ? "Open" : "Select", "Cross");
   }
 }
@@ -19460,8 +25365,9 @@ void Menu::Impl::DrawPageTitle(ImDrawList* dl, Category category, const std::str
   constexpr float X = 90.0f, Y = 150.0f, BASE = 76.0f;
   // ((01.26) Settings -> Icon Size and Console Icons: a console's icon bigger or smaller - its top where it was -, or
   // none: the title at the icon's place.)
-  const bool console = SystemOfList(static_cast<int>(category)) >= 0;
-  const bool none = console && Settings::Get("console_icons") == "none";
+  const int page_system = SystemOfList(static_cast<int>(category));
+  const bool console = page_system >= 0;
+  const bool none = console && IconChoice(GetSystem(static_cast<SystemId>(page_system)).key) == "none";  // (02.07)
   const float ICON = none ? 0.0f : console ? BASE * ConsoleIconScale() : BASE;
   if (!none)
     DrawCategoryIcon(dl, category, ImVec2(X + ICON * 0.5f, Y + 8.0f + ICON * 0.5f), ICON, Rgba(theme.text, alpha));
@@ -19631,11 +25537,24 @@ float Menu::Impl::DrawConsoleInfo(ImDrawList* dl, SystemId id, float alpha)
 void Menu::Impl::Draw(float dt)
 {
   s_menu_scale = MenuScaleOf(Settings::Get("menu_size"));  // (00.85: Settings -> Menu Size, at once)
+  UpdateLook();  // ((02.01) Appearance's options, at once)
+  UpdateGamePictures();  // ((02.10) an import's end, LaunchBox's list of pictures)
+  UpdateSlides(dt);      // ((02.10) the chosen game's slideshow and description)
+  UpdateGameVideo();     // ((02.12) the Wheel's video: the player told what the last frame asked for)
   UpdateHiddenTabs(m_category);  // ((01.26) Settings -> Tabs Shown, at once)
-  if (Library())
+  if (Collection())
+    DrawCollectionBackground();  // ((02.01) its pixel light, the console's drawing huge behind)
+  else if (Showcase())
+    DrawShowcaseBackground();  // ((02.01) its light waves, in the console's colour)
+  else if (Wheel())
+    DrawWheelBackground();  // ((02.12) one of EmuSuNi's own backgrounds (Neon), else the one chosen
+  else if (Library())
     DrawLibraryBackground();
   else
     DrawBackground();
+  if (m_bg_texture == ImTextureID{})
+    DrawLookEffect(ImGui::GetBackgroundDrawList());  // ((02.01) Background Effect, over the theme's or the style's)
+  DrawGameBackdrop(ImGui::GetBackgroundDrawList());
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   const Theme& theme = CurrentTheme();
 
@@ -19673,7 +25592,7 @@ void Menu::Impl::Draw(float dt)
       const float size = console ? base * ConsoleIconScale() : base;
       const float icon_y = row_y + (base - size) * 0.5f;
       const float alpha = 0.55f + 0.45f * focus;
-      if (console && Settings::Get("console_icons") == "none")
+      if (console && IconChoice(GetSystem(static_cast<SystemId>(SystemOfList(c))).key) == "none")  // (02.07)
       {
         const char* name = TabName(c);
         const float font = 26.0f + 12.0f * focus * ConsoleIconScale();
@@ -19718,9 +25637,17 @@ void Menu::Impl::Draw(float dt)
         continue;
       DrawItem(dl, items[i], y, i == m_selected[c], alpha * switch_alpha);
     }
+    // ((02.10) «Diapositivas y descripción»: the chosen game's slideshow at its right, its description under it)
+    if (IsGameList(c) && SlidesReady())
+      DrawSlides(dl, ImVec2(1400.0f, 312.0f), ImVec2(1820.0f, 627.0f), switch_alpha);
+    if (IsGameList(c))
+      DrawDescription(dl, ImVec2(1394.0f, SlidesReady() ? 654.0f : 400.0f), 432.0f, 5, switch_alpha);
     // (00.85) The Online column: its table under the icons, the whole width (no items of its own).
     if (c == static_cast<int>(Category::Online))
       DrawOnlineTable(dl, switch_alpha, 150.0f, W - 90.0f, 384.0f, 935.0f, true);
+    if (c == static_cast<int>(Category::JackSparrow))  // (JackSparrow inside EmuSuNi: its page, the whole width)
+      JackSparrowUi::Draw(dl, m_font, m_bold, {theme.text, theme.wave, theme.text != 0xFFFFFF}, switch_alpha,
+                          150.0f, W - 90.0f, 384.0f, 935.0f);
     if (m_prefs.clock)
     {
       const std::time_t now = std::time(nullptr);
@@ -19767,8 +25694,25 @@ void Menu::Impl::Draw(float dt)
     DrawSidePanel(dl, dt);
   }
   DrawOnlineAsk(dl, dt);  // (00.86: a player asking to join our room, over everything)
+  DrawFriendInvite(dl, dt);  // ((01.92) a friend's invitation, as well)
+  // ((02.02, Biblioteca grande) No game to show yet and the first read under way: how many it has found, on Showcase's
+  // pages too (the other looks say it in their empty lists) - a big USB drive's first read takes minutes.)
+  if (Showcase() && m_reading_shown >= 0 && m_games.empty() && m_toast_time <= 0.0f)
+  {
+    const int console = ReadingConsole();  // ((02.04) one console's read: its name)
+    const std::string reading =
+        (console < 0 ? std::string("Reading your games... ") :
+                       "Reading the games of " + std::string(GetSystem(static_cast<SystemId>(console)).name) + "... ") +
+        std::to_string(m_reading_shown) + " found";
+    const float w = TextWidth(m_bold, 30, reading) + 64.0f, h = 56.0f, y = 124.0f;
+    const ImVec2 p0(W * 0.5f - w * 0.5f, y), p1(W * 0.5f + w * 0.5f, y + h);
+    dl->AddRectFilled(p0, p1, Rgba(0x000000, 0.78f), h * 0.5f);
+    dl->AddRect(p0, p1, Rgba(CurrentTheme().wave, 0.9f), h * 0.5f, 0, 2.0f);
+    Text(dl, m_bold, 30, ImVec2(p0.x + 32, y + 11), Rgba(0xFFFFFF, 1.0f), reading, false);
+  }
   DrawToast(dl, dt);
-  if (Library() && m_panel.slide < 0.5f && m_online_ask < 0)
+  DrawNowPlaying(dl);  // ((02.10) the song's name a few seconds; (02.11) at the top left)
+  if (Library() && m_panel.slide < 0.5f && m_online_ask < 0 && !m_friend_invite_open)
     DrawLibraryHints(dl);
   else
     DrawHints(dl);
@@ -19795,14 +25739,46 @@ void Menu::Impl::DrawIntro(ImDrawList* dl, float dt)
 {
   if (!m_intro)
     return;
+  constexpr float LAND = 0.9f, OUT_START = 2.1f, END = 2.7f;
   if (m_intro_time == 0.0f)
-    Play("intro");
+  {
+    // ((02.10, the owner) Settings -> Appearance -> Animations -> Logo Entrance: Circles Joining (MenuIntro.h, its
+    // sound "entrance" - the player's own "entrance", else their own "intro", else EmuSuNi's) or Classic (below, its
+    // "intro").)
+    m_intro_join = Settings::Get("look_intro_style") != "classic";
+    const char* name = !m_intro_join                 ? "intro" :
+                       m_own_sounds.count("entrance") ? "entrance" :
+                       m_own_sounds.count("intro")    ? "intro" :
+                                                        "entrance";
+    Play(name);
+    // ((02.09) The menu's music after the logo and its sound - EmuSuNi's or the player's (themes/sounds): the longer of
+    // the two; no sound with Sound Effects off.)
+    float sound = 0.0f;
+    if (const auto it = m_sounds.find(name); it != m_sounds.end() && it->second && m_prefs.sounds)
+      sound = static_cast<float>(it->second->frames.size() / 2) / 48000.0f;
+    m_music_wait = m_time + std::max(m_intro_join ? MenuIntro::END : END, sound);
+  }
   m_intro_time += dt;
   const float t = m_intro_time;
-  constexpr float LAND = 0.9f, OUT_START = 2.1f, END = 2.7f;
-  if (t >= END)
+  if (t >= (m_intro_join ? MenuIntro::END : END))
   {
     m_intro = false;
+    return;
+  }
+  if (m_intro_join)
+  {
+    // ((02.10) The circles joining into the logo, the version under it.)
+    MenuIntro::Look look;
+    look.w = W;
+    look.h = H;
+    look.regular = m_font;
+    look.bold = m_bold;
+    look.glow = m_glow;
+    look.letters = m_logo;
+    look.letters_aspect = m_logo_aspect;
+    std::copy(std::begin(BUTTON_COLORS), std::end(BUTTON_COLORS), look.colors);
+    look.version = std::string("v") + App::VERSION;
+    MenuIntro::DrawJoin(dl, look, t);
     return;
   }
   auto clamp01 = [](float v) { return std::clamp(v, 0.0f, 1.0f); };
@@ -19907,8 +25883,11 @@ void Menu::Impl::DrawIntro(ImDrawList* dl, float dt)
 
 void Menu::Impl::DrawLibraryBackground()
 {
+  const float mt = s_reduce_motion ? 3.0f : m_time;  // ((02.01) Reduce Motion: still)
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
   const Theme& theme = CurrentTheme();
+  if (DrawMenuBackground(dl, true))
+    return;  // ((01.99) the console's background)
   if (m_wallpaper != ImTextureID{})
   {
     dl->AddImage(ImTextureRef(m_wallpaper), ImVec2(0, 0), ImVec2(W, H));
@@ -19919,7 +25898,8 @@ void Menu::Impl::DrawLibraryBackground()
   const float horizon = 600.0f;
   dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, horizon), bottom, bottom, top, top);
   dl->AddRectFilledMultiColor(ImVec2(0, horizon), ImVec2(W, H), top, top, bottom, bottom);
-  for (int r = 0; r < 3; r++)
+  const bool waves = ThemeWaves();  // ((02.04) its waves and specks as Background Effect says; the horizon stays)
+  for (int r = 0; r < (waves ? 3 : 0); r++)
   {
     const float base = 210.0f + r * 95.0f, amplitude = 50.0f + r * 18.0f;
     const float k = 2.0f * 3.14159265f / (1500.0f + r * 400.0f);
@@ -19928,8 +25908,8 @@ void Menu::Impl::DrawLibraryBackground()
     ImVec2 prev_top, prev_bottom;
     for (float x = -STEP; x <= W + STEP; x += STEP)
     {
-      const float y = base + amplitude * std::sin(x * k + m_time * speed + phase);
-      const float thick = 70.0f + 40.0f * std::sin(x * k * 0.7f + m_time * 0.2f + phase);
+      const float y = base + amplitude * std::sin(x * k + mt * speed + phase);
+      const float thick = 70.0f + 40.0f * std::sin(x * k * 0.7f + mt * 0.2f + phase);
       const ImVec2 p_top(x, y), p_bottom(x, y + thick);
       if (x > -STEP)
       {
@@ -19967,15 +25947,15 @@ void Menu::Impl::DrawLibraryBackground()
                    ImVec2(W * 0.85f, horizon), ImVec2(W * 0.5f, horizon), clear, clear, clear, haze);
   }
   // Square specks of light rising slowly (pixels, for a pixel-art console).
-  for (int i = 0; i < 46; i++)
+  for (int i = 0; i < (waves ? 46 : 0); i++)
   {
     const float h1 = std::fmod(std::sin(i * 12.9898f) * 43758.5453f, 1.0f);
     const float h2 = std::fmod(std::sin(i * 78.233f) * 12345.6789f, 1.0f);
     const float fx = std::abs(h1), fy = std::abs(h2);
     const float speed = 8.0f + fx * 14.0f;
-    const float y = H - std::fmod(fy * H + m_time * speed, H + 40.0f);
-    const float x = fx * W + std::sin(m_time * 0.3f + i) * 18.0f;
-    const float twinkle = 0.5f + 0.5f * std::sin(m_time * (0.8f + fy) + i * 1.7f);
+    const float y = H - std::fmod(fy * H + mt * speed, H + 40.0f);
+    const float x = fx * W + std::sin(mt * 0.3f + i) * 18.0f;
+    const float twinkle = 0.5f + 0.5f * std::sin(mt * (0.8f + fy) + i * 1.7f);
     const float size = 3.0f + fy * 4.0f;
     const float a = (0.10f + 0.25f * twinkle) * std::clamp(y / H * 1.4f, 0.0f, 1.0f);
     dl->AddRectFilled(ImVec2(x - size * 1.5f, y - size * 1.5f), ImVec2(x + size * 1.5f, y + size * 1.5f),
@@ -20018,9 +25998,27 @@ void Menu::Impl::DrawCover(ImDrawList* dl, int index, ImVec2 a, ImVec2 b, ImVec2
   const int a255 = static_cast<int>(std::clamp(alpha, 0.0f, 1.0f) * 255.0f);
   const ImU32 white = IM_COL32(255, 255, 255, a255);
   const float h = d.y - a.y;
-  dl->AddQuadFilled(ImVec2(a.x + 8, a.y + 12), ImVec2(b.x + 8, b.y + 12), ImVec2(c.x + 8, c.y + 12),
-                    ImVec2(d.x + 8, d.y + 12), IM_COL32(0, 0, 0, a255 * 45 / 100));
-  if (focus == 2)
+  // ((02.10) Game Pictures: a logo, a banner, a cartridge or a disc in place of the cover - its own shape: no box's shadow
+  // under it, no rounded corners, no frame unless it is the one chosen.)
+  bool flat = false;
+  const ImTextureID cover = ShownCover(index, nullptr, &flat);
+  if (!flat)
+    dl->AddQuadFilled(ImVec2(a.x + 8, a.y + 12), ImVec2(b.x + 8, b.y + 12), ImVec2(c.x + 8, c.y + 12),
+                      ImVec2(d.x + 8, d.y + 12), IM_COL32(0, 0, 0, a255 * 45 / 100));
+  if (focus == 2 && m_look_focus <= 0 && flat)
+  {
+    // ((02.15, PAYIN: «los cuadrados alrededor de los logos») a flat picture's halo: a soft light round it - its
+    // shape's, as the Wheel's logos, never a square.
+    MenuShowcase::Ui ui;
+    ui.glow = m_glow;
+    const ImVec2 lo(std::min(a.x, d.x), std::min(a.y, b.y)), hi(std::max(b.x, c.x), std::max(c.y, d.y));
+    const float gw = hi.x - lo.x, gh = hi.y - lo.y;
+    MenuShowcase::Glow(dl, ui, ImVec2(lo.x - gw * 0.30f, lo.y - gh * 0.55f), ImVec2(hi.x + gw * 0.30f, hi.y + gh * 0.55f),
+                       Rgba(theme.wave, alpha * 0.60f));
+    MenuShowcase::Glow(dl, ui, ImVec2(lo.x - gw * 0.12f, lo.y - gh * 0.25f), ImVec2(hi.x + gw * 0.12f, hi.y + gh * 0.25f),
+                       Rgba(0xFFFFFF, alpha * 0.18f));
+  }
+  else if (focus == 2 && m_look_focus <= 0)  // ((02.01) Mark of the Chosen One: the halo)
   {
     for (int i = 6; i >= 1; i--)
     {
@@ -20029,14 +26027,15 @@ void Menu::Impl::DrawCover(ImDrawList* dl, int index, ImVec2 a, ImVec2 b, ImVec2
                   ImVec2(d.x - g, d.y + g), Rgba(theme.wave, alpha * 0.07f * (7 - i)), 5.0f);
     }
   }
-  const ImTextureID cover = Cover(index, nullptr);
   const bool japan = game.rom.region.find("Japan") == 0;
   const System& system = GetSystem(game.rom.system);
   if (cover != ImTextureID{})
   {
-    dl->AddImageQuad(ImTextureRef(cover), a, b, c, d, ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1),
-                     ImVec2(0, 1), white);
-    const float r = 0.30f;
+    if (m_look_rounded && !flat)
+      MenuShowcase::ImageQuadRounded(dl, cover, a, b, c, d, 0.06f, white);  // ((02.01) Rounded Corners)
+    else
+      dl->AddImageQuad(ImTextureRef(cover), a, b, c, d, ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1), white);
+    const float r = m_look_reflection && !flat ? 0.30f : 0.0f;  // ((02.01) Reflection on the Floor; (02.11) not a flat one's)
     const ImVec2 ra(d.x, d.y + 6), rb(c.x, c.y + 6);
     const ImVec2 rc(c.x, c.y + 6 + (c.y - b.y) * r), rd(d.x, d.y + 6 + (d.y - a.y) * r);
     ImageQuadColors(dl, cover, ra, rb, rc, rd, ImVec2(0, 1), ImVec2(1, 1), ImVec2(1, 1 - r),
@@ -20063,13 +26062,27 @@ void Menu::Impl::DrawCover(ImDrawList* dl, int index, ImVec2 a, ImVec2 b, ImVec2
     dl->AddText(m_bold, std::max(12.0f, h * 0.04f), ImVec2(a.x + 14, a.y + stripe * 0.3f),
                 IM_COL32(255, 255, 255, a255), label.c_str());
   }
-  if (focus == 2)
+  if (focus == 2 && m_look_focus == 1)
+  {
+    // ((02.01) the four dots of the logo over it)
+    MenuShowcase::Ui ui;
+    ui.glow = m_glow;
+    ui.time = m_time;
+    MenuShowcase::Diamond(dl, ui, ImVec2((a.x + b.x) * 0.5f, std::min(a.y, b.y) - 34.0f), 12.0f, alpha);
+  }
+  // ((02.15) A flat picture: no frame at all - its halo or the four dots above; None: nothing.)
+  if (focus == 2 && flat)
+  {
+  }
+  else if (focus == 2 && m_look_focus == 2)
+    dl->AddQuad(a, b, c, d, Rgba(0xFFFFFF, alpha * 0.55f), 2.0f);  // ((02.01) none: its frame only)
+  else if (focus == 2)
   {
     dl->AddQuad(a, b, c, d, Rgba(theme.wave, alpha), 5.0f);
     dl->AddQuad(ImVec2(a.x + 4, a.y + 4), ImVec2(b.x - 4, b.y + 4), ImVec2(c.x - 4, c.y - 4),
                 ImVec2(d.x + 4, d.y - 4), Rgba(0xFFFFFF, alpha * 0.55f), 1.5f);
   }
-  else
+  else if (!flat)
   {
     dl->AddQuad(a, b, c, d, Rgba(0x8C6CFF, alpha * 0.6f), 3.0f);
   }
@@ -20101,7 +26114,7 @@ void Menu::Impl::DrawCover(ImDrawList* dl, int index, ImVec2 a, ImVec2 b, ImVec2
   // the keyboard.
   if (rating_alpha > 0.01f)
   {
-    if (const int mark = StandardMark(game))
+    if (const int mark = m_look_standard ? StandardMark(game) : 0)  // ((02.01) Standard Version Mark)
     {
       const float mr = std::max(6.0f, star_r * 0.75f);
       const float my = stars_edge + 9.0f + (stars ? star_r * 2.0f + 6.0f : 0.0f) + mr;
@@ -20118,7 +26131,7 @@ void Menu::Impl::DrawCover(ImDrawList* dl, int index, ImVec2 a, ImVec2 b, ImVec2
   if (ra_mark)
     DrawAchievementMark(dl, m_bold, ImVec2(c.x - inset, c.y - inset), mark_h, game.ra, alpha);
   // ((01.36) A hack - its path through a "hacks" folder: "HACKS" in the same corner, left of "RA".)
-  if (InHacksFolder(game.rom.path))
+  if (m_look_hacks && InHacksFolder(game.rom.path))  // ((02.01) Hacks Mark)
     DrawHackMark(dl, m_bold, ImVec2(c.x - inset - (ra_mark ? mark_h * 1.75f + inset : 0.0f), c.y - inset), mark_h,
                  alpha);
 }
@@ -20212,6 +26225,7 @@ void Menu::Impl::DrawLibrary(ImDrawList* dl, float dt)
   float away = m_tab_pos - static_cast<float>(tab);
   away -= std::round(away / static_cast<float>(TAB_COUNT)) * static_cast<float>(TAB_COUNT);
   const float alpha = std::clamp(1.0f - std::abs(away) * 1.6f, 0.0f, 1.0f) * m_page_alpha;
+  const int page_vertices = dl->VtxBuffer.Size;  // ((02.01) Tab Transition: the page's, moved below)
   switch (static_cast<Category>(m_category))
   {
   case Category::Games:
@@ -20247,8 +26261,24 @@ void Menu::Impl::DrawLibrary(ImDrawList* dl, float dt)
 #ifdef EMUSUNI_MUGEN
   case Category::MugenGames:
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  case Category::GamecubeGames:
+#endif
   case Category::Favorites:
-    DrawLibraryGames(dl, alpha, m_category);
+    if (Collection())
+      DrawCollectionGames(dl, alpha, m_category);  // ((02.01) the shelf of spines, the game out of it)
+    else if (Wheel())
+      DrawWheelGames(dl, alpha, m_category);  // ((02.12) the logos' wheel, the screen, the card)
+    else if (Showcase())
+      DrawShowcaseGames(dl, alpha, m_category);  // ((02.01) the 3D boxes and the game's panel)
+    else
+      DrawLibraryGames(dl, alpha, m_category);
+    break;
+  case Category::Home:
+    if (CollectionHome())
+      DrawCollectionHome(dl, alpha);  // ((02.12) the Wheel's too)
+    else
+      DrawShowcaseHome(dl, alpha);  // ((02.01) only in the Showcase and Collection styles' tabs)
     break;
   case Category::SavedData:
     DrawLibrarySaves(dl, alpha);
@@ -20257,27 +26287,36 @@ void Menu::Impl::DrawLibrary(ImDrawList* dl, float dt)
     DrawLibraryList(dl, alpha);
     break;
   }
+  // ((02.01) Settings -> Appearance -> Animations -> Tab Transition: Slide - the page in from its tab's side -, Zoom -
+  // from a little smaller -; Fade alone as ever.)
+  if (m_look_transition != "fade" && std::abs(away) > 0.001f)
+  {
+    const float a = std::clamp(away, -1.0f, 1.0f);
+    const bool slide = m_look_transition == "slide";
+    const float zoom = 1.0f - 0.10f * std::abs(a);
+    for (int i = page_vertices; i < dl->VtxBuffer.Size; i++)
+    {
+      ImDrawVert& v = dl->VtxBuffer[i];
+      if (slide)
+        v.pos.x -= a * 320.0f;
+      else
+        v.pos = ImVec2(W * 0.5f + (v.pos.x - W * 0.5f) * zoom, H * 0.5f + (v.pos.y - H * 0.5f) * zoom);
+    }
+  }
 }
 
-void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
+// ((02.01) A list of games' line under its title (the Library's and the Showcase style's): its games, the order, the
+// filters, the search, the folder open, the downloads going on.
+std::string Menu::Impl::GamesLine(int c)
 {
-  const Theme& theme = CurrentTheme();
   const bool favorites = c == static_cast<int>(Category::Favorites);
-  const int list_system = SystemOfList(c);  // a console's tab, else -1
   const auto& items = m_items[c];
   const int count = static_cast<int>(items.size());
-  // ((01.47) a console's list opens on its folders' rows - Show Subfolders as Folders - before its games)
   const bool any = count > 0 && (items[0].game >= 0 || !items[0].folder.empty());
   int folder_rows = 0;
   while (folder_rows < count && !items[static_cast<size_t>(folder_rows)].folder.empty())
     folder_rows++;
   const int games_here = count - folder_rows;
-  // While the search keyboard is up (k: 0 -> 1) the covers move up and shrink above it, and the
-  // title under them makes way.
-  const float k = m_keyboard_slide;
-  const std::string page_title = favorites        ? "Your favorites" :
-                                 list_system >= 0 ? GetSystem(static_cast<SystemId>(list_system)).name :
-                                                    "Your games";
   std::string sub;
   if (RaFilterOn() && (any || m_ra_emptied[c]))
     sub = RaFilterHiddenLine(c) + "  -  " + SortName();  // (00.89: was "With achievements: 438 of 793")
@@ -20290,7 +26329,7 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
   else if (!m_search.empty())
     sub = "0 games";
   else
-    sub = favorites ? "No favorites yet" : m_reading_shown >= 0 ? "Reading your games..." : "No games yet";
+    sub = favorites ? "No favorites yet" : m_reading_shown >= 0 ? ReadingLine(SystemOfList(c)) : "No games yet";
   // ((01.18) Order and Filters' genre or players: first, with how many they hide.)
   if (ViewFilterOn() && (any || m_view_emptied[c]))
     sub = ViewFilterLine(c) + "  -  " + (m_view_emptied[c] ? "0 games  -  " + SortName() : sub);
@@ -20303,7 +26342,16 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
     sub += "  -  Downloading covers " + std::to_string(m_dl_progress.load()) + " / " +
            std::to_string(m_dl_total.load());
   }
-  if (m_prefs.ratings)
+  // ((02.11, the owner: «no sé cuánto le falta») Game Pictures' automatic download, as the covers'.)
+  if (m_picture_download.Busy())
+    sub += "  -  Downloading game pictures " + std::to_string(m_picture_download.Done()) + " / " +
+           std::to_string(m_picture_download.Total());
+  // ((02.12, the owner: «la misma línea de progreso») A pack being imported - pictures or videos -, as the downloads.
+  if (m_image_import.Busy())
+    sub += std::string(m_image_import_kind == GamePictures::VIDEO ? "  -  Importing game videos " :
+                                                                     "  -  Importing game pictures ") +
+           std::to_string(m_image_import.Done()) + " / " + std::to_string(m_image_import.Total());
+  if (m_prefs.ratings || PicturesWanted())  // ((02.11) LaunchBox's data for the game pictures too)
   {
     const std::string ratings = RatingsDownloadText();  // (LaunchBox's ratings: "Downloading ratings 45 / 109 MB")
     if (!ratings.empty())
@@ -20311,16 +26359,47 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
   }
   const int reading = m_reading_shown;  // (00.85: a read of the games going on: its count, UpdateReadingItems')
   if (any && reading >= 0)
-    sub += "  -  Reading your games... " + std::to_string(reading) + " found";
+  {
+    // ((02.04) One console's read: said so - in its tab and in those of every console's; not in another console's.)
+    const int console = ReadingConsole(), list = SystemOfList(c);
+    if (console < 0)
+      sub += "  -  Reading your games... " + std::to_string(reading) + " found";
+    else if (list < 0 || list == console)
+      sub += "  -  Reading the games of " + std::string(GetSystem(static_cast<SystemId>(console)).name) + "... " +
+             std::to_string(reading) + " found";
+  }
+  return sub;
+}
+
+void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
+{
+  const Theme& theme = CurrentTheme();
+  const bool favorites = c == static_cast<int>(Category::Favorites);
+  const int list_system = SystemOfList(c);  // a console's tab, else -1
+  const auto& items = m_items[c];
+  const int count = static_cast<int>(items.size());
+  // ((01.47) a console's list opens on its folders' rows - Show Subfolders as Folders - before its games)
+  const bool any = count > 0 && (items[0].game >= 0 || !items[0].folder.empty());
+  // While the search keyboard is up (k: 0 -> 1) the covers move up and shrink above it, and the
+  // title under them makes way.
+  const float k = m_keyboard_slide;
+  const std::string page_title = favorites        ? "Your favorites" :
+                                 list_system >= 0 ? GetSystem(static_cast<SystemId>(list_system)).name :
+                                                    "Your games";
+  std::string sub = GamesLine(c);
+  const int reading = m_reading_shown;  // (00.85: a read of the games going on: its count, UpdateReadingItems')
   DrawPageTitle(dl, static_cast<Category>(c), page_title, sub, alpha,
                 alpha * (m_sort_shown > 0.0f ? 1.0f : 0.85f));
   if (!any)
   {
     std::string line1;
     std::vector<std::string> lines;  // smaller, under it
-    if (reading >= 0 && m_search.empty() && !m_all_covered[c] && !m_ra_emptied[c] && !m_view_emptied[c] && !favorites)
+    // ((02.04) one console's read: not in another console's tab)
+    const int reading_console = reading >= 0 ? ReadingConsole() : -1;
+    const bool reading_here = reading >= 0 && (reading_console < 0 || list_system < 0 || list_system == reading_console);
+    if (reading_here && m_search.empty() && !m_all_covered[c] && !m_ra_emptied[c] && !m_view_emptied[c] && !favorites)
     {
-      line1 = "Reading your games...";
+      line1 = ReadingLine(list_system);
       if (reading > 0)
         lines = {std::to_string(reading) + " found so far"};
     }
@@ -20397,7 +26476,8 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
     }
     const float y = 470.0f - 160.0f * k;
     if (favorites && m_search.empty() && !m_all_covered[c] && !m_ra_emptied[c])
-      DrawStar(dl, ImVec2(W * 0.5f, y - 80.0f), 46.0f, Rgba(0xFFD34D, alpha * 0.9f), Rgba(0x7A5A00, alpha));
+      DrawFavoritesIcon(dl, ImVec2(W * 0.5f, y - 80.0f), 92.0f, 46.0f, Rgba(0xFFD34D, alpha * 0.9f),
+                        Rgba(0x7A5A00, alpha));  // ((02.09) Favorites' own picture, else the star)
     Text(dl, m_bold, 36, ImVec2(W * 0.5f - TextWidth(m_bold, 36, line1) * 0.5f, y), Rgba(theme.text, alpha),
          line1);
     for (size_t i = 0; i < lines.size(); i++)
@@ -20435,7 +26515,43 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
       order.push_back({std::abs(d), i});
   }
   std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-  float selected_top = FLOOR_Y - BASE_H;
+  float selected_top = FLOOR_Y - BASE_H, selected_right = W * 0.5f;
+  // ((02.11, the owner: «la descripción al lado» - «que no tapen las carátulas vecinas») The chosen game's description
+  // beside its cover, in a room of its own: the covers on its right moved aside (smoothly, as it comes and goes) - kept
+  // while the games passed through may have one (a LaunchBox id, its description not found missing), so the row
+  // doesn't move at each stop.
+  constexpr float DESC_W = 420.0f, DESC_GAP = 26.0f;
+  {
+    const int at = std::clamp(selected, 0, count - 1);
+    const int chosen_game = items[static_cast<size_t>(at)].game;
+    float want = 0.0f;
+    if (k < 0.01f && chosen_game >= 0 && chosen_game < static_cast<int>(m_games.size()) &&
+        Settings::GetOn("look_description") && m_games[static_cast<size_t>(chosen_game)].rating.id != 0 &&
+        !(m_description_game == chosen_game && m_description.empty()))
+    {
+      // (half a cover's width at a height: as placed below)
+      const auto half = [&](int index, float height, float most) {
+        if (index < 0 || index >= count)
+          return 0.0f;
+        const int g = items[static_cast<size_t>(index)].game;
+        float aspect = 0.72f;
+        bool flat = false;
+        if (ShownCover(g, &aspect, &flat) != ImTextureID{})
+          aspect = flat ? std::clamp(aspect, 0.2f, 1.45f) : std::clamp(aspect, 0.55f, 1.45f);
+        else
+          aspect = g < 0 && !items[static_cast<size_t>(index)].folder.empty() ? 1.0f : 0.72f;
+        return std::min(height * aspect, flat ? most : height * aspect) * 0.5f;  // ((02.15) as placed below)
+      };
+      want = std::max(0.0f, half(at, BASE_H, 410.0f * spread) + DESC_GAP * 2.0f + DESC_W +
+                                half(at + 1, BASE_H * 0.76f, 200.0f * spread) - 330.0f * spread);
+    }
+    if (c == m_category)
+    {
+      m_lib_desc_want = want;
+      Approach(m_lib_desc_push, want, 7.0f, ImGui::GetIO().DeltaTime);
+    }
+  }
+  const float push = c == m_category ? m_lib_desc_push : 0.0f;
   // Each cover's place first (its stars go under the part of it in view: the nearer covers, drawn after it, hide its
   // inner side), then the covers, the farthest first.
   struct Placed
@@ -20452,16 +26568,34 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
     const float d = static_cast<float>(i) - pos;
     const float near = std::min(ad, 1.0f), far = std::max(0.0f, ad - 1.0f);
     const float scale = 1.0f - 0.24f * near - 0.05f * far;
-    const float h = BASE_H * scale;
+    float h = BASE_H * scale;
     float aspect = 0.72f;
-    if (Cover(game, &aspect) != ImTextureID{})
-      aspect = std::clamp(aspect, 0.55f, 1.45f);
+    bool flat = false;  // ((02.10) Game Pictures: a logo, a banner, a cartridge - its own shape, as wide as a box at most)
+    if (ShownCover(game, &aspect, &flat) != ImTextureID{})
+      aspect = flat ? std::clamp(aspect, 0.2f, 10.0f) : std::clamp(aspect, 0.55f, 1.45f);
     else
       aspect = game < 0 && !items[i].folder.empty() ? 1.0f : 0.72f;  // ((01.47) a folder: as wide as it is tall)
-    const float w = h * aspect;
+    float w = h * aspect;
+    const float place_h = h;  // (a box's height there)
+    if (flat && w > h * 1.45f)
+    {
+      w = h * 1.45f;
+      h = w / aspect;
+    }
+    // ((02.15, PAYIN: the logos on each other) A flat picture no wider than its place: the chosen one 410, the ones
+    // beside it 200, the farther ones a little less (the rooms between them are 330, then 230): never two touching,
+    // at rest or on the way - a console's badge on its own picture only.
+    if (const float most = (410.0f - 210.0f * near - 10.0f * far) * spread; flat && w > most)
+    {
+      w = most;
+      h = w / aspect;
+    }
     const float side = d < 0.0f ? -1.0f : 1.0f;
-    const float cx = W * 0.5f + side * (near * 330.0f + far * 230.0f) * spread;
-    const float bottom = FLOOR_Y - 14.0f * near * spread;
+    // ((02.11) the covers on the chosen one's right: moved aside for its description)
+    const float cx = W * 0.5f + side * (near * 330.0f + far * 230.0f) * spread + (side > 0.0f ? push * near : 0.0f);
+    // ((02.11, the owner: «centrados en el lugar de la caja») a logo, a banner, a cartridge: in the middle of a box's
+    // place, not standing on the floor)
+    const float bottom = FLOOR_Y - 14.0f * near * spread - (flat ? (place_h - h) * 0.5f : 0.0f);
     const float tilt = h * 0.045f * near;
     ImVec2 a(cx - w * 0.5f, bottom - h), b(cx + w * 0.5f, bottom - h);
     ImVec2 cc(cx + w * 0.5f, bottom), dd(cx - w * 0.5f, bottom);
@@ -20479,7 +26613,10 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
     const float dim = 1.0f - 0.22f * near;
     placed.push_back({i, game, d, ad, a, b, cc, dd, alpha * fade * dim});
     if (i == selected)
-      selected_top = a.y;
+    {
+      selected_top = std::min(a.y, b.y);
+      selected_right = std::max(b.x, cc.x);
+    }
   }
   for (const Placed& p : placed)
   {
@@ -20530,8 +26667,26 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
   const float gw = PS4Glyphs::Width("Triangle", 40);
   const Item& chosen = items[static_cast<size_t>(std::clamp(selected, 0, count - 1))];
   const bool on_folder = chosen.game < 0;  // ((01.47) a folder's row: no Triangle, its name and Open below)
+  // ((02.11, the owner: «la diapositiva déjala en el espacio libre justo arribita de la carátula») The chosen game's
+  // slideshow above its cover, in the room under the tabs - the page's title and its line kept clear -, 170 tall at
+  // most (none if under 90 fit); Triangle then at its left.
+  const float slide_bottom = selected_top - 16.0f;
+  float slide_top = 128.0f;
+  const auto slide_left = [&] { return W * 0.5f - std::min(slide_bottom - slide_top, 170.0f) * 0.725f; };
+  if (232.0f + TextWidth(m_bold, 50, page_title) + 24.0f > slide_left())
+    slide_top = std::max(slide_top, 210.0f);
+  if (234.0f + TextWidth(m_bold, 26, sub) + 24.0f > slide_left())
+    slide_top = std::max(slide_top, 250.0f);
+  const float slide_h = std::min(slide_bottom - slide_top, 170.0f);
+  const bool slides_up = !on_folder && k < 0.01f && slide_h >= 90.0f && SlidesReady();
+  const ImVec2 slide0(W * 0.5f - slide_h * 0.725f, slide_bottom - slide_h), slide1(W * 0.5f + slide_h * 0.725f, slide_bottom);
   if (info_alpha > 0.01f && !on_folder)
-    PS4Glyphs::Draw(dl, m_bold, "Triangle", W * 0.5f - gw * 0.5f, selected_top - 44, 40, info_alpha * pulse);
+  {
+    if (slides_up)
+      PS4Glyphs::Draw(dl, m_bold, "Triangle", slide0.x - gw - 18.0f, slide_bottom - 42.0f, 40, info_alpha * pulse);
+    else
+      PS4Glyphs::Draw(dl, m_bold, "Triangle", W * 0.5f - gw * 0.5f, selected_top - 44, 40, info_alpha * pulse);
+  }
   // The 3DS's tip at the bottom right (00.79, the owner: "si no les carga un juego a la primera, pueden apretar L3 y R3
   // y reiniciar el juego hasta que cargue"): a 3DS game that doesn't start the first time does after the in-game menu's
   // Reset Game, so the box says how, with the player's own In-Game Menu buttons (a touchpad's choice is L3 + R3 on the
@@ -20622,6 +26777,4378 @@ void Menu::Impl::DrawLibraryGames(ImDrawList* dl, float alpha, int c)
   const float px = W * 0.5f - (cw + 14 + pw) * 0.5f;
   PS4Glyphs::Draw(dl, m_bold, "Cross", px, by + bh * 0.5f, 38, info_alpha);
   Text(dl, m_bold, 32, ImVec2(px + cw + 14, by + 12), Rgba(theme.text, info_alpha), does);
+  // ((02.10) «Diapositivas y descripción», (02.11) moved: the slideshow above the chosen game's cover, its dots inside
+  // it; the description beside it, in the room made for it - shown as the covers on the right finish moving aside. Not
+  // with the keyboard up.)
+  if (slides_up)
+    DrawSlides(dl, slide0, slide1, info_alpha, slide1.y - 14.0f);
+  if (!on_folder && k < 0.01f && m_lib_desc_want > 0.0f && c == m_category)
+  {
+    const float shown = std::clamp(1.0f - (m_lib_desc_want - push) / 80.0f, 0.0f, 1.0f);
+    DrawDescription(dl, ImVec2(selected_right + DESC_GAP, FLOOR_Y - BASE_H), DESC_W, 9, info_alpha * shown);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ((02.01, the owner: «ok, entonces harás el del video y uno propio») The Showcase style (es «Vitrina»): the Library's
+// tabs and buttons, its games as 3D boxes with the game's panel on the right, a Home tab, light waves in the console's
+// colour. The drawing is src/MenuShowcase.h's; here what it is given and its buttons.
+
+// ((02.01) Appearance -> Import From USB: the icons (iconos/<console>.png), fonts (letras/*.ttf, *.otf) and menu sounds
+// (sonidos/<move|category|confirm|back|launch|error|menu|intro>.wav) of a USB drive's EmuSuNi-Apariencia folder that
+// aren't here, to choose and copy; a backgrounds' own import is Backgrounds and Theme's.)
+void Menu::Impl::OpenLookImport()
+{
+  namespace fs = std::filesystem;
+  m_look_import.clear();
+  static const char* SOUNDS[] = {"move",  "category", "confirm", "back",    "launch",
+                                 "error", "menu",     "intro",   "entrance"};  // ((02.10) the new logo entrance's)
+  const auto lower = [](std::string t) {
+    std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return t;
+  };
+  for (const std::string& drive : Library::UsbDrives())
+  {
+    const std::string root = Library::FindEntry(drive, "EmuSuNi-Apariencia");
+    if (root.empty())
+      continue;
+    const auto each = [&](const char* folder, const std::function<std::string(const fs::path&)>& to) {
+      const std::string dir = Library::FindEntry(root, folder);
+      std::error_code ec;
+      if (dir.empty() || !fs::is_directory(dir, ec))
+        return;
+      for (const auto& entry : fs::directory_iterator(dir, ec))
+      {
+        if (!entry.is_regular_file(ec))
+          continue;
+        // ((02.07, Gabriel) One already here too: Cross puts the drive's in its place.)
+        const std::string target = to(entry.path());
+        if (target.empty())
+          continue;
+        m_look_import.push_back({entry.path().string(), target});
+      }
+    };
+    each("iconos", [&](const fs::path& file) -> std::string {
+      std::error_code ec;
+      const std::string ext = lower(file.extension().string()), stem = lower(file.stem().string());
+      if (ext != ".png" || fs::file_size(file, ec) > (uint64_t{2} << 20) ||
+          (!SystemByKey(stem) && stem != MenuBackgrounds::FAVORITES && stem != MenuBackgrounds::ALL &&
+           stem != "todos"))  // ((02.09) favorites.png too; (02.14) all.png, todos.png)
+        return "";
+      return UserDir() + "/iconos/" + stem + ".png";
+    });
+    // ((02.14, Gabriel) iconos/all/ (or todos/) - All Games' pictures - and iconos/favorites/'s.)
+    if (const std::string icons = Library::FindEntry(root, "iconos"); !icons.empty())
+    {
+      for (const char* folder : {"all", "todos", "favorites"})
+      {
+        const std::string dir = Library::FindEntry(icons, folder);
+        std::error_code ec;
+        if (dir.empty() || !fs::is_directory(dir, ec))
+          continue;
+        const std::string into =
+            UserDir() + "/iconos/" + (std::string(folder) == "favorites" ? MenuBackgrounds::FAVORITES : MenuBackgrounds::ALL);
+        for (const auto& entry : fs::directory_iterator(dir, ec))
+        {
+          const std::string name = entry.path().filename().string();
+          if (entry.is_regular_file(ec) && MenuBackgrounds::IsPicture(name) &&
+              fs::file_size(entry.path(), ec) <= (uint64_t{8} << 20))
+            m_look_import.push_back({entry.path().string(), into + "/" + name});
+        }
+      }
+    }
+    each("letras", [&](const fs::path& file) -> std::string {
+      std::error_code ec;
+      const std::string ext = lower(file.extension().string());
+      if ((ext != ".ttf" && ext != ".otf") || fs::file_size(file, ec) > (uint64_t{4} << 20))
+        return "";
+      return UserDir() + "/letras/" + file.filename().string();
+    });
+    // ((02.13) The Wheel's pictures: rueda/<console>/ (its own, any name) and rueda/<console>/juegos/ (a game's,
+    // named as the game - only the player's games'; kept with their names in lower case: the covers' way).
+    if (const std::string wheel = Library::FindEntry(root, "rueda"); !wheel.empty())
+    {
+      std::error_code ec;
+      for (const auto& console_dir : fs::directory_iterator(wheel, ec))
+      {
+        const System* system = console_dir.is_directory(ec) ? SystemByKey(lower(console_dir.path().filename().string())) :
+                                                              nullptr;
+        if (!system)
+          continue;
+        const std::string into = UserDir() + "/rueda/" + system->key + "/";
+        for (const auto& entry : fs::directory_iterator(console_dir.path(), ec))
+        {
+          const std::string name = entry.path().filename().string();
+          if (entry.is_regular_file(ec) && MenuBackgrounds::IsPicture(name) &&
+              fs::file_size(entry.path(), ec) <= (uint64_t{8} << 20))
+          {
+            m_look_import.push_back({entry.path().string(), into + name});
+            continue;
+          }
+          if (!entry.is_directory(ec) || lower(name) != "juegos")
+            continue;
+          std::set<std::string> games;  // (the player's games of the console: their names, the covers' way)
+          const size_t prefix = std::strlen(system->prefix);
+          for (const Game& game : m_games)
+          {
+            if (game.rom.system != system->id)
+              continue;
+            for (const std::string& each_name : CoverNames(game.rom))
+              games.insert(each_name.size() > prefix ? each_name.substr(prefix) : each_name);
+          }
+          for (const auto& file : fs::directory_iterator(entry.path(), ec))
+          {
+            const std::string game_name = file.path().filename().string();
+            if (!file.is_regular_file(ec) || !MenuBackgrounds::IsPicture(game_name) ||
+                fs::file_size(file.path(), ec) > (uint64_t{8} << 20) || !games.count(lower(file.path().stem().string())))
+              continue;
+            m_look_import.push_back({file.path().string(), into + "juegos/" + lower(file.path().stem().string()) +
+                                                               lower(file.path().extension().string())});
+          }
+        }
+      }
+    }
+    each("sonidos", [&](const fs::path& file) -> std::string {
+      // ((02.07) .ogg and .mp3 too: MenuMusic's decoders.)
+      std::error_code ec;
+      const std::string ext = lower(file.extension().string()), stem = lower(file.stem().string());
+      if ((ext != ".wav" && ext != ".ogg" && ext != ".mp3") || fs::file_size(file, ec) > (uint64_t{1} << 20) ||
+          std::find(std::begin(SOUNDS), std::end(SOUNDS), stem) == std::end(SOUNDS))
+        return "";
+      return UserDir() + "/themes/sounds/" + stem + ext;
+    });
+  }
+  m_panel.title = "Import From USB";
+  m_look_import_all = m_look_import.size() >= 2;  // ((02.13) Import All first: a Wheel's pictures of many games)
+  if (m_look_import_all)
+    m_panel.options.push_back("Import All");
+  for (const auto& [from, to] : m_look_import)
+  {
+    const fs::path f(from);
+    m_panel.options.push_back(f.parent_path().filename().string() + "/" + f.filename().string());
+  }
+  if (m_look_import.empty())
+    m_panel.lines = {"", "Nothing to import.", "", "On a USB drive, a folder EmuSuNi-Apariencia", "with iconos (snes.png...),",
+                     "letras (menu.ttf) and sonidos (move.wav...).",
+                     "rueda: the Wheel's pictures (rueda/nes/, rueda/nes/juegos/)."};
+  else
+    m_panel.lines = {"", "Cross: copy it to the PS4.", "One already there is replaced.",
+                     "Fonts and sounds: when EmuSuNi opens again."};
+}
+
+void Menu::Impl::ImportLookFile(int option)
+{
+  namespace fs = std::filesystem;
+  if (m_look_import_all)
+  {
+    // ((02.13) Import All, then the files one by one)
+    if (option == 0)
+    {
+      StartLookBatch();
+      return;
+    }
+    option--;
+  }
+  if (option < 0 || option >= static_cast<int>(m_look_import.size()))
+    return;
+  const auto [from, to] = m_look_import[static_cast<size_t>(option)];
+  std::error_code ec;
+  MakeDirs(to.substr(0, to.rfind('/')));
+  const std::string part = to + ".part";
+  fs::remove(part, ec);
+  const bool ok = fs::copy_file(from, part, fs::copy_options::overwrite_existing, ec) &&
+                  (fs::rename(part, to, ec), !ec);
+  if (!ok)
+    fs::remove(part, ec);
+  Log("appearance: import " + from + " -> " + to + (ok ? " done" : ": " + ec.message()));
+  if (ok && to.find("/themes/sounds/") != std::string::npos)
+  {
+    // ((02.07) A sound of another kind than the one before: the one before gone - the first of .wav, .ogg, .mp3 is
+    // played.)
+    const fs::path target(to);
+    for (const char* ext : {".wav", ".ogg", ".mp3"})
+    {
+      const fs::path other = target.parent_path() / (target.stem().string() + ext);
+      if (other != target)
+        fs::remove(other, ec);
+    }
+  }
+  if (ok && to.find("/rueda/") != std::string::npos)
+  {
+    m_art_games.clear();  // ((02.13) the Wheel's pictures read again)
+    m_art_serial++;
+  }
+  if (ok && to.find("/iconos/") != std::string::npos)
+  {
+    ForgetIcon(to);  // ((02.14) a picture of iconos/<key>/ replaced: read again)
+    const std::string key = fs::path(to).stem().string();
+    if (const auto it = m_own_icons.find(key); it != m_own_icons.end())
+    {
+      if (it->second.first != ImTextureID{})
+        m_display.DestroyTexture(it->second.first);
+      m_own_icons.erase(it);
+    }
+  }
+  ShowToast(ok ? "Imported" : "It couldn't be copied", 0);
+  Play(ok ? "confirm" : "error");
+}
+
+ImTextureID Menu::Impl::OwnIcon(const std::string& key, float* aspect)
+{
+  // ((02.01) Console Icons -> My Icons: the player's own picture of a console, read once, 256 pixels at most.)
+  auto it = m_own_icons.find(key);
+  if (it == m_own_icons.end())
+  {
+    float shape = 1.0f;
+    const std::string path = UserDir() + "/iconos/" + key + ".png";
+    std::error_code ec;
+    const ImTextureID texture =
+        std::filesystem::exists(path, ec) ? LoadPngTexture(path, &shape, 256, 256) : ImTextureID{};
+    it = m_own_icons.emplace(key, std::make_pair(texture, shape)).first;
+  }
+  if (aspect)
+    *aspect = it->second.second;
+  return it->second.first;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ((02.07, the owner: «agrega la opción de cambiar el icono por consola y una opción para importar la imagen de un usb,
+// algo como lo que ya veníamos haciendo»; Gabriel: his own music - a folder of songs, a song per console) Appearance ->
+// Icons -> Icons per Console, Menu Sounds -> Music per Console's lists and My Music Folder, as Menu Backgrounds': a list
+// per console (Default, EmuSuNi's ways, the player's files), a chooser of the drives' folders (the USB drives, EmuSuNi's
+// storage, the PS4's /data), the file chosen copied into EmuSuNi (iconos/<console>/, musica/: one of the same name
+// replaced) and put in use, Remove (Cross twice). Their choices in xmb.ini (Prefs: icons, songs, music_folder).
+
+// (The size an icon is drawn at, and where it is kept: Gabriel asked and didn't find it.)
+constexpr char LOOK_ICON_HELP[] =
+    "A square PNG of 256\xC3\x97" "256 with a transparent background (a bigger one is made 256); it is kept in "
+    "/data/EmuSuNi/iconos/.";
+
+// ((02.13) Wheel Pictures per Console's.)
+constexpr char WHEEL_ART_HELP[] =
+    "Cross: its picture in the Wheel - a character (a PNG with transparency) between the wheel and the screen, or a "
+    "whole 1920\xC3\x97" "1080 background made with the template (Save the Template to USB, at the top of this list). "
+    "A game's own goes first: EmuSuNi-Apariencia/rueda/<console>/juegos/ on a USB drive, Import From USB.";
+
+std::string Menu::Impl::IconChoice(const std::string& key) const
+{
+  if (const auto own = m_prefs.icons.find(key); own != m_prefs.icons.end() && !own->second.empty())
+    return own->second;
+  return Settings::Get("console_icons");
+}
+
+std::string Menu::Impl::IconChoiceName(const std::string& key) const
+{
+  const auto own = m_prefs.icons.find(key);
+  if (own == m_prefs.icons.end() || own->second.empty())
+    return "Default";
+  const std::string& value = own->second;
+  return value == "console"    ? std::string("Console") :
+         value == "controller" ? std::string("Controller") :
+         value == "none"       ? std::string("No Icon") :
+                                 std::filesystem::path(value).stem().string();
+}
+
+std::string Menu::Impl::IconsDetail() const
+{
+  if (!m_prefs.icons.empty())
+    return "Per Console";
+  const Settings::Setting* setting = Settings::Find("console_icons");
+  return setting ? Settings::LabelOf(*setting, Settings::Get("console_icons")) : std::string();
+}
+
+// A console's pictures in EmuSuNi: iconos/<console>.png (Import From USB's, 02.01) and iconos/<console>/'s by name.
+std::vector<std::string> Menu::Impl::IconPictures(const std::string& key) const
+{
+  std::vector<std::string> pictures;
+  std::error_code error;
+  // ((02.14) All Games': all.png or todos.png, iconos/all/ or iconos/todos/.)
+  std::vector<std::string> names = {key};
+  if (key == MenuBackgrounds::ALL)
+    names.push_back("todos");
+  for (const std::string& name : names)
+  {
+    const std::string single = UserDir() + "/iconos/" + name + ".png";
+    if (std::filesystem::is_regular_file(single, error))
+      pictures.push_back(single);
+  }
+  for (const std::string& name : names)
+  {
+    const std::string dir = UserDir() + "/iconos/" + name;
+    for (const auto& [file, bytes] : MenuBackgrounds::ReadFolder(dir).pictures)
+      pictures.push_back(dir + "/" + file);
+  }
+  return pictures;
+}
+
+// Icons per Console: ((02.09, the owner: «que se pueda cambiar el icono de favoritos») Favorites' first), then each
+// console in its tabs' order with its icon (Cross: its list).
+void Menu::Impl::OpenIconConsoles(const std::string& select_key)
+{
+  m_look_console.clear();
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_ICONS;
+  m_panel.title = "Icons per Console";
+  const std::string help =
+      std::string(PS4Lang::T("Cross: its icon - the console, its controller, none or a picture of yours.")) + "\n" +
+      PS4Lang::T(LOOK_ICON_HELP);
+  m_panel.rows.push_back({"Other Tabs", "", "", true});
+  SettingRow favorites{"Favorites", IconChoiceName(MenuBackgrounds::FAVORITES),
+                       std::string("icn:console:") + MenuBackgrounds::FAVORITES};
+  favorites.help = std::string(PS4Lang::T("Cross: its icon - the star or a picture of yours.")) + "\n" +
+                   PS4Lang::T(LOOK_ICON_HELP);
+  m_panel.rows.push_back(favorites);
+  SettingRow all{"All Games", IconChoiceName(MenuBackgrounds::ALL), std::string("icn:console:") + MenuBackgrounds::ALL};
+  all.help = std::string(PS4Lang::T("Cross: its icon - its drawing or a picture of yours.")) + "\n" +
+             PS4Lang::T(LOOK_ICON_HELP);  // ((02.14, Gabriel)
+  m_panel.rows.push_back(all);
+  m_panel.rows.push_back({"Consoles", "", "", true});
+  for (SystemId id : ConsoleOrder())
+  {
+    const System& system = GetSystem(id);
+    SettingRow row{system.name, IconChoiceName(system.key), std::string("icn:console:") + system.key};
+    row.help = help;
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// A console's icons: Default (Console Icons'), the console, its controller, none, the player's pictures, Import From
+// USB..., Remove an Icon; "In Use" beside the one. ((02.09) Favorites': Default - the star -, its pictures, Import From
+// USB..., Remove an Icon; kept in iconos/favorites/, iconos/favorites.png as the consoles' <console>.png.)
+void Menu::Impl::OpenIconList(const std::string& key, const std::string& select_key)
+{
+  const System* system = SystemByKey(key);
+  const bool favorites = key == MenuBackgrounds::FAVORITES, all = key == MenuBackgrounds::ALL;  // ((02.14) All Games)
+  if (!system && !favorites && !all)
+  {
+    OpenIconConsoles();
+    return;
+  }
+  m_look_console = key;
+  m_look_kind = "icon";
+  const auto own = m_prefs.icons.find(key);
+  const std::string chosen = own == m_prefs.icons.end() ? std::string() : own->second;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_ICON_LIST;
+  m_panel.title = "Icons per Console";
+  m_panel.rows.push_back(
+      {system ? std::string(system->name) : all ? std::string("All Games") : std::string("Favorites"), "", "", true});
+  const auto add = [&](const std::string& label, const std::string& value, const char* help) {
+    SettingRow row{label, chosen == value ? "In Use" : "", "icn:set:" + value};
+    row.help = help;
+    m_panel.rows.push_back(row);
+  };
+  if (favorites)
+  {
+    add("Default", "", "The star (with Console Icons' My Icons: iconos/favorites.png, if it is there).");
+  }
+  else if (all)
+  {
+    add("Default", "", "Its drawing: three game boxes (with Console Icons' My Icons: iconos/all.png, if it is there).");
+  }
+  else
+  {
+    add("Default", "", "As Console Icons says (Appearance -> Icons).");
+    add("Console", "console", "The console as it is.");
+    add("Controller", "controller", "Its controller (a handheld: itself).");
+    add("No Icon", "none", "No drawing: the console's name in the XMB.");
+  }
+  const std::vector<std::string> pictures = IconPictures(key);
+  if (!pictures.empty())
+    m_panel.rows.push_back({"Yours", "", "", true});
+  for (const std::string& picture : pictures)
+  {
+    SettingRow row{std::filesystem::path(picture).stem().string(), picture == chosen ? "In Use" : "",
+                   "icn:pic:" + picture};
+    row.help = picture;
+    m_panel.rows.push_back(row);
+  }
+  SettingRow browse{"Import From USB...", "", "icn:browse"};
+  browse.help = std::string(PS4Lang::T("Any PNG or JPG picture, from any folder of a USB drive or of the PS4: it is "
+                                       "copied into EmuSuNi and shown at once.")) +
+                "\n" + PS4Lang::T(LOOK_ICON_HELP);
+  m_panel.rows.push_back(browse);
+  if (!pictures.empty())
+  {
+    SettingRow remove{"Remove an Icon", "", "look:remove"};
+    remove.help = "Deletes an icon imported into this PS4 (the USB drive's isn't touched).";
+    m_panel.rows.push_back(remove);
+  }
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    const SettingRow& row = m_panel.rows[i];
+    if (select_key.empty() ? row.value == "In Use" : row.key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// The list's console's icon ("": Default), kept in xmb.ini at once and drawn from the next frame.
+void Menu::Impl::ChooseIcon(const std::string& value)
+{
+  if (m_look_console.empty())
+    return;
+  if (value.empty())
+    m_prefs.icons.erase(m_look_console);
+  else
+    m_prefs.icons[m_look_console] = value;
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  LogF("appearance: icon of %s: %s", m_look_console.c_str(), value.empty() ? "Default" : value.c_str());
+  const std::string selected =
+      m_panel.selected >= 0 && m_panel.selected < static_cast<int>(m_panel.rows.size()) ?
+          m_panel.rows[static_cast<size_t>(m_panel.selected)].key :
+          std::string();
+  OpenIconList(m_look_console, selected);
+}
+
+// A picture's texture let go (copied again or removed: read again when drawn).
+void Menu::Impl::ForgetIcon(const std::string& path)
+{
+  if (const auto it = m_own_icons.find(path); it != m_own_icons.end())
+  {
+    if (it->second.first != ImTextureID{})
+      m_display.DestroyTexture(it->second.first);
+    m_own_icons.erase(it);
+  }
+}
+
+// A picture of the player's as an icon: read once (PNG or JPG), 256 pixels at most; none there: nothing.
+ImTextureID Menu::Impl::PictureIcon(const std::string& path, float* aspect)
+{
+  auto it = m_own_icons.find(path);
+  if (it == m_own_icons.end())
+  {
+    float shape = 1.0f;
+    ImageRGBA image;
+    std::string why;
+    ImTextureID texture{};
+    if (LoadPicture(path, &image, 256, 256, &why) && image.width > 0 && image.height > 0)
+    {
+      texture = m_display.CreateTexture(image.pixels.data(), image.width, image.height);
+      shape = static_cast<float>(image.width) / static_cast<float>(image.height);
+    }
+    else
+    {
+      LogF("appearance: icon %s isn't shown: %s", path.c_str(), why.c_str());
+    }
+    it = m_own_icons.emplace(path, std::make_pair(texture, shape)).first;
+  }
+  if (aspect)
+    *aspect = it->second.second;
+  return it->second.first;
+}
+
+// A console's icon as Icons per Console (else Console Icons) says: a picture - in the place of the drawing, as wide as
+// it, its own shape -, the console's drawing or its controller's. False: none drawn (No Icon - a Showcase card, `card`,
+// draws the console then -, or no drawing of it).
+bool Menu::Impl::DrawConsoleIcon(ImDrawList* dl, SystemId id, ImVec2 c, float s, ImU32 color, bool card)
+{
+  const std::string key = GetSystem(id).key;
+  const std::string mode = IconChoice(key);
+  float shape = 1.0f;
+  ImTextureID picture{};
+  if (mode == "own")
+    picture = OwnIcon(key, &shape);  // ((02.01) My Icons: iconos/<console>.png; none: the console)
+  else if (!mode.empty() && mode[0] == '/')
+    picture = PictureIcon(mode, &shape);  // (a file not there now: the console)
+  if (picture != ImTextureID{})
+  {
+    const float w = shape >= 1.0f ? s : s * shape, h = shape >= 1.0f ? s / shape : s;
+    dl->AddImage(ImTextureRef(picture), ImVec2(c.x - w * 0.5f, c.y - h * 0.5f), ImVec2(c.x + w * 0.5f, c.y + h * 0.5f),
+                 ImVec2(0, 0), ImVec2(1, 1), (color & IM_COL32_A_MASK) | 0x00FFFFFF);
+    return true;
+  }
+  if (mode == "none" && !card)
+    return false;
+  return DrawConsoleArt(dl, id, mode == "controller", c, s, color);
+}
+
+// ((02.09, the owner: «que se pueda cambiar el icono de favoritos») Favorites' own picture: the one chosen in Icons per
+// Console, else iconos/favorites.png with Console Icons' My Icons (as a console's <console>.png); none: the star.
+ImTextureID Menu::Impl::FavoritesIcon(float* aspect)
+{
+  const auto own = m_prefs.icons.find(MenuBackgrounds::FAVORITES);
+  if (own != m_prefs.icons.end() && !own->second.empty() && own->second[0] == '/')
+  {
+    if (const ImTextureID picture = PictureIcon(own->second, aspect); picture != ImTextureID{})
+      return picture;
+  }
+  if (Settings::Get("console_icons") == "own")
+    return OwnIcon(MenuBackgrounds::FAVORITES, aspect);
+  return ImTextureID{};
+}
+
+// ((02.14, Gabriel: «Falta poder ponerle un icono personalizado a la sección Todos») All Games' own picture: the one
+// chosen in Icons per Console, else iconos/all.png (or todos.png) with Console Icons' My Icons - as Favorites'; none: its
+// drawing (three game boxes).
+ImTextureID Menu::Impl::AllIcon(float* aspect)
+{
+  const auto own = m_prefs.icons.find(MenuBackgrounds::ALL);
+  if (own != m_prefs.icons.end() && !own->second.empty() && own->second[0] == '/')
+  {
+    if (const ImTextureID picture = PictureIcon(own->second, aspect); picture != ImTextureID{})
+      return picture;
+  }
+  if (Settings::Get("console_icons") == "own")
+  {
+    if (const ImTextureID picture = OwnIcon(MenuBackgrounds::ALL, aspect); picture != ImTextureID{})
+      return picture;
+    return OwnIcon("todos", aspect);
+  }
+  return ImTextureID{};
+}
+
+// All Games' own picture at `c`, `s` wide (its own shape), tint's alpha; false: none (its drawing is the caller's).
+bool Menu::Impl::DrawAllIcon(ImDrawList* dl, ImVec2 c, float s, ImU32 tint)
+{
+  float shape = 1.0f;
+  const ImTextureID picture = AllIcon(&shape);
+  if (picture == ImTextureID{})
+    return false;
+  const float w = shape >= 1.0f ? s : s * shape, h = shape >= 1.0f ? s / shape : s;
+  dl->AddImage(ImTextureRef(picture), ImVec2(c.x - w * 0.5f, c.y - h * 0.5f), ImVec2(c.x + w * 0.5f, c.y + h * 0.5f),
+               ImVec2(0, 0), ImVec2(1, 1), (tint & IM_COL32_A_MASK) | 0x00FFFFFF);
+  return true;
+}
+
+// ((02.14, Gabriel: «No te olvides de la imagen con el marco transparente donde está el marco de las imágenes de los
+// juegos») Wheel Pictures per Console -> Save the Template to USB: EmuSuNi's own template (xmb/plantilla-rueda/, made
+// with the Wheel's measures: the screen's frame, its guide, the carousel's two, the measurements) copied to the first USB
+// drive's EmuSuNi-Apariencia/rueda/plantilla/ (one there replaced).
+void Menu::Impl::SaveWheelTemplate()
+{
+  namespace fs = std::filesystem;
+  const std::vector<std::string> drives = Library::UsbDrives();
+  if (drives.empty())
+  {
+    ShowToast("No USB drive", 0);
+    Play("error");
+    return;
+  }
+  std::string root = Library::FindEntry(drives.front(), "EmuSuNi-Apariencia");
+  if (root.empty())
+    root = drives.front() + "/EmuSuNi-Apariencia";
+  std::string wheel = Library::FindEntry(root, "rueda");
+  if (wheel.empty())
+    wheel = root + "/rueda";
+  const std::string dir = wheel + "/plantilla";
+  std::error_code error;
+  fs::create_directories(dir, error);
+  static constexpr const char* FILES[] = {"plantilla-rueda.png", "plantilla-rueda-guia.png", "plantilla-rueda-carrusel.png",
+                                          "plantilla-rueda-carrusel-guia.png", "medidas.txt"};
+  int saved = 0;
+  for (const char* name : FILES)
+  {
+    std::string data;
+    if (!AssetPack::Read(m_assets_dir + "/xmb/plantilla-rueda/" + name, &data) || data.empty())
+      continue;
+    const std::string to = dir + "/" + name, part = to + ".part";
+    FILE* out = std::fopen(part.c_str(), "wb");
+    const bool written = out && std::fwrite(data.data(), 1, data.size(), out) == data.size();
+    const bool closed = out && std::fclose(out) == 0;
+    if (written && closed && (fs::rename(part, to, error), !error))
+      saved++;
+    else
+      fs::remove(part, error);
+  }
+  const int total = static_cast<int>(std::size(FILES));
+  LogF("appearance: the wheel's template: %d of %d saved in %s", saved, total, dir.c_str());
+  if (saved == total)
+  {
+    ShowToast("Template saved on the USB drive: EmuSuNi-Apariencia/rueda/plantilla/", 0, 5.0f);
+    Play("confirm");
+  }
+  else
+  {
+    ShowToast("The template couldn't be saved on the USB drive", 0);
+    Play("error");
+  }
+}
+
+// Favorites' icon at `c`, `s` wide: its picture (its own shape, as wide as the star) or the star (`r`: the star's own
+// radius, `outline`: its edge).
+void Menu::Impl::DrawFavoritesIcon(ImDrawList* dl, ImVec2 c, float s, float r, ImU32 fill, ImU32 outline)
+{
+  float shape = 1.0f;
+  if (const ImTextureID picture = FavoritesIcon(&shape); picture != ImTextureID{})
+  {
+    const float w = shape >= 1.0f ? s : s * shape, h = shape >= 1.0f ? s / shape : s;
+    dl->AddImage(ImTextureRef(picture), ImVec2(c.x - w * 0.5f, c.y - h * 0.5f), ImVec2(c.x + w * 0.5f, c.y + h * 0.5f),
+                 ImVec2(0, 0), ImVec2(1, 1), (fill & IM_COL32_A_MASK) | 0x00FFFFFF);
+    return;
+  }
+  DrawStar(dl, c, r, fill, outline);
+}
+
+std::string Menu::Impl::MusicFolder() const
+{
+  return m_prefs.music_folder.empty() ? UserDir() + "/musica" : m_prefs.music_folder;
+}
+
+std::string Menu::Impl::MusicFolderDetail() const
+{
+  return std::filesystem::path(MusicFolder()).filename().string();
+}
+
+// A tab's row in Music per Console: Off, its own song's name, or On.
+std::string Menu::Impl::MusicPickDetail(const std::string& key) const
+{
+  if (MusicOff().count(key))
+    return "Off";
+  if (const auto own = m_prefs.songs.find(key); own != m_prefs.songs.end())
+    return std::filesystem::path(own->second).stem().string();
+  return "On";
+}
+
+// ((02.07, Gabriel: "una canción por consola") A tab's songs: Default (Song for Every Console's, else its own as before),
+// No Music (02.04's OFF), the songs of My Music Folder and those imported (musica/), Import From USB..., Remove a Song;
+// "In Use" beside the one. The row selected plays meanwhile (UpdateMusic).
+void Menu::Impl::OpenMusicPick(const std::string& key, const std::string& select_key)
+{
+  const System* system = SystemByKey(key);
+  if (!system && key != "general")
+  {
+    OpenMusicConsoles();
+    return;
+  }
+  m_look_console = key;
+  m_look_kind = "song";
+  const bool off = MusicOff().count(key) > 0;
+  const auto own = m_prefs.songs.find(key);
+  const std::string chosen = off || own == m_prefs.songs.end() ? std::string() : own->second;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_MUSIC_PICK;
+  m_panel.title = "Music per Console";
+  m_panel.rows.push_back({system ? std::string(system->name) : std::string("Home, All Games and Favorites"), "", "", true});
+  SettingRow standard{"Default", !off && chosen.empty() ? "In Use" : "", "mp:default"};
+  standard.help = "Song for Every Console's when one is chosen there; else its own: a song in Roms/<console>/musica on "
+                  "a USB drive, else EmuSuNi's.";
+  m_panel.rows.push_back(standard);
+  SettingRow none{"No Music", off ? "In Use" : "", "mp:off"};
+  none.help = "Silence in its tab.";
+  m_panel.rows.push_back(none);
+  m_panel.rows.push_back({"My Music Folder", "", "", true});
+  std::vector<std::string> songs = MenuMusic::SongsIn(MusicFolder());
+  const std::string imported = UserDir() + "/musica";
+  if (MusicFolder() != imported)
+  {
+    for (std::string& song : MenuMusic::SongsIn(imported))
+      songs.push_back(std::move(song));
+  }
+  for (const std::string& song : songs)
+  {
+    SettingRow row{std::filesystem::path(song).stem().string(), song == chosen ? "In Use" : "", "mp:song:" + song};
+    row.help = song;
+    m_panel.rows.push_back(row);
+  }
+  if (songs.empty())
+  {
+    SettingRow nothing{"No Songs Yet", "", "mp:none"};
+    nothing.help = "Put .ogg or .mp3 songs in My Music Folder, or import one from a USB drive (below).";
+    m_panel.rows.push_back(nothing);
+  }
+  SettingRow browse{"Import From USB...", "", "mp:browse"};
+  browse.help = "Copies a song (.ogg, .opus or .mp3) from any folder of a USB drive or of the PS4 into "
+                "/data/EmuSuNi/musica/ and puts it in use here.";
+  m_panel.rows.push_back(browse);
+  if (!MenuMusic::SongsIn(imported).empty())
+  {
+    SettingRow remove{"Remove a Song", "", "look:remove"};
+    remove.help = "Deletes a song imported into this PS4 (the USB drive's isn't touched).";
+    m_panel.rows.push_back(remove);
+  }
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    const SettingRow& row = m_panel.rows[i];
+    if (select_key.empty() ? row.value == "In Use" : row.key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// A tab's song: `off` (No Music), a file, or "" (Default) - kept at once (xmb.ini; its off in settings.ini's
+// look_music_off, Music per Console's of 02.04); UpdateMusic plays it from the next frame.
+void Menu::Impl::ChooseSong(const std::string& key, const std::string& file, bool off)
+{
+  std::set<std::string> offs = MusicOff();
+  const bool was_off = offs.count(key) > 0;
+  if (off)
+    offs.insert(key);
+  else
+    offs.erase(key);
+  if (off != was_off)
+  {
+    std::string keys;
+    for (const std::string& each : offs)
+      keys += (keys.empty() ? "" : ",") + each;
+    Settings::Set("look_music_off", keys);
+  }
+  if (off || file.empty())
+    m_prefs.songs.erase(key);
+  else
+    m_prefs.songs[key] = file;
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  LogF("menu: music of %s: %s", key.c_str(), off ? "off" : file.empty() ? "Default" : file.c_str());
+}
+
+// The chooser: the places (the USB drives, EmuSuNi's storage - Cover From a File's -, the PS4's /data, where FTP puts
+// files), "..", a folder's folders and its pictures (an icon's: `kind` "icon") or songs ("song", "folder") by name, 5000
+// at most. My Music Folder's ("folder"): Use This Folder on top.
+void Menu::Impl::OpenLookBrowse(const std::string& kind, const std::string& dir, const std::string& select_key)
+{
+  m_look_kind = kind;
+  m_look_dir = dir;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_BROWSE;
+  m_panel.title = kind == "folder" ? "My Music Folder" : "Import From USB...";
+  const System* system = SystemByKey(m_look_console);
+  std::string whose = "Home, All Games and Favorites";
+  if (kind == "folder")
+    whose = "My Music Folder";
+  else if (system)
+    whose = system->name;
+  else if (kind == "icon" && m_look_console == MenuBackgrounds::FAVORITES)
+    whose = "Favorites";  // ((02.09) Favorites' icon)
+  else if (kind == "icon" && m_look_console == MenuBackgrounds::ALL)
+    whose = "All Games";  // ((02.14) All Games' icon)
+  m_panel.rows.push_back({whose, "", "", true});
+  std::vector<std::string> places = Library::UsbDrives();
+  places.push_back(m_data_dir);
+  const std::string inside = "/data";  // (the PS4's own, as FTP shows it)
+  std::error_code inside_error;
+  if (m_data_dir != inside && std::filesystem::is_directory(inside, inside_error))
+    places.push_back(inside);
+  m_panel.rows.push_back({dir.empty() ? std::string("Places") : dir, "", "", true});
+  if (dir.empty())
+  {
+    for (const std::string& place : places)
+      m_panel.rows.push_back({place,
+                              place == m_data_dir ? "EmuSuNi's Storage" :
+                              place == inside     ? "Internal Storage" :
+                                                    "USB Drive",
+                              "lbdir:" + place});
+  }
+  else
+  {
+    const std::string parent = dir.substr(0, dir.rfind('/'));
+    const bool top = parent.empty() || std::find(places.begin(), places.end(), dir) != places.end();
+    m_panel.rows.push_back({"..", top ? "Places" : parent, top ? "lbdir:" : "lbdir:" + parent});
+    const bool icon = kind == "icon" || kind == "wheelart";  // ((02.13) the Wheel's pictures: pictures too)
+    const MenuBackgrounds::Folder folder =
+        MenuBackgrounds::ReadFolder(dir, icon ? MenuBackgrounds::IsPicture : MenuMusic::IsSong);
+    if (kind == "folder" && folder.error.empty())
+    {
+      SettingRow use{"Use This Folder", std::string(PS4Lang::T("Songs:")) + " " + std::to_string(folder.pictures.size()),
+                     "lb:use"};
+      use.help = "Cross: its songs play one after another in every tab.";
+      m_panel.rows.push_back(use);
+    }
+    if (!folder.error.empty())
+      m_panel.rows.push_back({"(this folder can't be opened: " + folder.error + ")", "", "", true});
+    else if (folder.folders.empty() && folder.pictures.empty())
+      m_panel.rows.push_back({icon ? "No pictures or folders here" : "No songs or folders here", "", "", true});
+    for (const std::string& name : folder.folders)
+      m_panel.rows.push_back({name + "/", "", "lbdir:" + (dir == "/" ? "/" + name : dir + "/" + name)});
+    for (const auto& [name, bytes] : folder.pictures)
+    {
+      SettingRow row{name, MenuBackgrounds::SizeText(bytes), "lbfile:" + (dir == "/" ? "/" + name : dir + "/" + name)};
+      row.help = kind == "wheelart" ? "Cross: this picture for its Wheel. A copy is made in this PS4; your file stays as it is." :
+                 icon               ? "Cross: this picture as its icon. A copy is made in this PS4; your file stays as it is." :
+                 kind == "song"     ? "Cross: this song for it. A copy is made in this PS4; your file stays as it is. "
+                                      "Selected, it plays." :
+                                      "Selected, it plays. Cross: this folder as My Music Folder.";
+      m_panel.rows.push_back(row);
+    }
+    if (folder.cut)
+      m_panel.rows.push_back({"Only the first 5000 are shown", "", "", true});
+  }
+  int at = -1, first = -1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    const SettingRow& row = m_panel.rows[i];
+    if (!select_key.empty() && row.key == select_key)
+      at = static_cast<int>(i);
+    if (first < 0 && !row.header && row.label != ".." && !row.key.empty())
+      first = static_cast<int>(i);
+  }
+  m_panel.selected = at >= 0 ? at : first >= 0 ? first : 0;
+  MoveSettingRow(0);
+}
+
+// Remove an Icon / Remove a Song: the files copied into EmuSuNi (the list's console's pictures; musica/'s songs) -
+// Cross once asks ("Cross Again: Remove"), twice deletes.
+void Menu::Impl::OpenLookRemove(const std::string& select_key)
+{
+  const bool icon = m_look_kind == "icon", art = m_look_kind == "wheelart";
+  const std::vector<std::string> files = icon ? IconPictures(m_look_console) :
+                                         art  ? WheelArtPictures(m_look_console) :
+                                                MenuMusic::SongsIn(UserDir() + "/musica");
+  if (files.empty())
+  {
+    if (art)
+      OpenWheelArtList(m_look_console, "wha:browse");
+    else if (icon)
+      OpenIconList(m_look_console, "icn:browse");
+    else
+      OpenMusicPick(m_look_console, "mp:browse");
+    return;
+  }
+  m_look_armed.clear();
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_FILES_REMOVE;
+  m_panel.title = icon ? "Remove an Icon" : art ? "Remove a Picture" : "Remove a Song";
+  m_panel.rows.push_back({"Installed", "", "", true});
+  for (const std::string& file : files)
+  {
+    std::error_code error;
+    const uint64_t size = std::filesystem::file_size(file, error);
+    SettingRow row{std::filesystem::path(file).filename().string(),
+                   error ? std::string() : MenuBackgrounds::SizeText(size), "lbrm:" + file};
+    row.help = file + "\n" + PS4Lang::T("Cross twice: delete it from this PS4.");
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// Cross (or Right) on a row of Icons per Console's, a song list's, the chooser's or Remove's.
+void Menu::Impl::LookFilesRow(const SettingRow& row, int direction)
+{
+  if (direction <= 0)
+    return;
+  const std::string& key = row.key;
+  const auto after = [&key](size_t at) { return key.substr(at); };
+  if (key.rfind("icn:console:", 0) == 0)
+  {
+    OpenIconList(after(12));
+    Play("menu");
+  }
+  else if (key.rfind("wha:console:", 0) == 0)
+  {
+    OpenWheelArtList(after(12));  // ((02.13) Wheel Pictures per Console)
+    Play("menu");
+  }
+  else if (key.rfind("wha:set:", 0) == 0 || key.rfind("wha:pic:", 0) == 0)
+  {
+    ChooseWheelArt(after(8));
+    Play("confirm");
+  }
+  else if (key == "wha:template")
+  {
+    SaveWheelTemplate();
+  }
+  else if (key == "wha:browse")
+  {
+    std::error_code error;
+    const bool there = !m_look_dir.empty() && m_look_kind != "folder" && std::filesystem::is_directory(m_look_dir, error);
+    OpenLookBrowse("wheelart", there ? m_look_dir : std::string());
+    Play("menu");
+  }
+  else if (key.rfind("icn:set:", 0) == 0)
+  {
+    ChooseIcon(after(8));
+    Play("confirm");
+  }
+  else if (key.rfind("icn:pic:", 0) == 0)
+  {
+    ChooseIcon(after(8));
+    Play("confirm");
+  }
+  else if (key == "icn:browse" || key == "mp:browse")
+  {
+    // (The folder of the last time, if it is there now - else the places.)
+    std::error_code error;
+    const bool there = !m_look_dir.empty() && m_look_kind != "folder" && std::filesystem::is_directory(m_look_dir, error);
+    OpenLookBrowse(key == "icn:browse" ? "icon" : "song", there ? m_look_dir : std::string());
+    Play("menu");
+  }
+  else if (key == "look:remove")
+  {
+    OpenLookRemove();
+    Play("menu");
+  }
+  else if (key == "mp:default" || key == "mp:off" || key.rfind("mp:song:", 0) == 0)
+  {
+    ChooseSong(m_look_console, key.rfind("mp:song:", 0) == 0 ? after(8) : std::string(), key == "mp:off");
+    OpenMusicPick(m_look_console, key);
+    Play("confirm");
+  }
+  else if (key == "mp:none")
+  {
+    ShowToast(row.help, 0, 5.0f);
+  }
+  else if (key.rfind("lbdir:", 0) == 0)
+  {
+    // (Going up: on the folder it came from.)
+    const std::string dir = after(6), from = m_look_dir;
+    OpenLookBrowse(m_look_kind, dir, from.size() > dir.size() ? "lbdir:" + from : std::string());
+    Play("menu");
+  }
+  else if (key == "lb:use" || (key.rfind("lbfile:", 0) == 0 && m_look_kind == "folder"))
+  {
+    // My Music Folder: this one, in use at once - Song for Every Console's My Music Folder.
+    m_prefs.music_folder = m_look_dir == UserDir() + "/musica" ? std::string() : m_look_dir;
+    m_prefs.Save(UserDir() + "/xmb.ini");
+    Settings::Set("look_music_song", "folder");
+    m_music_changes++;
+    LogF("menu: my music folder: %s", MusicFolder().c_str());
+    ShowToast("My Music Folder chosen: its songs play in every tab.", 0, 4.0f);
+    m_panel.open = false;
+    Play("confirm");
+  }
+  else if (key.rfind("lbfile:", 0) == 0)
+  {
+    // An icon's picture or a song: copied into EmuSuNi (one of its name there replaced), then in use (UpdateLookCopy).
+    const std::string from = after(7);
+    const std::string name = std::filesystem::path(from).filename().string();
+    const std::string to = m_look_kind == "icon"     ? UserDir() + "/iconos/" + m_look_console + "/" + name :
+                           m_look_kind == "wheelart" ? UserDir() + "/rueda/" + m_look_console + "/" + name :
+                                                       UserDir() + "/musica/" + name;
+    std::error_code error;
+    const uint64_t size = std::filesystem::file_size(from, error);
+    const bool picture = m_look_kind == "icon" || m_look_kind == "wheelart";
+    if (error || size > (picture ? (uint64_t{8} << 20) : uint64_t{MenuMusic::MOST_BYTES}))
+    {
+      ShowToast(picture ? "This picture is over 8 MB: choose a smaller one." :
+                                        "This song is over 24 MB: choose a smaller one.",
+                0, 4.0f);
+      Play("error");
+      return;
+    }
+    if (from == to)
+    {
+      // (Already EmuSuNi's copy: just in use.)
+      m_look_copy_to = to;
+      m_look_copy_console = m_look_console;
+      m_look_copy_state = 2;
+      return;
+    }
+    m_look_copy_console = m_look_console;
+    StartLookCopy(from, to);
+  }
+  else if (key.rfind("lbrm:", 0) == 0)
+  {
+    const std::string file = after(5);
+    if (m_look_armed != file)
+    {
+      m_look_armed = file;
+      for (SettingRow& each : m_panel.rows)
+        each.value = each.key == key ? "Cross Again: Remove" : each.value == "Cross Again: Remove" ? "" : each.value;
+      Play("menu");
+      return;
+    }
+    // (Only EmuSuNi's own copies: iconos/ and musica/ in its storage.)
+    const std::string icons = UserDir() + "/iconos/", songs = UserDir() + "/musica/", wheel = UserDir() + "/rueda/";
+    std::error_code error;
+    const bool ours = file.find("..") == std::string::npos &&
+                      (file.compare(0, icons.size(), icons) == 0 || file.compare(0, songs.size(), songs) == 0 ||
+                       file.compare(0, wheel.size(), wheel) == 0);
+    const bool removed = ours && std::filesystem::remove(file, error);
+    LogF("appearance: remove %s: %s", file.c_str(), removed ? "done" : ours ? error.message().c_str() : "not ours");
+    if (removed)
+    {
+      ForgetIcon(file);
+      ForgetIcon(m_look_console);  // (iconos/<console>.png: My Icons' too)
+      m_art_games.clear();  // ((02.13) the Wheel's pictures read again)
+      m_art_serial++;
+      for (auto* chosen : {&m_prefs.icons, &m_prefs.songs, &m_prefs.wheel_art})
+      {
+        for (auto it = chosen->begin(); it != chosen->end();)
+          it = it->second == file ? chosen->erase(it) : std::next(it);
+      }
+      m_prefs.Save(UserDir() + "/xmb.ini");
+      m_music_changes++;
+    }
+    ShowToast(removed ? "File removed" : "The file couldn't be removed", 0);
+    Play(removed ? "confirm" : "error");
+    OpenLookRemove();
+  }
+}
+
+// Circle in their panels: the one before (Icons per Console's and Music per Console's lists, on the row it came from);
+// false: the settings list (Icons per Console's own list, My Music Folder's chooser).
+bool Menu::Impl::LookFilesBack()
+{
+  switch (m_panel.setting)
+  {
+  case SET_LOOK_ICON_LIST:
+    OpenIconConsoles("icn:console:" + m_look_console);
+    Play("back");
+    return true;
+  case SET_LOOK_WHEEL_ART_LIST:  // (02.13)
+    OpenWheelArtConsoles("wha:console:" + m_look_console);
+    Play("back");
+    return true;
+  case SET_LOOK_MUSIC_PICK:
+  {
+    const std::string key = "music:" + m_look_console;
+    m_look_console.clear();
+    OpenMusicConsoles();
+    for (size_t i = 0; i < m_panel.rows.size(); i++)
+    {
+      if (m_panel.rows[i].key == key)
+        m_panel.selected = static_cast<int>(i);
+    }
+    MoveSettingRow(0);
+    Play("back");
+    return true;
+  }
+  case SET_LOOK_BROWSE:
+    if (m_look_kind == "wheelart")
+      OpenWheelArtList(m_look_console, "wha:browse");
+    else if (m_look_kind == "icon")
+      OpenIconList(m_look_console, "icn:browse");
+    else if (m_look_kind == "song")
+      OpenMusicPick(m_look_console, "mp:browse");
+    else
+      return false;
+    Play("back");
+    return true;
+  case SET_LOOK_FILES_REMOVE:
+    if (m_look_kind == "wheelart")
+      OpenWheelArtList(m_look_console, "look:remove");
+    else if (m_look_kind == "icon")
+      OpenIconList(m_look_console, "look:remove");
+    else
+      OpenMusicPick(m_look_console, "look:remove");
+    Play("back");
+    return true;
+  default:
+    return false;
+  }
+}
+
+// An icon's picture or a song copied into EmuSuNi beside the menu (through a .part file: one of its name there stays
+// until the new one is whole).
+void Menu::Impl::StartLookCopy(const std::string& from, const std::string& to)
+{
+  if (m_look_copy_state.load() == 1)
+  {
+    ShowToast("A copy is going on: wait for it.", 0);
+    Play("error");
+    return;
+  }
+  if (m_look_copy.joinable())
+    m_look_copy.join();
+  m_look_copy_from = from;
+  m_look_copy_to = to;
+  m_look_copy_state = 1;
+  MakeDirs(to.substr(0, to.rfind('/')));
+  try
+  {
+    m_look_copy = std::thread([this, from, to] {
+      namespace fs = std::filesystem;
+      std::error_code error;
+      const std::string part = to + ".part";
+      fs::remove(part, error);
+      const bool ok = fs::copy_file(from, part, fs::copy_options::overwrite_existing, error) &&
+                      (fs::rename(part, to, error), !error);
+      if (!ok)
+        fs::remove(part, error);
+      m_look_copy_state = ok ? 2 : 3;
+    });
+  }
+  catch (...)
+  {
+    m_look_copy_state = 3;
+  }
+  ShowToast("Importing...", 0, 30.0f);
+  Play("confirm");
+}
+
+// Each frame: a copy ended - its file in use (the list's console's icon, its song), the list on it; or why not.
+void Menu::Impl::UpdateLookCopy()
+{
+  if (m_look_batch_state.load() == 2)
+  {
+    // ((02.13) Import All's end: the icons and the Wheel's pictures read again.)
+    if (m_look_batch.joinable())
+      m_look_batch.join();
+    m_look_batch_state = 0;
+    for (auto& [path, icon] : m_own_icons)
+    {
+      if (icon.first != ImTextureID{})
+        m_display.DestroyTexture(icon.first);
+    }
+    m_own_icons.clear();
+    m_art_games.clear();
+    m_art_serial++;
+    LogF("appearance: import all: %d of %d copied", m_look_batch_done.load(), static_cast<int>(m_look_import.size()));
+    ShowToast(m_look_batch_done.load() > 0 ? "Imported" : "It couldn't be copied", 0);
+    Play(m_look_batch_done.load() > 0 ? "confirm" : "error");
+  }
+  const int state = m_look_copy_state.load();
+  if (state < 2)
+    return;
+  if (m_look_copy.joinable())
+    m_look_copy.join();
+  m_look_copy_state = 0;
+  const std::string to = m_look_copy_to, console = m_look_copy_console;
+  LogF("appearance: import %s -> %s%s", m_look_copy_from.c_str(), to.c_str(), state == 2 ? " done" : ": failed");
+  if (state != 2)
+  {
+    ShowToast("It couldn't be copied", 0);
+    Play("error");
+    return;
+  }
+  const bool icon = to.find("/iconos/") != std::string::npos, art = to.find("/rueda/") != std::string::npos;
+  const bool here = m_panel.open && (m_panel.setting == SET_LOOK_BROWSE || m_panel.setting == SET_LOOK_ICON_LIST ||
+                                     m_panel.setting == SET_LOOK_MUSIC_PICK ||
+                                     m_panel.setting == SET_LOOK_WHEEL_ART_LIST) &&
+                    m_look_console == console;
+  if (art)
+  {
+    // ((02.13) a Wheel picture: its console's, in use)
+    if (!console.empty())
+      m_prefs.wheel_art[console] = to;
+    m_prefs.Save(UserDir() + "/xmb.ini");
+    m_art_games.clear();
+    m_art_serial++;
+    if (here)
+      OpenWheelArtList(console, "wha:pic:" + to);
+  }
+  else if (icon)
+  {
+    ForgetIcon(to);
+    if (!console.empty())
+      m_prefs.icons[console] = to;
+    m_prefs.Save(UserDir() + "/xmb.ini");
+    if (here)
+      OpenIconList(console, "icn:pic:" + to);
+  }
+  else
+  {
+    m_music_changes++;
+    if (!console.empty())
+      ChooseSong(console, to, false);
+    if (here)
+      OpenMusicPick(console, "mp:song:" + to);
+  }
+  ShowToast("Imported", 0);
+  Play("confirm");
+}
+
+void Menu::Impl::DrawLookEffect(ImDrawList* dl)
+{
+  // ((02.01) Appearance -> Backgrounds and Theme -> Background Effect over any background (a picture's: its own way).)
+  const std::string effect = Settings::Get("look_bg_effect");
+  if (s_reduce_motion || effect == "file")
+    return;
+  MenuBackgrounds::Look look;
+  look.effect = MenuBackgrounds::EffectOf(effect);  // (anything else, an old "coins" too: none)
+  if (look.effect == MenuBackgrounds::Effect::Waves && Showcase())
+    return;  // (Showcase's background is its waves already)
+  DrawBackgroundEffect(dl, look);
+}
+
+// ((02.04, Gabriel via the owner: Background Effect None left the theme's waves, another effect went over them) The
+// theme's own waves - Showcase's, the XMB's, the Library's; no picture behind - as Background Effect says: None, none;
+// another effect, it in their place; Waves, The Picture's (as it came) or an old one: as before. (Reduce Motion: no
+// effect drawn - the waves stay, still.)
+bool Menu::Impl::ThemeWaves() const
+{
+  const std::string effect = Settings::Get("look_bg_effect");
+  if (effect == "none")
+    return false;
+  const MenuBackgrounds::Effect chosen = MenuBackgrounds::EffectOf(effect);
+  return chosen == MenuBackgrounds::Effect::None || chosen == MenuBackgrounds::Effect::Waves || s_reduce_motion;
+}
+
+// ((02.02, the owner 24-11: "un efecto de ondas como el que trae el tema vitrina... otros efectos de movimiento")
+// The Background Effect in the tab's console's colour: Waves are Showcase's (MenuShowcase.h DrawRibbons), the others
+// MenuBackgrounds.h's.)
+void Menu::Impl::DrawBackgroundEffect(ImDrawList* dl, MenuBackgrounds::Look look)
+{
+  if (look.effect == MenuBackgrounds::Effect::None)
+    return;
+  look.tint = EffectTint();
+  if (look.effect == MenuBackgrounds::Effect::Waves)
+    MenuShowcase::DrawRibbons(dl, W, H, m_time * look.speed, MenuShowcase::WavesFor(look.tint, true).colors, 2.0f);
+  else
+    MenuBackgrounds::DrawEffect(dl, look, m_time, W, H);
+}
+
+// The effects' colour: the tab's console's (none: EmuSuNi's blue), moving to the new one as the tabs move.
+uint32_t Menu::Impl::EffectTint()
+{
+  const int system = SystemOfList(ColumnOf(m_category));
+  const uint32_t want = MenuShowcase::Accent(system >= 0 ? GetSystem(static_cast<SystemId>(system)).color : 0x5A78F0);
+  static float shown[3] = {};
+  static bool first = true;
+  uint32_t tint = 0;
+  for (int k = 0; k < 3; k++)
+  {
+    const float target = static_cast<float>((want >> (16 - 8 * k)) & 0xFF);
+    if (first)
+      shown[k] = target;
+    else
+      Approach(shown[k], target, 4.0f, ImGui::GetIO().DeltaTime);
+    tint |= static_cast<uint32_t>(std::clamp(shown[k], 0.0f, 255.0f)) << (16 - 8 * k);
+  }
+  first = false;
+  return tint;
+}
+
+void Menu::Impl::DrawGameBackdrop(ImDrawList* dl)
+{
+  // ((02.01) Appearance -> The Game's Picture Behind: Showcase's and Collection's, the game chosen faint behind.)
+  if (!NewStyle() || !IsGameList(m_category) || !Settings::GetOn("look_game_backdrop"))
+    return;
+  const auto& items = m_items[m_category];
+  const int selected = m_selected[m_category];
+  if (items.empty() || selected < 0 || selected >= static_cast<int>(items.size()) || items[static_cast<size_t>(selected)].game < 0)
+    return;
+  float aspect = 1.5f;
+  const ImTextureID picture = Picture(FactsOf(items[static_cast<size_t>(selected)].game).picture, &aspect);
+  if (picture == ImTextureID{})
+    return;
+  ImVec2 uv0, uv1;
+  MenuBackgrounds::CoverUv(aspect * 1000.0f, 1000.0f, W, H, &uv0, &uv1);
+  dl->AddImage(ImTextureRef(picture), ImVec2(0, 0), ImVec2(W, H), uv0, uv1, IM_COL32(255, 255, 255, 40));
+  dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), IM_COL32(0, 0, 0, 60), IM_COL32(0, 0, 0, 60),
+                              IM_COL32(0, 0, 0, 120), IM_COL32(0, 0, 0, 120));
+}
+
+// The panel's actions, in its order.
+enum ShowAction
+{
+  SHOW_PLAY,
+  SHOW_CONTINUE,  // the newest save state's game started (Emulator::LoadStateAtStart, as Load State does)
+  SHOW_FAVORITE,
+  SHOW_SETTINGS,  // the game's settings (Triangle's Settings)
+  SHOW_MORE,      // Triangle's options as in the Library
+  SHOW_SEARCH,    // ((Collection's: its R2 goes to the next letter) the search keyboard
+};
+
+void Menu::Impl::SetStyle(const std::string& style)
+{
+  const bool was = NewStyle();
+  m_prefs.style = StyleOf(StyleIndex(style));
+  m_home_row = CollectionHome() ? 1 : 0;
+  s_tabs_home = NewStyle();
+  s_console_order_version++;  // (the tabs made again: Home first or not)
+  MenuShowcase::LoadingLook().store(LoadingLookOf());
+  if (!NewStyle() && m_category == static_cast<int>(Category::Home))
+    m_category = static_cast<int>(Category::Games);
+  if (was && !NewStyle())
+  {
+    for (auto& [path, pic] : m_pictures)
+    {
+      if (pic.texture != ImTextureID{})
+        m_display.DestroyTexture(pic.texture);
+    }
+    m_pictures.clear();
+  }
+  m_show_actions = false;
+  BuildItems();
+  m_category_pos = static_cast<float>(ColumnIndex(m_category));
+  m_tab_pos = static_cast<float>(LibraryTab());
+}
+
+void Menu::Impl::ResetLook()
+{
+  // ((02.01) Settings -> Appearance -> Reset Appearance: every option of Appearance's lists as it came - the files
+  // imported (backgrounds) stay. The games' settings, the tabs, the consoles and the folders aren't the look's.)
+  m_prefs.theme = THEMES[0].name;
+  m_prefs.wallpaper.clear();
+  m_prefs.clock = true;
+  m_prefs.ratings = true;
+  m_prefs.sounds = true;
+  m_prefs.volume = 80;
+  m_prefs.backgrounds.clear();
+  for (const char* key : {"menu_size", "console_icons", "icon_size", "help_boxes", "covers_snaps", "look_cover_shape",
+                          "look_reflection", "look_rounded", "look_focus", "look_mark_hacks", "look_mark_standard",
+                          "look_anim_speed", "look_transition", "look_reduce_motion", "look_intro", "look_intro_style",
+                          "look_wheel_layout", "look_wheel_box",
+                          "look_accent",
+                          "look_font", "look_sound_pack", "look_bg_effect", "look_game_backdrop", "look_music",
+                          "look_music_volume", "look_music_song", "look_music_order", "look_music_title",
+                          "look_game_image", "look_slideshow", "look_description", "look_video_sound"})
+  {
+    if (const Settings::Setting* setting = Settings::Find(key))
+      Settings::Set(key, setting->fallback);
+  }
+  Settings::Set("look_music_off", "");  // ((02.04) Music per Console: every one on again)
+  Settings::Set("look_game_image_per", "");  // ((02.10) Game Pictures per Console: as for all)
+  // ((02.07) Each console's icon and song, My Music Folder: as they came - the files imported stay.)
+  m_prefs.icons.clear();
+  m_prefs.wheel_art.clear();  // ((02.13) the files imported stay)
+  m_prefs.songs.clear();
+  m_prefs.music_folder.clear();
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  m_music_changes++;
+  SetStyle("library");
+  ApplyPreferences();
+  BuildItems();
+  Log("appearance: reset (style, theme, backgrounds, covers' and icons' options, clock, sounds)");
+  ShowToast("Appearance reset", 0);
+  Play("confirm");
+}
+
+std::string Menu::Impl::LookSummary(int group) const
+{
+  // ((02.01) Appearance's lists: what is chosen in each, beside its row - each part in the player's language.)
+  const auto label = [](const char* key) {
+    const Settings::Setting* setting = Settings::Find(key);
+    return setting ? PS4Lang::T(Settings::LabelOf(*setting, Settings::Get(key))) : std::string();
+  };
+  const std::string dot = " \xC2\xB7 ";
+  switch (group)
+  {
+  case SET_GROUP_LOOK_BG:
+  {
+    std::string line = PS4Lang::T(m_prefs.wallpaper.empty() ? m_prefs.theme :
+                                                              std::filesystem::path(m_prefs.wallpaper).stem().string());
+    if (!m_prefs.backgrounds.empty())
+      line += dot + PS4Lang::T("Backgrounds: " + std::to_string(m_prefs.backgrounds.size()));
+    return line;
+  }
+  case SET_GROUP_LOOK_COVERS:
+    return label("look_game_image") + dot + label("look_cover_shape") + dot + label("menu_size") + dot +
+           PS4Lang::T(m_prefs.ratings ? "Stars" : "No Stars");
+  case SET_GROUP_LOOK_ICONS:
+    return label("console_icons") + dot + label("icon_size");
+  case SET_GROUP_LOOK_SCREEN:
+    return PS4Lang::T(m_prefs.clock ? "Clock" : "No Clock") + dot + label("help_boxes");
+  case SET_GROUP_LOOK_SOUND:
+    return PS4Lang::T(m_prefs.sounds ? "On" : "Off") + dot + std::to_string(m_prefs.volume);
+  case SET_GROUP_LOOK_ANIM:
+    return label("look_anim_speed") + dot + label("look_transition");
+  case SET_GROUP_LOOK_COLOURS:
+    return label("look_accent");
+  case SET_GROUP_LOOK_FONTS:
+    return label("look_font");
+  default:
+    return "";
+  }
+}
+
+MenuShowcase::Ui Menu::Impl::ShowcaseUi()
+{
+  MenuShowcase::Ui ui;
+  ui.regular = m_font;
+  ui.bold = m_bold;
+  ui.wide = m_wide;
+  ui.glow = m_glow;
+  ui.time = m_time;
+  ui.tr = [](const std::string& english) { return PS4Lang::T(english); };
+  ui.console = [this](ImDrawList* dl, int system, ImVec2 c, float s, ImU32 col) {
+    // (Settings -> Console Icons' choice, the console or its controller; with No Icon too: a card needs one. (02.07)
+    // Icons per Console's first.)
+    if (!DrawConsoleIcon(dl, static_cast<SystemId>(system), c, s, col, true))
+      DrawCategoryIcon(dl, static_cast<Category>(ListOfSystem(static_cast<SystemId>(system))), c, s, col, true);
+  };
+  return ui;
+}
+
+const Menu::Impl::GameFacts& Menu::Impl::FactsOf(int game)
+{
+  const Game& g = m_games[static_cast<size_t>(game)];
+  GameFacts& f = m_game_facts[g.rom.key];
+  if (f.checked)
+    return f;
+  f.checked = true;
+  // Its states (slot 0: Resume Where You Left Off's), the newest one; its picture.
+  for (int slot = 0; slot <= Saves::SLOTS; slot++)
+  {
+    const int64_t when = Saves::Modified(Saves::StatePath(g.rom.key, slot));
+    if (when <= 0)
+      continue;
+    f.states++;
+    if (when > f.newest)
+    {
+      f.newest = when;
+      f.newest_slot = slot;
+    }
+  }
+  if (f.newest_slot >= 0)
+  {
+    const std::string picture = Saves::StatePicturePath(g.rom.key, f.newest_slot);
+    if (Saves::Modified(picture) > 0)
+    {
+      f.picture = picture;
+      f.state_picture = true;
+    }
+  }
+  f.snap = SnapPath(g.rom);
+  if (f.picture.empty() && Saves::Modified(f.snap) > 0)
+    f.picture = f.snap;
+  return f;
+}
+
+std::string Menu::Impl::SnapPath(const Library::Game& rom)
+{
+  // (Beside its console's covers, in snaps/: covers/gba/snaps/<its cover's name>.png.)
+  const std::string cover = CoverFiles::NewFile(UserDir() + "/covers", rom.key);
+  const size_t slash = cover.rfind('/');
+  return cover.substr(0, slash) + "/snaps" + cover.substr(slash);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ((02.10, the owner: «Selector de imagen») Game Pictures (src/GamePictures.h): a logo, a banner, a cartridge or a disc in
+// place of each game's cover in the four styles' lists (Home's games keep their covers, as the game's panel and the
+// online rooms).
+
+int Menu::Impl::ShownKind(SystemId system) const
+{
+  if (Wheel())
+    return GamePictures::LOGO;  // ((02.12) a wheel of logos: every game's logo (none: its name)
+  const size_t at = static_cast<size_t>(system);
+  const int own = at < m_look_image_per.size() ? m_look_image_per[at] : -1;
+  return own >= 0 ? own : m_look_image;
+}
+
+ImTextureID Menu::Impl::ShownCover(int game, float* aspect, bool* flat, bool box)
+{
+  if (flat)
+    *flat = false;
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return ImTextureID{};
+  const Game& entry = m_games[static_cast<size_t>(game)];
+  const int kind = ShownKind(entry.rom.system);
+  if (kind > GamePictures::BOX)
+  {
+    CoverEntry& shown = m_shown[game];
+    shown.used = ++m_cover_clock;
+    if (shown.texture != ImTextureID{})
+    {
+      if (aspect)
+        *aspect = shown.aspect;
+      if (flat)
+        *flat = true;
+      return shown.texture;
+    }
+    if (!shown.missing && !shown.requested && TabsSettled())
+    {
+      // On the disk - where Covers Saved On saves, else the other place -: read on the covers' thread. Else its cover
+      // meanwhile.
+      const std::string path = ShownPath(entry.rom.key, kind, false);
+      if (!path.empty())
+      {
+        shown.requested = true;
+        {
+          std::lock_guard lock(m_cover_mutex);
+          m_cover_jobs.push_back({game, path, m_cover_generation, 3});
+        }
+        m_cover_wake.notify_one();
+      }
+      else
+      {
+        shown.missing = true;
+      }
+    }
+    // Not there: downloaded once a session (the Find Cover thread), once the list rests on the games and the star
+    // ratings' matching - it gives the game's LaunchBox id - isn't at work.
+    const int column = m_category;
+    const bool resting = column >= 0 && std::abs(m_item_pos[column] - static_cast<float>(m_selected[column])) < 0.05f;
+    if (shown.missing && resting && TabsSettled() && !m_rating_matcher.Busy() &&
+        !(m_rating_download.Busy() && !m_image_list_there) &&  // ((02.11) LaunchBox's list coming: waited for)
+        m_shown_asked.insert(entry.rom.key + "\n" + GamePictures::KindKey(kind)).second)
+    {
+      if (!m_find_thread.joinable())
+      {
+        m_find_stop = false;
+        m_find_thread = std::thread([this] { FindWorker(); });
+      }
+      FindJob job;
+      job.type = 7;
+      job.system = entry.rom.system;
+      job.text = entry.rom.key;
+      job.path = ShownPath(entry.rom.key, kind, true);
+      job.game = NamesOf(entry.rom);
+      job.picture_kind = kind;
+      job.launchbox_id = entry.rating.id;
+      {
+        std::lock_guard lock(m_find_mutex);
+        m_find_jobs.push_back(std::move(job));
+      }
+      m_find_wake.notify_one();
+    }
+    if (shown.requested)
+      return ImTextureID{};  // (being read: nothing yet, as a cover)
+  }
+  return box ? Cover(game, aspect) : ImTextureID{};
+}
+
+std::string Menu::Impl::ShownPath(const std::string& key, int kind, bool save)
+{
+  // ((02.10, the owner's 5) As the covers: where Covers Saved On saves - a USB drive's EmuSuNi/covers, or the internal
+  // storage (with My Data on the USB Drive: the drive's) -, its picture there found first, else the other place's.)
+  const std::string internal = UserDir() + "/covers", first = CoversSaveDir(false);
+  const std::string path = GamePictures::PathFor(first, key, kind);
+  if (save || Saves::Modified(path) > 0)
+    return path;
+  const std::string other = first != internal ? internal : m_usb_covers;
+  if (!other.empty() && other != first)
+  {
+    const std::string there = GamePictures::PathFor(other, key, kind);
+    if (Saves::Modified(there) > 0)
+      return there;
+  }
+  return "";
+}
+
+void Menu::Impl::ForgetShown()
+{
+  for (auto& [index, shown] : m_shown)
+  {
+    if (shown.texture != ImTextureID{})
+      m_display.DestroyTexture(shown.texture);
+  }
+  m_shown.clear();
+}
+
+void Menu::Impl::ForgetShownGame(const std::string& key)
+{
+  for (size_t i = 0; i < m_games.size(); i++)
+  {
+    if (m_games[i].rom.key != key)
+      continue;
+    const auto it = m_shown.find(static_cast<int>(i));
+    if (it == m_shown.end())
+      continue;
+    if (it->second.texture != ImTextureID{})
+      m_display.DestroyTexture(it->second.texture);
+    m_shown.erase(it);
+  }
+}
+
+std::string Menu::Impl::ImageConsolesDetail() const
+{
+  const int own = static_cast<int>(
+      std::count_if(m_look_image_per.begin(), m_look_image_per.end(), [](int kind) { return kind >= 0; }));
+  return own == 0 ? std::string("As for All Consoles") : "Consoles With Their Own: " + std::to_string(own);
+}
+
+// Settings -> Appearance -> Covers -> Game Pictures per Console: all consoles' kind on top (Game Pictures' own), then each
+// console in its tabs' order with its own - As for All Consoles, Box, Logo, Banner, Cartridge (Disc) -; Cross, Left and
+// Right change it, kept at once (look_game_image_per: "nes:cart,ps1:box").
+void Menu::Impl::OpenImageConsoles()
+{
+  const bool reopen = m_panel.open && m_panel.setting == SET_LOOK_IMAGE_CONSOLES;
+  const int keep = reopen ? m_panel.selected : -1;
+  const float scroll = reopen ? m_panel.scroll : 0.0f;
+  const float slide = reopen ? m_panel.slide : 0.0f;  // (made again in place: it doesn't slide in again)
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.slide = slide;
+  m_panel.setting = SET_LOOK_IMAGE_CONSOLES;
+  m_panel.title = "Game Pictures per Console";
+  const std::string help = "Cross, Left / Right: what its games show - Box, Logo, Banner, Cartridge or Disc. A game "
+                           "without that picture shows its box.";
+  SettingRow all{"All Consoles", GamePictures::KindLabel(m_look_image), "image:all"};
+  all.help = help;
+  m_panel.rows.push_back(all);
+  m_panel.rows.push_back({"Consoles", "", "", true});
+  for (SystemId id : ConsoleOrder())
+  {
+    const System& system = GetSystem(id);
+    const int own = m_look_image_per[static_cast<size_t>(id)];
+    SettingRow row{system.name, own >= 0 ? GamePictures::KindLabel(own, static_cast<int>(id)) : "As for All Consoles",
+                   std::string("image:") + system.key};
+    row.help = help;
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = std::clamp(keep >= 0 ? keep : 0, 0, static_cast<int>(m_panel.rows.size()) - 1);
+  m_panel.scroll = scroll;
+  MoveSettingRow(0);
+}
+
+// Settings -> Appearance -> Covers -> Import Game Pictures: EmuMovies' packs on the USB drives (a folder or a .zip named
+// "Nintendo 64 (Logos)(No-Intro)(EM 4.1)") and EmuSuNi-Logos / -Banners / -Carts/<console>/; Cross on one copies its
+// pictures of the player's games, on a thread of its own (GamePictures::Importer), its end said (UpdateGamePictures).
+void Menu::Impl::OpenImageImport()
+{
+  m_panel.title = "Import Game Pictures";
+  m_panel.options.clear();
+  m_panel.lines = {""};
+  const auto say = [this](const std::string& english) {
+    std::stringstream wrapped(WrapText(m_font, 28, PS4Lang::T(english), 540.0f));
+    for (std::string line; std::getline(wrapped, line);)
+      m_panel.lines.push_back(line);
+    m_panel.lines.push_back("");
+  };
+  if (m_image_import.Busy())
+  {
+    say("Importing: " + std::to_string(m_image_import.Done()) + " / " + std::to_string(m_image_import.Total()) +
+        " games");
+    say("It goes on in the background: a toast says when it ends.");
+    return;
+  }
+  m_image_packs = GamePictures::FindPacks(Library::UsbDrives());
+  for (const GamePictures::Pack& pack : m_image_packs)
+    m_panel.options.push_back(pack.label + "  -  " + GetSystem(pack.system).tab + ", " +
+                              PS4Lang::T(GamePictures::KindLabel(pack.kind, static_cast<int>(pack.system))));
+  if (m_image_packs.empty())
+  {
+    say("No packs of pictures on the USB drives.");
+    say("Put there EmuMovies' packs as they come (a folder or a .zip named like Nintendo 64 (Logos)(No-Intro)), or "
+        "EmuSuNi-Logos, EmuSuNi-Banners and EmuSuNi-Carts folders with a folder per console (n64, snes...).");
+  }
+  else
+  {
+    say("Cross: copy its pictures of your games - only yours, made smaller.");
+    say("To see them, choose that kind in Game Pictures.");
+  }
+  // ((02.12) The Wheel theme's videos come the same way.)
+  say("Videos for the Wheel theme: EmuMovies' Video Snaps packs, or an EmuSuNi-Videos folder with a folder per console - "
+      "only your games' videos, copied as they are (MP4).");
+  m_panel.selected = std::clamp(m_panel.selected, 0, std::max(0, static_cast<int>(m_panel.options.size()) - 1));
+}
+
+void Menu::Impl::ImportImagePack(int option)
+{
+  if (option < 0 || option >= static_cast<int>(m_image_packs.size()))
+    return;
+  const GamePictures::Pack pack = m_image_packs[static_cast<size_t>(option)];
+  std::vector<GamePictures::Wanted> wanted;
+  const std::string covers = CoversSaveDir(true);  // ((02.10) where Covers Saved On saves)
+  for (const Game& game : m_games)
+  {
+    if (game.rom.system == pack.system)
+      wanted.push_back({NamesOf(game.rom), GamePictures::PathFor(covers, game.rom.key, pack.kind)});
+  }
+  if (wanted.empty())
+  {
+    ShowToast("You have no games of that console", 0);
+    Play("error");
+    return;
+  }
+  std::string error;
+  if (!m_image_import.Start(pack, std::move(wanted), &error))
+  {
+    Log("pictures: " + pack.path + " isn't imported: " + error);
+    ShowToast("An import is at work already", 0);
+    Play("error");
+    return;
+  }
+  m_image_import_kind = pack.kind;
+  Log("pictures: importing " + pack.path + " (" + GetSystem(pack.system).key + ", " +
+      (pack.kind == GamePictures::VIDEO ? "videos" : GamePictures::KindKey(pack.kind)) + ")");
+  ShowToast(pack.kind == GamePictures::VIDEO ? "Importing the videos in the background" :
+                                                "Importing the pictures in the background",
+            0);
+  Play("confirm");
+  OpenImageImport();  // (its progress)
+}
+
+bool Menu::Impl::PicturesWanted() const
+{
+  bool wanted = m_look_image > GamePictures::BOX || Wheel();  // ((02.12) a wheel's logos)
+  for (const int own : m_look_image_per)
+    wanted = wanted || own > GamePictures::BOX;
+  return wanted;
+}
+
+std::string Menu::Impl::PicturesStatus() const
+{
+  if (!PicturesWanted())
+    return "Every console shows its box";
+  if (m_picture_download.Busy())
+    return "Downloading " + std::to_string(m_picture_download.Done()) + " / " +
+           std::to_string(m_picture_download.Total());
+  if (!m_image_list_there && m_rating_download.Busy())
+    return RatingsDownloadText();  // (LaunchBox's data, the pictures' list in it: "Downloading ratings 45 / 109 MB")
+  if (m_pictures_total > 0)
+    return std::to_string(m_pictures_have) + " of " + std::to_string(m_pictures_total) + " games have theirs";
+  return "Waiting to start";
+}
+
+// Settings -> Appearance -> Covers -> Game Pictures Download: how far it is, made again each second while it is open.
+void Menu::Impl::OpenPicturesStatus()
+{
+  m_panel.title = "Game Pictures Download";
+  m_panel.lines = {""};
+  for (const std::string& english :
+       {PicturesStatus(), std::string("Logos, banners, cartridges and discs download by themselves in the background, "
+                                      "as the covers do - first the games you look at.")})
+  {
+    std::stringstream wrapped(WrapText(m_font, 28, PS4Lang::T(english), 540.0f));
+    for (std::string line; std::getline(wrapped, line);)
+      m_panel.lines.push_back(line);
+    m_panel.lines.push_back("");
+  }
+}
+
+void Menu::Impl::UpdateGamePictures()
+{
+  // ((02.11) Appearance's row - and its panel, open - say how far it is, looked at once a second.)
+  if (m_time - m_picture_status_time >= 1.0f)
+  {
+    m_picture_status_time = m_time;
+    if (const std::string status = PicturesStatus(); status != m_picture_status)
+    {
+      m_picture_status = status;
+      for (Item& item : m_items[static_cast<int>(Category::Settings)])
+      {
+        if (item.setting == SET_LOOK_IMAGE_STATUS)
+          item.detail = status;
+      }
+      if (m_panel.open && m_panel.setting == SET_LOOK_IMAGE_STATUS)
+        OpenPicturesStatus();
+    }
+  }
+  // An import ended: what it did said, its pictures shown.
+  int copied = 0, none = 0;
+  std::string error;
+  if (m_image_import.Finished(&copied, &none, &error))
+  {
+    ForgetShown();
+    m_shown_asked.clear();
+    m_slide_asked = false;  // ((02.10) a slideshow pack: the chosen game's listed again)
+    const bool videos = m_image_import_kind == GamePictures::VIDEO;  // ((02.12) a pack of videos)
+    m_box3d_files.clear();  // ((02.12) a pack of 3D boxes: looked for again)
+    if (videos)
+      m_video_files.clear();  // (its games' videos looked for again)
+    if (copied == 0 && !error.empty())
+      ShowToast((videos ? "The videos couldn't be imported: " : "The pictures couldn't be imported: ") + error, 0, 6.0f);
+    else if (videos && error == "the storage is nearly full")
+      ShowToast("The storage is nearly full: not every video was copied", 0, 6.0f);
+    else
+      ShowToast((videos ? "Game videos imported: " : "Game pictures imported: ") + std::to_string(copied), 0, 5.0f);
+    if (m_panel.open && m_panel.setting == SET_LOOK_IMAGE_IMPORT)
+      OpenImageImport();
+  }
+  else if (m_image_import.Busy() && m_panel.open && m_panel.setting == SET_LOOK_IMAGE_IMPORT &&
+           m_time - m_image_list_looked > 1.0f)
+  {
+    m_image_list_looked = m_time;
+    OpenImageImport();  // (its progress, once a second)
+    return;
+  }
+  // The pictures the automatic download saved: their games without one looked at again, shown at once.
+  if (const std::vector<std::string> saved = m_picture_download.TakeSaved(); !saved.empty())
+  {
+    const std::set<std::string> keys(saved.begin(), saved.end());
+    for (auto it = m_shown.begin(); it != m_shown.end();)
+    {
+      const bool again = it->first >= 0 && it->first < static_cast<int>(m_games.size()) &&
+                         it->second.texture == ImTextureID{} && !it->second.requested &&
+                         keys.count(m_games[static_cast<size_t>(it->first)].rom.key) > 0;
+      it = again ? m_shown.erase(it) : std::next(it);
+    }
+  }
+  // ((02.11) A whole pass ended: what there is now said - unless it had nothing new to do -, kept for Appearance's row.
+  // One stopped says nothing: the next goes on where it was.)
+  int pass_saved = 0, pass_none = 0;
+  bool pass_stopped = false;
+  if (m_picture_download.Finished(&pass_saved, &pass_none, &pass_stopped) && !pass_stopped)
+  {
+    int have = 0, without = 0;
+    m_picture_download.Counts(&have, &without);
+    m_pictures_have = have;
+    m_pictures_total = m_picture_download.Total();
+    if (pass_saved > 0 || pass_none > 0)
+      ShowToast("Game pictures: " + std::to_string(have) + " of " + std::to_string(m_pictures_total) +
+                    " games have theirs",
+                0, 5.0f);
+  }
+  // ((02.11) A new copy of the star ratings - the games' LaunchBox ids, its pictures' list -: those without one asked
+  // about again.)
+  if (m_rating_copy.made != m_picture_copy_made)
+  {
+    m_picture_copy_made = m_rating_copy.made;
+    m_picture_download.ForgetNone();
+    m_shown_asked.clear();
+  }
+  const bool wanted = PicturesWanted();
+  if (!wanted)
+  {
+    if (m_picture_download.Busy())
+      m_picture_download.Cancel();  // (the box for every console again: no more of them)
+    m_picture_pass.clear();
+    return;
+  }
+  // LaunchBox's list of pictures comes with the star ratings' copy (one made before 02.10 has none): downloaded again
+  // once a session when a kind other than the box is chosen and it isn't there; when it comes, the games without a
+  // picture are asked about again. (Looked at on the disk every 3 seconds at most.)
+  if (m_time - m_image_list_looked >= 3.0f)
+  {
+    m_image_list_looked = m_time;
+    const bool there = GamePictures::LaunchBoxListThere(m_data_dir);
+    if (there && !m_image_list_there)
+    {
+      m_shown_asked.clear();
+      m_picture_download.ForgetNone();  // ((02.11) LaunchBox's pictures now: those without one again)
+    }
+    m_image_list_there = there;
+    if (!there && !m_image_list_asked && !m_safe_start && !m_rating_download.Busy() && !m_rating_download_tried)
+    {
+      m_image_list_asked = true;
+      Log("pictures: LaunchBox's list of game pictures isn't here (a star ratings' copy before 02.10): downloading "
+          "LaunchBox's Metadata.zip again");
+      StartRatingsDownload();
+    }
+  }
+  // ((02.10, the owner's 5: «con descarga automática, como las carátulas») Every game of a console showing another kind
+  // than the box, its picture downloaded in the background once the covers' own could start (StartCoversOnce's moment)
+  // and the star ratings' matching - the games' LaunchBox ids - is done: once a session, again when the kinds, the place,
+  // LaunchBox's list or the games change (a pass at work asked to stop first: never waited for here).
+  if (!m_running || !m_games_read || !m_covers_listed || m_safe_start || m_rating_matcher.Busy())
+    return;
+  // ((02.11) LaunchBox's list being downloaded or read: waited for - before 02.11 a pass then found nothing for 4768
+  // games, twice, in the owner's 02.10.)
+  if (!m_image_list_there && m_rating_download.Busy())
+    return;
+  const std::string pass = m_look_image_text + "|" + m_look_image_per_text + (Wheel() ? "|wheel|" : "|") +
+                           CoversSaveDir(false) + "|" +
+                           (m_image_list_there ? "list" : "") + "|" + std::to_string(m_cover_generation) + "|" +
+                           std::to_string(m_games.size()) + "|" + std::to_string(m_rating_copy.made);
+  if (pass == m_picture_pass)
+    return;
+  if (m_picture_download.Busy())
+  {
+    m_picture_download.Cancel();
+    return;
+  }
+  m_picture_pass = pass;
+  std::vector<GamePictures::Download> games;
+  for (const Game& game : m_games)
+  {
+    const int kind = ShownKind(game.rom.system);
+    if (kind > GamePictures::BOX)
+      games.push_back({NamesOf(game.rom), kind, game.rating.id});
+  }
+  if (games.empty())
+    return;
+  const std::string save = CoversSaveDir(true), internal = UserDir() + "/covers";
+  const std::string other = save != internal ? internal : m_usb_covers;
+  Log("pictures: the automatic download looks at " + std::to_string(games.size()) + " games (into " + save + ")");
+  m_picture_download.Start(std::move(games), save, other == save ? std::string() : other, internal, m_data_dir,
+                           m_assets_dir + "/xmb/cacert.pem");
+}
+
+// ---------------------------------------------------------------------------------------------
+// ((02.10, the owner: «Diapositivas y descripción») The game chosen a moment (1 s: nothing is read while the list is
+// gone through): its slideshow - its title screen and screenshots, 3 s each with a soft fade - beside its cover (in
+// Showcase, its panel's picture), its description under it (LaunchBox's Overview, in English). The pictures are
+// downloaded once a session as it is chosen (not all the games': about 1 MB each) and kept as the covers are; two
+// textures at a time, read on the covers' thread, let go when another game is chosen.
+
+std::vector<std::string> Menu::Impl::SlideFolders(const std::string& key)
+{
+  const std::string first = CoversSaveDir(false), internal = UserDir() + "/covers";
+  const std::string other = first != internal ? internal : m_usb_covers;
+  std::vector<std::string> folders = {GamePictures::PathFor(first, key, GamePictures::SLIDES)};
+  if (!other.empty() && other != first)
+    folders.push_back(GamePictures::PathFor(other, key, GamePictures::SLIDES));
+  return folders;
+}
+
+void Menu::Impl::UpdateSlides(float dt)
+{
+  const bool slides_on = Settings::GetOn("look_slideshow"), text_on = Settings::GetOn("look_description");
+  int chosen = -1;
+  if ((slides_on || text_on) && IsGameList(m_category) && !m_keyboard)
+  {
+    const auto& items = m_items[m_category];
+    const int selected = m_selected[m_category];
+    if (selected >= 0 && selected < static_cast<int>(items.size()))
+      chosen = items[static_cast<size_t>(selected)].game;
+  }
+  if (chosen >= static_cast<int>(m_games.size()))
+    chosen = -1;
+  if (chosen != m_slide_game)
+  {
+    // Another game (or none): the last one's slideshow textures let go, its description too.
+    for (const std::string& path : m_slides)
+    {
+      const auto pic = m_pictures.find(path);
+      if (pic == m_pictures.end() || pic->second.requested)
+        continue;
+      if (pic->second.texture != ImTextureID{})
+        m_display.DestroyTexture(pic->second.texture);
+      m_pictures.erase(pic);
+    }
+    m_slides.clear();
+    m_description.clear();
+    m_description_game = -1;
+    m_description_translated = m_description_whole = m_description_asking = false;  // (02.11)
+    m_description_note.clear();
+    m_slide_game = chosen;
+    m_slide_rest = m_slide_time = 0.0f;
+    m_slide_asked = false;
+    return;
+  }
+  if (chosen < 0)
+    return;
+  m_slide_rest += dt;
+  if (m_slide_rest >= 1.0f && !m_slides.empty())
+    m_slide_time += dt;
+  if (m_slide_rest < 1.0f || m_slide_asked)
+    return;
+  m_slide_asked = true;
+  const Game& game = m_games[static_cast<size_t>(chosen)];
+  const std::string snap = SnapPath(game.rom);
+  if (slides_on)
+    m_slides = GamePictures::SlideFiles(SlideFolders(game.rom.key), snap);
+  FindJob job;
+  job.type = 9;
+  job.system = game.rom.system;
+  job.text = game.rom.key;
+  job.game = NamesOf(game.rom);
+  job.launchbox_id = game.rating.id;
+  job.path = SlideFolders(game.rom.key).front();
+  job.name = snap;
+  job.titles = slides_on && m_slides_fetched.insert(game.rom.key).second;
+  job.picture_kind = text_on ? 1 : 0;
+  job.lang = PS4Lang::Current().code;  // ((02.11) the description in the menu's language)
+  if (!job.titles && !text_on)
+    return;
+  if (!m_find_thread.joinable())
+  {
+    m_find_stop = false;
+    m_find_thread = std::thread([this] { FindWorker(); });
+  }
+  {
+    std::lock_guard lock(m_find_mutex);
+    m_find_jobs.push_back(std::move(job));
+  }
+  m_find_wake.notify_one();
+}
+
+bool Menu::Impl::SlidesReady() const
+{
+  return !m_slides.empty() && m_slide_rest >= 1.0f && Settings::GetOn("look_slideshow");
+}
+
+bool Menu::Impl::SlideTextures(ImTextureID* now, float* now_aspect, ImTextureID* next, float* next_aspect, float* fade)
+{
+  *now = *next = ImTextureID{};
+  *fade = 0.0f;
+  if (!SlidesReady())
+    return false;
+  constexpr float SLOT = 3.0f, FADE = 0.6f;
+  const size_t count = m_slides.size(), at = static_cast<size_t>(m_slide_time / SLOT) % count;
+  const float within = std::fmod(m_slide_time, SLOT);
+  *now = Picture(m_slides[at], now_aspect);
+  if (count > 1)
+    *next = Picture(m_slides[(at + 1) % count], next_aspect);  // (read ahead: ready when its turn comes)
+  if (*next != ImTextureID{} && within > SLOT - FADE)
+    *fade = (within - (SLOT - FADE)) / FADE;
+  return *now != ImTextureID{};
+}
+
+void Menu::Impl::DrawSlides(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float alpha, float dots_y)
+{
+  ImTextureID now{}, next{};
+  float now_aspect = 4.0f / 3.0f, next_aspect = 4.0f / 3.0f, fade = 0.0f;
+  if (alpha <= 0.01f || !SlideTextures(&now, &now_aspect, &next, &next_aspect, &fade))
+    return;
+  dl->AddRectFilled(ImVec2(p0.x - 6.0f, p0.y - 6.0f), ImVec2(p1.x + 6.0f, p1.y + 6.0f), Rgba(0x05060F, alpha * 0.82f),
+                    14.0f);
+  const float w = p1.x - p0.x, h = p1.y - p0.y;
+  const auto fit = [&](ImTextureID texture, float aspect, float a) {
+    aspect = std::max(0.1f, aspect);
+    float iw = w, ih = w / aspect;
+    if (ih > h)
+    {
+      ih = h;
+      iw = h * aspect;
+    }
+    const ImVec2 c0(p0.x + (w - iw) * 0.5f, p0.y + (h - ih) * 0.5f), c1(c0.x + iw, c0.y + ih);
+    dl->AddImageRounded(ImTextureRef(texture), c0, c1, ImVec2(0, 0), ImVec2(1, 1),
+                        IM_COL32(255, 255, 255, static_cast<int>(std::clamp(a, 0.0f, 1.0f) * 255.0f)), 8.0f);
+  };
+  fit(now, now_aspect, alpha);
+  if (fade > 0.0f)
+    fit(next, next_aspect, alpha * fade);
+  dl->AddRect(p0, p1, Rgba(0xFFFFFF, alpha * 0.22f), 12.0f, 0, 1.5f);
+  // Which picture of how many: a dot each under it.
+  const int count = static_cast<int>(m_slides.size());
+  if (count > 1)
+  {
+    const int at = static_cast<int>(m_slide_time / 3.0f) % count;
+    const float dx = 14.0f, x0 = (p0.x + p1.x) * 0.5f - static_cast<float>(count - 1) * dx * 0.5f;
+    const float y = dots_y < 0.0f ? p1.y + 16.0f : dots_y;
+    if (dots_y >= 0.0f)  // ((02.11) over the picture: on a dark band of their own)
+      dl->AddRectFilled(ImVec2(x0 - 12.0f, y - 9.0f), ImVec2(x0 + static_cast<float>(count - 1) * dx + 12.0f, y + 9.0f),
+                        Rgba(0x05060F, alpha * 0.55f), 9.0f);
+    for (int i = 0; i < count; i++)
+      dl->AddCircleFilled(ImVec2(x0 + static_cast<float>(i) * dx, y), i == at ? 4.0f : 3.0f,
+                          Rgba(0xFFFFFF, alpha * (i == at ? 0.9f : 0.35f)));
+  }
+}
+
+std::vector<std::string> Menu::Impl::DescriptionLines(float width, int lines, float size)
+{
+  std::vector<std::string> out;
+  if (m_description.empty() || m_description_game != m_slide_game || m_slide_game < 0 ||
+      !Settings::GetOn("look_description"))
+    return out;
+  // (One paragraph here: its line breaks as spaces - Full Description keeps them.)
+  std::string text = m_description;
+  std::replace(text.begin(), text.end(), '\n', ' ');
+  std::stringstream wrapped(WrapText(m_font, size, text, width));
+  bool cut = false;
+  for (std::string line; std::getline(wrapped, line);)
+  {
+    if (static_cast<int>(out.size()) == lines)
+    {
+      cut = true;
+      break;
+    }
+    out.push_back(line);
+  }
+  if (cut && !out.empty())
+  {
+    // (its last line ends in "...": there's more - Triangle -> Full Description)
+    std::string last = out.back();
+    while (!last.empty() && TextWidth(m_font, size, last + "...") > width)
+    {
+      last.pop_back();
+      while (!last.empty() && (static_cast<unsigned char>(last.back()) & 0xC0) == 0x80)
+        last.pop_back();
+    }
+    while (!last.empty() && last.back() == ' ')
+      last.pop_back();
+    out.back() = last + "...";
+  }
+  return out;
+}
+
+float Menu::Impl::DrawDescription(ImDrawList* dl, ImVec2 at, float width, int lines, float alpha)
+{
+  constexpr float SIZE = 22.0f, LINE = 28.0f, PAD = 12.0f;
+  const std::vector<std::string> text = DescriptionLines(width - PAD * 2.0f, lines, SIZE);
+  if (text.empty() || alpha <= 0.01f)
+    return 0.0f;
+  const float h = static_cast<float>(text.size()) * LINE + PAD * 2.0f - 6.0f;
+  dl->AddRectFilled(at, ImVec2(at.x + width, at.y + h), Rgba(0x000000, alpha * 0.38f), 12.0f);
+  dl->AddRect(at, ImVec2(at.x + width, at.y + h), Rgba(0xFFFFFF, alpha * 0.14f), 12.0f, 0, 1.0f);
+  float y = at.y + PAD - 2.0f;
+  for (const std::string& line : text)
+  {
+    dl->AddText(m_font, SIZE, ImVec2(at.x + PAD, y), Rgba(0xFFFFFF, alpha * 0.86f), line.c_str());
+    y += LINE;
+  }
+  return h;
+}
+
+// Triangle -> Full Description: LaunchBox's, whole, a line a row (Up / Down go through it).
+void Menu::Impl::OpenDescription(int game, bool refresh)
+{
+  if (game < 0 || game >= static_cast<int>(m_games.size()) || m_description_game != game || m_description.empty())
+    return;
+  const int keep = refresh ? m_panel.selected : 1;
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_DESCRIPTION;
+  m_panel.title = m_games[static_cast<size_t>(game)].rom.title;
+  m_panel.rows.push_back({"LaunchBox Games Database", "", "", true});
+  // ((02.11, the owner: «"Descripción completa" traducida también») In the menu's language: all of it asked for as
+  // it opens (job 10; English meanwhile and if it can't be - said why).
+  const std::string lang = PS4Lang::Current().code;
+  if (lang != "en" && !m_description_whole)
+  {
+    if (!m_description_asking)
+    {
+      m_description_asking = true;
+      const Game& g = m_games[static_cast<size_t>(game)];
+      FindJob job;
+      job.type = 10;
+      job.text = g.rom.key;
+      job.launchbox_id = g.rating.id;
+      job.lang = lang;
+      if (!m_find_thread.joinable())
+      {
+        m_find_stop = false;
+        m_find_thread = std::thread([this] { FindWorker(); });
+      }
+      {
+        std::lock_guard lock(m_find_mutex);
+        m_find_jobs.push_back(std::move(job));
+      }
+      m_find_wake.notify_one();
+    }
+    m_panel.rows.push_back({"Translating the description...", "", "", true});
+  }
+  else if (lang != "en")
+  {
+    if (m_description_translated)
+      m_panel.rows.push_back({"Translated automatically (MyMemory)", "", "", true});
+    if (!m_description_note.empty())
+      m_panel.rows.push_back({(m_description_translated ? "Partly in English: " : "In English: ") + m_description_note,
+                              "", "", true});
+  }
+  std::stringstream paragraphs(m_description);
+  bool first = true;
+  for (std::string paragraph; std::getline(paragraphs, paragraph);)
+  {
+    if (paragraph.empty())
+      continue;
+    if (!first)
+      m_panel.rows.push_back({" ", "", "desc"});
+    first = false;
+    std::stringstream wrapped(WrapText(m_font, 28, paragraph, 760.0f));  // ((02.12) DrawDescriptionScreen's
+    for (std::string line; std::getline(wrapped, line);)
+      m_panel.rows.push_back({line, "", "desc"});
+  }
+  m_panel.selected = std::clamp(keep, 0, static_cast<int>(m_panel.rows.size()) - 1);
+  MoveSettingRow(0);
+  if (!refresh)
+  {
+    m_desc_scroll = 0.0f;
+    Play("menu");
+  }
+}
+
+// ((02.12, Gabriel via the owner: «la imagen del juego en grande junto con la descripción completa») Triangle -> Full
+// Description: a screen of its own in every style (nothing of the style shows under it): the game's name; its video when
+// it has one (src/GameVideos.h), else its slideshow, else its screenshot, else its box, big on the left; on the right its
+// description in the menu's language (OpenDescription's rows: its notes first), Up / Down moving it a line at a time -
+// the selected line the first one shown, never past the last screenful -, a bar saying where it is; who wrote it under.
+void Menu::Impl::DrawDescriptionScreen(ImDrawList* dl, float dt)
+{
+  const float a = m_panel.slide;
+  const Theme& theme = CurrentTheme();
+  const bool light = theme.text != 0xFFFFFF;
+  dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), light ? Rgba(0xF2F3F7, a) : Rgba(0x06070F, a));
+  constexpr float LEFT = 90.0f, TOP = 150.0f, PIC_W = 880.0f, PIC_H = 660.0f, GAP = 70.0f, SIZE = 28.0f, STEP = 40.0f;
+  const float bottom = H - 150.0f;  // (clear of the buttons' hints)
+  const ImU32 text = Rgba(theme.text, a), soft = Rgba(theme.text, 0.6f * a), accent = Rgba(theme.wave, a);
+  Text(dl, m_bold, 46, ImVec2(LEFT, 66), text, Fit(m_bold, 46, m_panel.title, W - 2 * LEFT), !light);  // (light: no shadow)
+  // The picture.
+  const ImVec2 p0(LEFT, TOP), p1(LEFT + PIC_W, TOP + PIC_H);
+  dl->AddRectFilled(p0, p1, light ? Rgba(0xFFFFFF, 0.9f * a) : Rgba(0x000000, 0.6f * a), 16.0f);
+  const auto fit = [&](ImTextureID texture, float aspect, ImVec2* c0, ImVec2* c1) {
+    aspect = std::max(0.1f, aspect);
+    const float w = PIC_W - 24.0f, h = PIC_H - 24.0f;
+    float iw = w, ih = w / aspect;
+    if (ih > h)
+    {
+      ih = h;
+      iw = h * aspect;
+    }
+    *c0 = ImVec2(p0.x + 12.0f + (w - iw) * 0.5f, p0.y + 12.0f + (h - ih) * 0.5f);
+    *c1 = ImVec2(c0->x + iw, c0->y + ih);
+    dl->AddImageRounded(ImTextureRef(texture), *c0, *c1, ImVec2(0, 0), ImVec2(1, 1),
+                        IM_COL32(255, 255, 255, static_cast<int>(a * 255.0f)), 10.0f);
+  };
+  const int game = m_description_game;
+  if (game >= 0 && game < static_cast<int>(m_games.size()))
+  {
+    ImTextureID video{};
+    float video_aspect = 4.0f / 3.0f, progress = -1.0f;
+    ImVec2 c0, c1;
+    if (GameVideoFrame(game, &video, &video_aspect, &progress) && video != ImTextureID{})
+    {
+      fit(video, video_aspect, &c0, &c1);
+      if (progress >= 0.0f)
+        dl->AddRectFilled(ImVec2(c0.x, c1.y - 6.0f), ImVec2(c0.x + (c1.x - c0.x) * std::clamp(progress, 0.0f, 1.0f), c1.y),
+                          Rgba(0xFFFFFF, 0.85f * a));
+    }
+    else if (m_slide_game == game && SlidesReady())
+    {
+      DrawSlides(dl, ImVec2(p0.x + 12.0f, p0.y + 12.0f), ImVec2(p1.x - 12.0f, p1.y - 12.0f), a, p1.y - 40.0f);
+    }
+    else
+    {
+      float aspect = 4.0f / 3.0f;
+      ImTextureID picture = Picture(SnapPath(m_games[static_cast<size_t>(game)].rom), &aspect);
+      if (picture == ImTextureID{})
+        picture = Cover(game, &aspect);
+      if (picture != ImTextureID{})
+        fit(picture, aspect, &c0, &c1);
+    }
+  }
+  // The text: its notes (Translating..., Translated automatically...), then its lines.
+  const float x = p1.x + GAP, width = W - LEFT - x;
+  float y = TOP;
+  std::vector<int> lines;
+  for (int i = 0; i < static_cast<int>(m_panel.rows.size()); i++)
+  {
+    const SettingRow& row = m_panel.rows[static_cast<size_t>(i)];
+    if (!row.header)
+    {
+      lines.push_back(i);
+      continue;
+    }
+    if (i == 0)
+      continue;  // (who wrote it: under the text)
+    Text(dl, m_font, 24, ImVec2(x, y), accent, Fit(m_font, 24, row.label, width), !light);
+    y += 36.0f;
+  }
+  if (y > TOP)
+    y += 12.0f;
+  const int visible = std::max(1, static_cast<int>((bottom - 44.0f - y) / STEP));
+  const int count = static_cast<int>(lines.size()), most = std::max(0, count - visible);
+  int first = 0;
+  for (int k = 0; k < count; k++)
+  {
+    if (lines[static_cast<size_t>(k)] == m_panel.selected)
+      first = k;
+  }
+  if (first > most && count > 0)
+  {
+    first = most;  // (Down at its end goes no further)
+    m_panel.selected = lines[static_cast<size_t>(most)];
+  }
+  Approach(m_desc_scroll, static_cast<float>(first), 14.0f, dt);
+  dl->PushClipRect(ImVec2(x - 4.0f, y - 2.0f), ImVec2(W - LEFT + 40.0f, y + visible * STEP + 2.0f), true);
+  for (int k = 0; k < count; k++)
+  {
+    const float ly = y + (static_cast<float>(k) - m_desc_scroll) * STEP;
+    if (ly < y - STEP || ly > y + visible * STEP)
+      continue;
+    // (Already in the menu's language: as it is.)
+    dl->AddText(m_font, SIZE, ImVec2(x, ly), text, m_panel.rows[static_cast<size_t>(lines[static_cast<size_t>(k)])].label.c_str());
+  }
+  dl->PopClipRect();
+  if (most > 0)
+  {
+    const float track = visible * STEP, bar = std::max(40.0f, track * visible / static_cast<float>(count));
+    const float at = (track - bar) * std::clamp(m_desc_scroll / static_cast<float>(most), 0.0f, 1.0f);
+    dl->AddRectFilled(ImVec2(W - LEFT + 24.0f, y), ImVec2(W - LEFT + 30.0f, y + track), Rgba(theme.text, 0.15f * a), 3.0f);
+    dl->AddRectFilled(ImVec2(W - LEFT + 24.0f, y + at), ImVec2(W - LEFT + 30.0f, y + at + bar), accent, 3.0f);
+  }
+  if (!m_panel.rows.empty())
+    Text(dl, m_font, 22, ImVec2(x, bottom - 32.0f), soft, Fit(m_font, 22, m_panel.rows[0].label, width), !light);
+}
+
+ImTextureID Menu::Impl::Picture(const std::string& path, float* aspect)
+{
+  if (path.empty())
+    return ImTextureID{};
+  PictureEntry& pic = m_pictures[path];
+  pic.used = ++m_cover_clock;
+  if (pic.texture != ImTextureID{})
+  {
+    if (aspect)
+      *aspect = pic.aspect;
+    return pic.texture;
+  }
+  if (!pic.requested && !pic.missing && TabsSettled())
+  {
+    pic.requested = true;
+    {
+      std::lock_guard lock(m_cover_mutex);
+      m_cover_jobs.push_back({-1, path, m_cover_generation, 1});
+    }
+    m_cover_wake.notify_one();
+  }
+  return ImTextureID{};
+}
+
+void Menu::Impl::DrawShowcaseBackground()
+{
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  if (DrawMenuBackground(dl, true))
+    return;  // ((01.99) the console's own background, chosen by the player)
+  // The waves in the tab's console's colour (Home, All and the others: blue and purple), the colour moving to the new
+  // one as the tabs move.
+  const int system = SystemOfList(ColumnOf(m_category));
+  const MenuShowcase::Waves want =
+      MenuShowcase::WavesFor(system >= 0 ? GetSystem(static_cast<SystemId>(system)).color : 0, system >= 0);
+  static float shown[5][3] = {};
+  static bool first = true;
+  const uint32_t* target[5] = {&want.top, &want.colors[0], &want.colors[1], &want.colors[2], &want.colors[3]};
+  MenuShowcase::Waves look = want;
+  uint32_t* out[5] = {&look.top, &look.colors[0], &look.colors[1], &look.colors[2], &look.colors[3]};
+  const float dt = ImGui::GetIO().DeltaTime;
+  for (int i = 0; i < 5; i++)
+  {
+    for (int k = 0; k < 3; k++)
+    {
+      const float t = static_cast<float>((*target[i] >> (16 - 8 * k)) & 0xFF);
+      if (first)
+        shown[i][k] = t;
+      else
+        Approach(shown[i][k], t, 4.0f, dt);
+    }
+    *out[i] = (static_cast<uint32_t>(shown[i][0]) << 16) | (static_cast<uint32_t>(shown[i][1]) << 8) |
+              static_cast<uint32_t>(shown[i][2]);
+  }
+  first = false;
+  look.moving = !s_reduce_motion;
+  look.ribbons = ThemeWaves();  // ((02.04) Background Effect decides)
+  MenuShowcase::DrawWaves(dl, ShowcaseUi(), W, H, m_time, look);
+}
+
+std::vector<int> Menu::Impl::ShowcaseActions(int game)
+{
+  std::vector<int> actions = {SHOW_PLAY, SHOW_CONTINUE, SHOW_FAVORITE, SHOW_SETTINGS, SHOW_MORE};
+  // (The consoles whose cores have no states - Triangle's options leave Load State out for them too.)
+  bool no_states = false;
+  const SystemId system = m_games[static_cast<size_t>(game)].rom.system;
+#ifdef EMUSUNI_OPENBOR
+  no_states = no_states || system == SystemId::OPENBOR;
+#endif
+#ifdef EMUSUNI_VITA
+  no_states = no_states || system == SystemId::VITA;
+#endif
+#ifdef EMUSUNI_MUGEN
+  no_states = no_states || system == SystemId::MUGEN;
+#endif
+  (void)system;
+  if (no_states)
+    actions.erase(std::find(actions.begin(), actions.end(), SHOW_CONTINUE));
+  if (Collection())
+    actions.push_back(SHOW_SEARCH);
+  return actions;
+}
+
+// ((02.09, the owner) Home's game `index` (Continue Playing's): Cross continues it - its console keeps states and it
+// has one -, else Cross plays it from the start; the buttons' line says which.
+bool Menu::Impl::HomeContinues(int index)
+{
+  if (index < 0 || index >= static_cast<int>(m_home_recents.size()))
+    return false;
+  const int game = m_home_recents[static_cast<size_t>(index)];
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return false;
+  const std::vector<int> actions = ShowcaseActions(game);
+  return std::find(actions.begin(), actions.end(), SHOW_CONTINUE) != actions.end() && FactsOf(game).newest_slot >= 0;
+}
+
+void Menu::Impl::ShowcaseAction(int game, int action)
+{
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return;
+  const Game& g = m_games[static_cast<size_t>(game)];
+  switch (action)
+  {
+  case SHOW_PLAY:
+  {
+    Item launch;
+    launch.game = game;
+    ActivateItem(launch);
+    break;
+  }
+  case SHOW_CONTINUE:
+  {
+    const GameFacts& f = FactsOf(game);
+    if (f.newest_slot < 0)
+    {
+      Play("error");  // (no save state: Play starts it)
+      return;
+    }
+    LogF("menu: Continue %s: its state %d", g.rom.key.c_str(), f.newest_slot);
+    Emulator::LoadStateAtStart(g.rom.key, f.newest_slot);
+    Item launch;
+    launch.game = game;
+    ActivateItem(launch);
+    break;
+  }
+  case SHOW_FAVORITE:
+    ToggleFavorite(game);
+    break;
+  case SHOW_SETTINGS:
+    OpenSettingsList({}, g.rom.key, static_cast<int>(g.rom.system));
+    Play("menu");
+    break;
+  case SHOW_MORE:
+    OpenGameOptions();
+    Play("menu");
+    break;
+  case SHOW_SEARCH:
+    m_board.Open(TextKeyboard::Mode::Search, m_search, SEARCH_MAX);
+    m_keyboard = true;
+    Play("menu");
+    break;
+  default:
+    break;
+  }
+}
+
+void Menu::Impl::DrawShowcaseGames(ImDrawList* dl, float alpha, int c)
+{
+  const auto& items = m_items[c];
+  const int count = static_cast<int>(items.size());
+  const bool any = count > 0 && (items[0].game >= 0 || !items[0].folder.empty());
+  if (!any)
+  {
+    DrawLibraryGames(dl, alpha, c);  // (its words: no games yet, reading them, a filter or a search left none)
+    return;
+  }
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  const int list_system = SystemOfList(c);
+  const float k = m_keyboard_slide;  // (the search keyboard up: the row smaller above it, the panel away)
+  const int selected = std::clamp(m_selected[c], 0, count - 1);
+  const Item& chosen = items[static_cast<size_t>(selected)];
+  uint32_t accent = CurrentTheme().wave;
+  // The header: the console's name in the wide letters, its tag and its facts; the list's line.
+  MenuShowcase::Header header;
+  if (list_system >= 0)
+  {
+    const System& system = GetSystem(static_cast<SystemId>(list_system));
+    header.title = system.name;
+    header.tag = system.tab;
+    header.tag_color = MenuShowcase::Accent(system.color);
+    header.line = MenuShowcase::FactsLine(system.id);
+    accent = MenuShowcase::Accent(system.color);
+  }
+  else
+  {
+    header.title = c == static_cast<int>(Category::Favorites) ? "Your favorites" : "All Games";
+    accent = MenuShowcase::Mix(0x4B63E8, accent, 0.3f);
+  }
+  header.small = PS4Lang::T(GamesLine(c));
+  header.alpha = alpha * (1.0f - k);
+  // ((02.09) Favorites' own icon, when it has one: before its title.)
+  float header_x = 90.0f;
+  // ((02.14) All Games' own icon too.)
+  if (float shape = 1.0f; (c == static_cast<int>(Category::Favorites) && FavoritesIcon(&shape) != ImTextureID{}) ||
+                          (c == static_cast<int>(Category::Games) && AllIcon(&shape) != ImTextureID{}))
+  {
+    if (c == static_cast<int>(Category::Games))
+      DrawAllIcon(dl, ImVec2(header_x + 40.0f, 193.0f), 80.0f, Rgba(0xFFFFFF, header.alpha));
+    else
+      DrawFavoritesIcon(dl, ImVec2(header_x + 40.0f, 193.0f), 80.0f, 40.0f, Rgba(0xFFFFFF, header.alpha));
+    header_x += 102.0f;
+  }
+  MenuShowcase::DrawHeader(dl, ui, header, ImVec2(header_x, 150.0f), 1180.0f - (header_x - 90.0f));
+  {
+    char counter[32];
+    snprintf(counter, sizeof(counter), "%d / %d", selected + 1, count);
+    const float cw = TextWidth(m_bold, 28, counter);
+    Text(dl, m_bold, 28, ImVec2(1210.0f - cw, 262.0f), Rgba(0xFFFFFF, alpha * 0.7f * (1.0f - m_panel.slide) * (1.0f - k)),
+         counter, false);
+  }
+  // The row of boxes.
+  MenuShowcase::Row row;
+  row.accent = accent;
+  row.alpha = alpha;
+  row.base_h = 330.0f * s_menu_scale * (1.0f - 0.40f * k);
+  row.floor_y = 800.0f - 250.0f * k;
+  row.reflections = m_look_reflection;  // ((02.01) Appearance -> Covers)
+  row.rounded = m_look_rounded;
+  row.focus = m_look_focus < 0 ? 0 : m_look_focus;
+  const float pos = m_item_pos[c];
+  const int first = std::max(0, static_cast<int>(std::floor(pos)) - 8), last = std::min(count - 1, static_cast<int>(std::ceil(pos)) + 8);
+  for (int i = first; i <= last; i++)
+  {
+    const Item& item = items[static_cast<size_t>(i)];
+    MenuShowcase::Slot slot;
+    slot.index = i;
+    slot.d = static_cast<float>(i) - pos;
+    if (item.game >= 0)
+    {
+      const Game& game = m_games[static_cast<size_t>(item.game)];
+      const System& system = GetSystem(game.rom.system);
+      const bool japan = game.rom.region.find("Japan") == 0;
+      float aspect = 0.72f;
+      slot.cover = ShownCover(item.game, &aspect, &slot.flat);  // ((02.10) Game Pictures: flat, its own shape)
+      slot.aspect = slot.cover != ImTextureID{} ? aspect : 0.72f;
+      slot.color = japan ? system.color_japan : system.color;
+      slot.depth = m_look_flat || slot.flat ? 0.0f : MenuShowcase::DepthOf(system.id);  // (Cover Shape: Flat)
+      slot.spine = japan ? system.name_japan : system.name;
+      slot.label = game.rom.title;
+      slot.favorite = m_favorites.count(game.rom.key) > 0;
+    }
+    else
+    {
+      slot.color = 0xC8962E;  // ((01.47) a folder's row: a box of the folders' colour, its name on it)
+      slot.depth = 0.12f;
+      slot.aspect = 1.0f;
+      slot.label = item.label;
+    }
+    row.slots.push_back(slot);
+  }
+  const float top = MenuShowcase::DrawRow(dl, ui, row);
+  if (!m_show_actions && chosen.game >= 0 && top > 0.0f && k < 0.5f)
+  {
+    const float pulse = 0.65f + 0.35f * std::sin(m_time * 3.0f);
+    const float gw = PS4Glyphs::Width("Triangle", 40);
+    PS4Glyphs::Draw(dl, m_bold, "Triangle", row.centre_x - gw * 0.5f, top - 44.0f, 40, alpha * pulse * (1.0f - k));
+  }
+  // The game's panel on the right (away under a side panel and the keyboard).
+  const float panel_alpha = alpha * (1.0f - m_panel.slide) * (1.0f - k);
+  if (panel_alpha <= 0.004f)
+    return;
+  MenuShowcase::Panel p;
+  p.alpha = panel_alpha;
+  // ((02.05, Gabriel via the owner: "el recuadro de la derecha no cambia el color") The tabs' and the selector's colour
+  // (the theme's, or Accent Colour's - the console's with The Console's -): the panel's night, lines and actions in it.
+  p.accent = CurrentTheme().wave;
+  const std::string dot = " \xC2\xB7 ";
+  if (chosen.game < 0)
+  {
+    // ((01.47) a folder's row: its name, its games, Open)
+    p.title = chosen.label;
+    p.facts = {{PS4Lang::T("Folder"), PS4Lang::T(chosen.detail)}};
+    p.actions = {{MenuShowcase::Icon::Play, PS4Lang::T("Open"), ""}};
+    p.console_color = 0xC8962E;
+    MenuShowcase::DrawPanel(dl, ui, p);
+    return;
+  }
+  const Game& game = m_games[static_cast<size_t>(chosen.game)];
+  const System& system = GetSystem(game.rom.system);
+  const bool japan = game.rom.region.find("Japan") == 0;
+  const GameFacts& f = FactsOf(chosen.game);
+  float aspect = 1.5f;
+  ImTextureID slide{}, slide_next{};
+  float slide_aspect = 4.0f / 3.0f, slide_next_aspect = 4.0f / 3.0f, slide_fade = 0.0f;
+  if (SlideTextures(&slide, &slide_aspect, &slide_next, &slide_next_aspect, &slide_fade))
+  {
+    // ((02.10) «Diapositivas»: the panel's picture is the game's slideshow)
+    p.picture = slide;
+    p.picture_aspect = slide_aspect;
+    p.picture_next = slide_next;
+    p.picture_next_aspect = slide_next_aspect;
+    p.picture_fade = slide_fade;
+  }
+  else if (const ImTextureID picture = Picture(f.picture, &aspect); picture != ImTextureID{})
+  {
+    p.picture = picture;
+    p.picture_aspect = aspect;
+    if (f.state_picture)
+      p.picture_label = MenuShowcase::Upper(
+          PS4Lang::T(f.newest_slot == 0 ? std::string("Where you left off") : "State " + std::to_string(f.newest_slot)));
+  }
+  else if (const ImTextureID cover = Cover(chosen.game, &aspect); cover != ImTextureID{})
+  {
+    p.picture = cover;
+    p.picture_aspect = aspect;
+    p.picture_cover = true;
+  }
+  p.title = game.rom.title;
+  p.description = DescriptionLines(500.0f - 24.0f, 4, MenuShowcase::S_SMALL);  // ((02.10) in place of the facts)
+  p.console_color = japan ? system.color_japan : system.color;
+  p.system = static_cast<int>(system.id);
+  p.chips.push_back({japan ? system.badge_japan : system.tab, MenuShowcase::Accent(p.console_color), false});
+  if (!game.rom.region.empty())
+    p.chips.push_back({PS4Lang::T(game.rom.region), 0, false});
+  if (!game.rom.tags.empty())  // ((02.04) its name's other tags, as the list's line: "(Rev 1)", "[!]")
+    p.chips.push_back({MenuShowcase::Fit(m_bold, MenuShowcase::S_SMALL, game.rom.tags, 200.0f), 0, false});
+  if (m_prefs.ratings && game.rating.half_stars >= 0)
+  {
+    const char* comma = std::string(PS4Lang::Current().code) == "en" || std::string(PS4Lang::Current().code) == "ja" ||
+                                std::string(PS4Lang::Current().code) == "ko" || std::string(PS4Lang::Current().code) == "zh" ?
+                            "." :
+                            ",";
+    p.chips.push_back({std::to_string(game.rating.half_stars / 2) + (game.rating.half_stars % 2 ? comma + std::string("5") : ""),
+                       0, true});
+  }
+  for (int genre = 0; genre < Ratings::GENRE_COUNT; genre++)
+  {
+    if (game.rating.genres & (1u << genre))
+    {
+      p.chips.push_back({PS4Lang::T(Ratings::GenreName(genre)), 0, false});
+      break;
+    }
+  }
+  const size_t slash = game.rom.path.rfind('/');
+  const std::string file = slash == std::string::npos ? game.rom.path : game.rom.path.substr(slash + 1);
+  std::string size;
+  if (game.rom.size >= (uint64_t{1} << 30))
+  {
+    char text[32];
+    snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(game.rom.size) / (1u << 30));
+    size = text;
+  }
+  else if (game.rom.size >= (uint64_t{1} << 20))
+    size = std::to_string((game.rom.size + (1u << 19)) >> 20) + " MB";
+  else if (game.rom.size > 0)
+    size = std::to_string((game.rom.size + 512) >> 10) + " KB";
+  const bool usb = game.rom.path.rfind("/usb", 0) == 0 || game.rom.path.rfind("/mnt/usb", 0) == 0;
+  const std::string folder = slash == std::string::npos ? std::string() : game.rom.path.substr(0, slash);
+  const size_t folder_slash = folder.rfind('/');
+  const std::string folder_name = folder_slash == std::string::npos ? folder : folder.substr(folder_slash + 1);
+  p.facts.push_back({PS4Lang::T("System"), japan ? system.name_japan : system.name});
+  p.facts.push_back({PS4Lang::T("File"), file});
+  if (!size.empty())
+    p.facts.push_back({PS4Lang::T("Size"), size});
+  p.facts.push_back({PS4Lang::T("Source"), std::string(usb ? "USB" : "PS4") + dot + folder_name});
+  std::string played = PS4Lang::T(PlayedText(game.played));
+  if (f.states > 0)
+    played += dot + PS4Lang::T(f.states == 1 ? std::string("1 save state") : std::to_string(f.states) + " save states");
+  p.facts.push_back({PS4Lang::T("Played"), played});
+  const std::vector<int> actions = ShowcaseActions(chosen.game);
+  for (const int action : actions)
+  {
+    switch (action)
+    {
+    case SHOW_PLAY:
+      p.actions.push_back({MenuShowcase::Icon::Play, PS4Lang::T("Play"), ""});
+      break;
+    case SHOW_CONTINUE:
+      p.actions.push_back(
+          {MenuShowcase::Icon::Continue, PS4Lang::T("Continue"),
+           f.newest_slot < 0  ? PS4Lang::T("No save states") :
+           f.newest_slot == 0 ? PS4Lang::T("Where you left off") :
+                                PS4Lang::T("State " + std::to_string(f.newest_slot))});
+      break;
+    case SHOW_FAVORITE:
+      p.actions.push_back({MenuShowcase::Icon::Favorite,
+                           PS4Lang::T(m_favorites.count(game.rom.key) ? "Remove from Favorites" : "Add to Favorites"), ""});
+      break;
+    case SHOW_SETTINGS:
+      p.actions.push_back({MenuShowcase::Icon::Settings, PS4Lang::T("Game Settings"), ""});
+      break;
+    case SHOW_MORE:
+      p.actions.push_back({MenuShowcase::Icon::More, PS4Lang::T("More Options"), ""});
+      break;
+    default:
+      break;
+    }
+  }
+  p.focused = m_show_actions && m_show_game == chosen.game;
+  p.action = p.focused ? std::clamp(m_show_action, 0, static_cast<int>(actions.size()) - 1) : 0;
+  MenuShowcase::DrawPanel(dl, ui, p);
+  // ((02.04) The list's marks - the standard version's, RA, HACKS - on a dark plate in the picture's top right corner
+  // (MenuShowcase.h DrawPanel's: its padding 24, the picture at its top).)
+  if (const float mw = DrawGameMarks(nullptr, game, ImVec2(0, 0), 1.0f); mw > 0.0f)
+  {
+    const float right = p.at.x + p.size.x - 24.0f - 10.0f, top = p.at.y + 24.0f + 10.0f;
+    const ImVec2 b0(right - mw - 20.0f, top), b1(right, top + 38.0f);
+    dl->AddRectFilled(b0, b1, Rgba(0x000000, 0.55f * p.alpha), 10.0f);
+    DrawGameMarks(dl, game, ImVec2(b0.x + 10.0f, top + 19.0f), p.alpha);
+  }
+}
+
+void Menu::Impl::BuildHome()
+{
+  // Home's cards: the consoles shown, in their order; Continue Playing: the games played last (8 at most).
+  m_home_consoles = ShownOrder();
+  m_home_recents.clear();
+  for (size_t i = 0; i < m_games.size(); i++)
+  {
+    if (m_games[i].played <= 0)
+      continue;
+    auto at = m_home_recents.begin();
+    while (at != m_home_recents.end() && m_games[static_cast<size_t>(*at)].played >= m_games[i].played)
+      ++at;
+    if (at - m_home_recents.begin() < 8)
+    {
+      m_home_recents.insert(at, static_cast<int>(i));
+      if (m_home_recents.size() > 8)
+        m_home_recents.pop_back();
+    }
+  }
+  m_home_card = std::clamp(m_home_card, 0, std::max(0, static_cast<int>(m_home_consoles.size()) - 1));
+  m_home_recent = std::clamp(m_home_recent, 0, std::max(0, static_cast<int>(m_home_recents.size()) - 1));
+  if (m_home_recents.empty())
+    m_home_row = 0;
+}
+
+void Menu::Impl::DrawShowcaseHome(ImDrawList* dl, float alpha)
+{
+  BuildHome();
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  const float dt = ImGui::GetIO().DeltaTime;
+  Approach(m_home_card_pos, static_cast<float>(m_home_card), 12.0f, dt);
+  Approach(m_home_recent_pos, static_cast<float>(m_home_recent), 12.0f, dt);
+  // How many games each console has (all of them, as read).
+  std::array<int, SYSTEM_COUNT> games{};
+  for (const Game& game : m_games)
+  {
+    const int s = static_cast<int>(game.rom.system);
+    if (s >= 0 && s < SYSTEM_COUNT)
+      games[static_cast<size_t>(s)]++;
+  }
+  MenuShowcase::Header header;
+  header.title = "Home";
+  const std::string dot = " \xC2\xB7 ";
+  header.line = PS4Lang::T(std::to_string(m_home_consoles.size()) + " consoles") + dot +
+                PS4Lang::T(std::to_string(m_games.size()) + (m_games.size() == 1 ? " game" : " games"));
+  header.alpha = alpha;
+  MenuShowcase::DrawHeader(dl, ui, header, ImVec2(90.0f, 150.0f), 1700.0f);
+  MenuShowcase::Home home;
+  home.alpha = alpha;
+  home.accent = CurrentTheme().wave;  // ((02.05, Gabriel via the owner) the cards in the tabs' and selector's colour)
+  for (const SystemId id : m_home_consoles)
+  {
+    const System& system = GetSystem(id);
+    MenuShowcase::Card card;
+    card.system = static_cast<int>(id);
+    card.name = system.name;
+    card.facts = PS4Lang::T(MenuShowcase::FactsLine(id));
+    const int n = games[static_cast<size_t>(id)];
+    card.pill = n > 0 ? PS4Lang::T(std::to_string(n) + (n == 1 ? " game" : " games")) : PS4Lang::T("No games");
+    card.pill_kind = n > 0 ? 0 : 2;
+    card.color = MenuShowcase::Accent(system.color);
+    home.cards.push_back(card);
+  }
+  for (const int index : m_home_recents)
+  {
+    const Game& game = m_games[static_cast<size_t>(index)];
+    const System& system = GetSystem(game.rom.system);
+    MenuShowcase::Recent recent;
+    const GameFacts& f = FactsOf(index);
+    recent.picture = Picture(f.picture, &recent.aspect);
+    if (recent.picture == ImTextureID{})
+      recent.picture = Cover(index, &recent.aspect);
+    recent.title = game.rom.title;
+    recent.tag = system.tab;
+    recent.when = PS4Lang::T(PlayedText(game.played));
+    recent.color = MenuShowcase::Accent(system.color);
+    home.recents.push_back(recent);
+  }
+  home.card = m_home_card;
+  home.recent = m_home_recent;
+  home.card_pos = m_home_card_pos;
+  home.recent_pos = m_home_recent_pos;
+  home.row = m_home_row;
+  home.consoles_label = PS4Lang::T("Consoles");
+  home.recents_label = PS4Lang::T("Continue Playing");
+  home.empty_line = PS4Lang::T("The games you play show here");
+  MenuShowcase::DrawHome(dl, ui, home, W);
+}
+
+bool Menu::Impl::ShowcaseInput(uint32_t pressed)
+{
+  if (!NewStyle())
+    return false;
+  if (m_category == static_cast<int>(Category::Home))
+  {
+    // Home: L1 / R1 the tabs, as ever; the rest is Home's.
+    if (pressed & (BTN_L1 | BTN_R1))
+      return false;
+    BuildHome();
+    const int cards = static_cast<int>(m_home_consoles.size()), recents = static_cast<int>(m_home_recents.size());
+    const auto enter = [&] {
+      if (m_home_card >= 0 && m_home_card < cards)
+      {
+        m_category = ListOfSystem(m_home_consoles[static_cast<size_t>(m_home_card)]);
+        m_tab_changed = m_time;
+        m_places_waiting = true;
+        Play("category");
+      }
+    };
+    const auto play = [&](int index, bool from_start) {
+      if (index < 0 || index >= recents)
+        return;
+      const int game = m_home_recents[static_cast<size_t>(index)];
+      ShowcaseAction(game, !from_start && HomeContinues(index) ? SHOW_CONTINUE : SHOW_PLAY);
+    };
+    const auto step_card = [&](uint32_t arrow) {
+      const int to = cards > 0 ? MenuNav::Step(m_home_card, arrow == BTN_LEFT ? -1 : 1, cards, Fresh(arrow)) : m_home_card;
+      if (to != m_home_card && to >= 0 && to < cards)
+      {
+        m_home_card = to;
+        Play("move");
+      }
+    };
+    if (CollectionHome())  // ((02.12) the Wheel's Home too)
+    {
+      // Collection's: Continue Playing on top - the big one (0), the others on its right (1 to 4) -, the cartridges
+      // under it. Cross continues (Square: from the start) or opens the console.
+      const int shown = std::min(recents, 5);
+      if (m_home_row == 1 && shown > 0)
+      {
+        int& r = m_home_recent;
+        if (pressed & BTN_LEFT)
+        {
+          if (r > 0)
+          {
+            r = 0;
+            Play("move");
+          }
+        }
+        else if (pressed & BTN_RIGHT)
+        {
+          if (r == 0 && shown > 1)
+          {
+            r = 1;
+            Play("move");
+          }
+        }
+        else if (pressed & BTN_UP)
+        {
+          if (r > 1)
+          {
+            r--;
+            Play("move");
+          }
+        }
+        else if (pressed & BTN_DOWN)
+        {
+          if (r >= 1 && r + 1 < shown)
+            r++;
+          else if (cards > 0)
+            m_home_row = 0;
+          Play("move");
+        }
+        else if (pressed & BTN_CROSS)
+          play(r, false);
+        else if (pressed & BTN_SQUARE)
+          play(r, true);
+      }
+      else
+      {
+        if (pressed & BTN_UP)
+        {
+          if (recents > 0)
+          {
+            m_home_row = 1;
+            m_home_recent = 0;
+            Play("move");
+          }
+        }
+        else if (pressed & (BTN_LEFT | BTN_RIGHT))
+          step_card((pressed & BTN_LEFT) ? BTN_LEFT : BTN_RIGHT);
+        else if (pressed & BTN_CROSS)
+          enter();
+      }
+      return true;
+    }
+    // Showcase's: Up / Down the rows (the consoles, Continue Playing), Left / Right in a row.
+    if (pressed & (BTN_UP | BTN_DOWN))
+    {
+      const int row = (pressed & BTN_UP) ? 0 : 1;
+      if (row != m_home_row && (row == 0 ? cards : recents) > 0)
+      {
+        m_home_row = row;
+        Play("move");
+      }
+    }
+    else if (pressed & (BTN_LEFT | BTN_RIGHT))
+    {
+      const uint32_t arrow = (pressed & BTN_LEFT) ? BTN_LEFT : BTN_RIGHT;
+      if (m_home_row == 0)
+        step_card(arrow);
+      else
+      {
+        const int to = recents > 0 ? MenuNav::Step(m_home_recent, arrow == BTN_LEFT ? -1 : 1, recents, Fresh(arrow)) :
+                                     m_home_recent;
+        if (to != m_home_recent && to >= 0 && to < recents)
+        {
+          m_home_recent = to;
+          Play("move");
+        }
+      }
+    }
+    else if (pressed & BTN_CROSS)
+    {
+      if (m_home_row == 0)
+        enter();
+      else
+        play(m_home_recent, false);
+    }
+    else if ((pressed & BTN_SQUARE) && m_home_row == 1)
+    {
+      play(m_home_recent, true);  // ((02.09) from the start, as Collection's Home)
+    }
+    return true;
+  }
+  // Collection: L2 / R2 the previous and next first letter (Favorite and Search are in Triangle's actions there).
+  if (Collection() && IsGameList(m_category) && (pressed & (BTN_L2 | BTN_R2)) && !m_show_actions)
+  {
+    if (!JumpLetter((pressed & BTN_L2) ? -1 : 1))
+      Play("error");
+    return true;
+  }
+  if (!m_show_actions)
+    return false;
+  // A game's actions being chosen (Triangle): Up / Down (Collection's row of buttons: Left / Right too), Cross; Circle
+  // or Triangle back; anything else closes them and does its own.
+  const auto& items = m_items[m_category];
+  const int selected = m_selected[m_category];
+  if (!IsGameList(m_category) || items.empty() || selected < 0 || selected >= static_cast<int>(items.size()) ||
+      items[static_cast<size_t>(selected)].game != m_show_game)
+  {
+    m_show_actions = false;
+    return false;
+  }
+  const std::vector<int> actions = ShowcaseActions(m_show_game);
+  const int n = static_cast<int>(actions.size());
+  const bool in_row = Collection() || Wheel();  // ((02.12) the Wheel's buttons: Collection's, in a row)
+  const uint32_t back = in_row ? BTN_LEFT | BTN_UP : BTN_UP, forth = in_row ? BTN_RIGHT | BTN_DOWN : BTN_DOWN;
+  if (pressed & (back | forth))
+  {
+    const uint32_t arrow = (pressed & back) ? (pressed & back) : (pressed & forth);
+    const int to = MenuNav::Step(m_show_action, (pressed & back) ? -1 : 1, n, Fresh(arrow));
+    if (to != m_show_action && to >= 0 && to < n)
+    {
+      m_show_action = to;
+      Play("move");
+    }
+    return true;
+  }
+  if (pressed & BTN_CROSS)
+  {
+    const int action = actions[static_cast<size_t>(std::clamp(m_show_action, 0, n - 1))];
+    if (action != SHOW_FAVORITE)
+      m_show_actions = false;
+    ShowcaseAction(m_show_game, action);
+    return true;
+  }
+  if (pressed & (BTN_CIRCLE | BTN_TRIANGLE))
+  {
+    m_show_actions = false;
+    Play("back");
+    return true;
+  }
+  m_show_actions = false;
+  return false;
+}
+
+// ---- ((02.01, the owner: «y uno propio») The Collection style (es «Colección»): a shelf of spines, the game chosen
+// taken out of it; Home with Continue Playing big and the consoles as cartridges; the logo's four colours as its mark.
+
+namespace
+{
+// A title's first letter, for the shelf's dividers and L2 / R2: a Latin letter in capitals, a digit "#", else its first
+// character as it is.
+std::string FirstLetter(const std::string& title)
+{
+  for (size_t i = 0; i < title.size(); i++)
+  {
+    const unsigned char c = static_cast<unsigned char>(title[i]);
+    if (c == ' ' || c == '\'' || c == '"' || c == '(' || c == '[' || c == '.' || c == '-')
+      continue;
+    if (std::isdigit(c))
+      return "#";
+    if (c < 0x80)
+      return std::string(1, static_cast<char>(std::toupper(c)));
+    const size_t n = (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    return title.substr(i, n);
+  }
+  return "#";
+}
+}  // namespace
+
+void Menu::Impl::LoadSpineColors()
+{
+  std::ifstream file(UserDir() + "/covers/.spine-colors.txt");
+  std::string line;
+  while (std::getline(file, line))
+  {
+    const size_t tab = line.rfind('\t');
+    if (tab != std::string::npos && tab > 0 && line.size() - tab - 1 == 6)
+      m_spine_colors[line.substr(0, tab)] = static_cast<uint32_t>(std::strtoul(line.c_str() + tab + 1, nullptr, 16));
+  }
+}
+
+void Menu::Impl::KeepSpineColor(const std::string& key, const ImageRGBA& image)
+{
+  // The cover's colour: its pixels' average (a grid of them), a little deeper - a spine of a white cover stays light.
+  if (key.empty() || image.empty() || m_spine_colors.count(key))
+    return;
+  double r = 0, g = 0, b = 0;
+  int n = 0;
+  const uint32_t step_x = std::max(1u, image.width / 16), step_y = std::max(1u, image.height / 16);
+  for (uint32_t y = step_y / 2; y < image.height; y += step_y)
+  {
+    for (uint32_t x = step_x / 2; x < image.width; x += step_x)
+    {
+      const uint8_t* p = &image.pixels[(static_cast<size_t>(y) * image.width + x) * 4];
+      r += p[0], g += p[1], b += p[2];
+      n++;
+    }
+  }
+  if (n == 0)
+    return;
+  const uint32_t color = MenuShowcase::Scale((static_cast<uint32_t>(r / n) << 16) | (static_cast<uint32_t>(g / n) << 8) |
+                                             static_cast<uint32_t>(b / n), 0.9f);
+  m_spine_colors[key] = color;
+  // (Kept for the next time: one line a game, appended.)
+  MakeDirs(UserDir() + "/covers");
+  if (FILE* f = std::fopen((UserDir() + "/covers/.spine-colors.txt").c_str(), "a"))
+  {
+    std::fprintf(f, "%s\t%06X\n", key.c_str(), color & 0xFFFFFF);
+    std::fclose(f);
+  }
+}
+
+uint32_t Menu::Impl::SpineColor(int game)
+{
+  const Game& g = m_games[static_cast<size_t>(game)];
+  if (const auto it = m_spine_colors.find(g.rom.key); it != m_spine_colors.end())
+    return it->second;
+  // Not known yet: its cover read small on the covers' thread (its colour only, no texture), a few a frame.
+  static unsigned asked_frame = 0;
+  static int asked = 0;
+  if (asked_frame != g_display_frames.load(std::memory_order_relaxed))
+  {
+    asked_frame = g_display_frames.load(std::memory_order_relaxed);
+    asked = 0;
+  }
+  if (asked < 4 && TabsSettled() && !m_spine_asked.count(g.rom.key))
+  {
+    m_spine_asked.insert(g.rom.key);
+    for (const std::string& name : CoverNames(g.rom))
+    {
+      const auto it = m_cover_files.find(name);
+      if (it == m_cover_files.end())
+        continue;
+      asked++;
+      {
+        std::lock_guard lock(m_cover_mutex);
+        m_cover_jobs.push_back({game, it->second, m_cover_generation, 2});
+      }
+      m_cover_wake.notify_one();
+      break;
+    }
+  }
+  const System& system = GetSystem(g.rom.system);
+  return g.rom.region.find("Japan") == 0 ? system.color_japan : system.color;
+}
+
+bool Menu::Impl::JumpLetter(int direction)
+{
+  auto& items = m_items[m_category];
+  const int count = static_cast<int>(items.size());
+  int& selected = m_selected[m_category];
+  if (count == 0 || selected < 0 || selected >= count)
+    return false;
+  const auto letter = [&](int i) {
+    const Item& item = items[static_cast<size_t>(i)];
+    return FirstLetter(item.game >= 0 ? m_games[static_cast<size_t>(item.game)].rom.title : item.label);
+  };
+  const std::string here = letter(selected);
+  int to = selected;
+  if (direction > 0)
+  {
+    while (to < count && letter(to) == here)
+      to++;
+    if (to >= count)
+      return false;
+  }
+  else
+  {
+    // The start of this letter's games, else of the one before.
+    while (to > 0 && letter(to - 1) == here)
+      to--;
+    if (to == selected)
+    {
+      if (to == 0)
+        return false;
+      const std::string before = letter(to - 1);
+      to--;
+      while (to > 0 && letter(to - 1) == before)
+        to--;
+    }
+  }
+  if (std::abs(to - selected) > 12)
+    m_item_pos[m_category] = static_cast<float>(to);  // (far: there at once)
+  selected = to;
+  m_show_actions = false;
+  Play("move");
+  return true;
+}
+
+void Menu::Impl::DrawCollectionBackground()
+{
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  if (DrawMenuBackground(dl, true))
+    return;  // ((01.99) the console's own background, chosen by the player)
+  const int system = SystemOfList(ColumnOf(m_category));
+  const uint32_t want = system >= 0 ? MenuShowcase::Accent(GetSystem(static_cast<SystemId>(system)).color) : 0x7B4DFF;
+  static float shown[3] = {};
+  static bool first = true;
+  for (int k = 0; k < 3; k++)
+  {
+    const float t = static_cast<float>((want >> (16 - 8 * k)) & 0xFF);
+    if (first)
+      shown[k] = t;
+    else
+      Approach(shown[k], t, 4.0f, ImGui::GetIO().DeltaTime);
+  }
+  first = false;
+  MenuShowcase::Aurora aurora;
+  aurora.tint = (static_cast<uint32_t>(shown[0]) << 16) | (static_cast<uint32_t>(shown[1]) << 8) |
+                static_cast<uint32_t>(shown[2]);
+  aurora.system = system;
+  aurora.moving = !s_reduce_motion;
+  MenuShowcase::DrawAurora(dl, ShowcaseUi(), W, H, m_time, aurora);
+}
+
+void Menu::Impl::DrawCollectionGames(ImDrawList* dl, float alpha, int c)
+{
+  const auto& items = m_items[c];
+  const int count = static_cast<int>(items.size());
+  const bool any = count > 0 && (items[0].game >= 0 || !items[0].folder.empty());
+  if (!any)
+  {
+    DrawLibraryGames(dl, alpha, c);  // (its words: no games yet, reading them, a filter or a search left none)
+    return;
+  }
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  const int list_system = SystemOfList(c);
+  const float k = m_keyboard_slide;
+  const int selected = std::clamp(m_selected[c], 0, count - 1);
+  const Item& chosen = items[static_cast<size_t>(selected)];
+  const float under = alpha * (1.0f - m_panel.slide);  // (the left side under a side panel)
+  // The header, on the right: the console's name, its facts, the list's line, the logo's stripe.
+  MenuShowcase::Header header;
+  uint32_t accent = 0x9678FF;
+  if (list_system >= 0)
+  {
+    const System& system = GetSystem(static_cast<SystemId>(list_system));
+    header.title = system.name;
+    header.line = MenuShowcase::FactsLine(system.id);
+    accent = MenuShowcase::Accent(system.color);
+  }
+  else
+    header.title = c == static_cast<int>(Category::Favorites) ? "Your favorites" : "All Games";
+  header.small = PS4Lang::T(GamesLine(c));
+  header.alpha = alpha * (1.0f - k);
+  // ((02.09) Favorites' own icon, when it has one: before its title.)
+  float header_x = 830.0f;
+  // ((02.14) All Games' own icon too.)
+  if (float shape = 1.0f; (c == static_cast<int>(Category::Favorites) && FavoritesIcon(&shape) != ImTextureID{}) ||
+                          (c == static_cast<int>(Category::Games) && AllIcon(&shape) != ImTextureID{}))
+  {
+    if (c == static_cast<int>(Category::Games))
+      DrawAllIcon(dl, ImVec2(header_x + 40.0f, 203.0f), 80.0f, Rgba(0xFFFFFF, header.alpha));
+    else
+      DrawFavoritesIcon(dl, ImVec2(header_x + 40.0f, 203.0f), 80.0f, 40.0f, Rgba(0xFFFFFF, header.alpha));
+    header_x += 102.0f;
+  }
+  MenuShowcase::DrawHeader(dl, ui, header, ImVec2(header_x, 160.0f), 1040.0f - (header_x - 830.0f));
+  MenuShowcase::Stripe(dl, ImVec2(830.0f, 300.0f), 220.0f, 6.0f, alpha * (1.0f - k));
+  // The shelf: the spines around the chosen one, which keeps its place (the fourth or so from the left); a letter
+  // between two spines whose first letters differ.
+  MenuShowcase::Shelf shelf;
+  shelf.alpha = alpha;
+  shelf.accent = accent;
+  shelf.at = ImVec2(830.0f, 760.0f - 330.0f * k);
+  const float scale = s_menu_scale * (1.0f - 0.4f * k);
+  const float pos = m_item_pos[c];
+  const int base = static_cast<int>(std::floor(pos));
+  const float frac = pos - static_cast<float>(base);
+  const int first = std::max(0, base - 8), last = std::min(count - 1, base + 30);
+  const auto title_of = [&](int i) {
+    const Item& item = items[static_cast<size_t>(i)];
+    return item.game >= 0 ? m_games[static_cast<size_t>(item.game)].rom.title : item.label;
+  };
+  std::vector<float> at(static_cast<size_t>(last - first + 2), 0.0f);
+  float x = 0.0f;
+  for (int i = first; i <= last; i++)
+  {
+    MenuShowcase::Spine sp;
+    const std::string letter = FirstLetter(title_of(i));
+    if (i == 0 || FirstLetter(title_of(i - 1)) != letter)
+    {
+      sp.letter = letter;
+      x += 34.0f;
+    }
+    at[static_cast<size_t>(i - first)] = x;
+    sp.x = x;
+    sp.w = (46.0f + static_cast<float>((i * 7) % 5) * 2.0f) * scale;
+    sp.h = (380.0f + static_cast<float>((i * 13) % 7) * 3.0f - 9.0f) * scale;
+    sp.chosen = i == selected;
+    const Item& item = items[static_cast<size_t>(i)];
+    if (item.game >= 0)
+    {
+      const Game& game = m_games[static_cast<size_t>(item.game)];
+      const System& system = GetSystem(game.rom.system);
+      sp.title = game.rom.title;
+      sp.tag = system.tab;
+      sp.region = MenuShowcase::Upper(game.rom.region.substr(0, std::min<size_t>(3, game.rom.region.size())));
+      sp.color = SpineColor(item.game);
+      sp.band = game.rom.region.find("Japan") == 0 ? system.color_japan : system.color;
+    }
+    else
+    {
+      sp.title = item.label;  // ((01.47) a folder's row)
+      sp.color = 0xC8962E;
+      sp.band = 0x8A6420;
+    }
+    shelf.spines.push_back(sp);
+    x += sp.w + 4.0f;
+  }
+  at[static_cast<size_t>(last - first + 1)] = x;
+  // (Where the row is: between the chosen place's spine and the next, as the selection moves.)
+  const size_t b0 = static_cast<size_t>(std::clamp(base - first, 0, last - first));
+  const size_t b1 = std::min(b0 + 1, at.size() - 1);
+  const float now = at[b0] + (at[b1] - at[b0]) * frac;
+  for (MenuShowcase::Spine& sp : shelf.spines)
+    sp.x += 220.0f - now;
+  MenuShowcase::DrawShelf(dl, ui, shelf);
+  {
+    const std::string where = FirstLetter(title_of(selected)) + " \xC2\xB7 " + std::to_string(selected + 1) + " / " +
+                              std::to_string(count);
+    dl->AddText(m_bold, 22.0f, ImVec2(830.0f, shelf.at.y + 40.0f), Rgba(0xFFFFFF, 0.55f * alpha * (1.0f - k)),
+                where.c_str());
+  }
+  // The game out of the shelf, at the left: its box turned to show its spine, the diamond over it.
+  if (chosen.game != m_coll_game)
+  {
+    m_coll_game = chosen.game;
+    m_coll_anim = 0.0f;
+  }
+  Approach(m_coll_anim, 1.0f, 9.0f, ImGui::GetIO().DeltaTime);
+  const float box_alpha = under * (1.0f - k) * m_coll_anim;
+  if (box_alpha > 0.004f)
+  {
+    MenuShowcase::Camera cam;
+    cam.origin = ImVec2(180.0f, 380.0f);
+    MenuShowcase::Box b;
+    float aspect = 0.72f;
+    b.h = SlidesReady() ? 280.0f : 334.0f;  // ((02.10) with the slideshow beside it: smaller, more to the left)
+    if (chosen.game >= 0)
+    {
+      const Game& game = m_games[static_cast<size_t>(chosen.game)];
+      const System& system = GetSystem(game.rom.system);
+      const bool japan = game.rom.region.find("Japan") == 0;
+      b.cover = ShownCover(chosen.game, &aspect, &b.flat);  // ((02.10) Game Pictures: flat, its own shape)
+      if (b.cover == ImTextureID{})
+        aspect = 0.72f;
+      b.color = japan ? system.color_japan : system.color;
+      b.spine = japan ? system.name_japan : system.name;
+      b.label = game.rom.title;
+      b.d = MenuShowcase::DepthOf(system.id);
+    }
+    else
+    {
+      b.color = 0xC8962E;
+      b.label = chosen.label;
+      b.d = 0.12f;
+      aspect = 1.0f;
+    }
+    aspect = b.flat ? std::clamp(aspect, 0.2f, 10.0f) : std::clamp(aspect, 0.55f, 1.6f);
+    const float place_h = b.h;  // (a box's height there)
+    b.w = b.h * aspect;
+    if (const float most = SlidesReady() ? 380.0f : 470.0f; b.w > most)
+    {
+      b.w = most;
+      b.h = b.w / aspect;
+    }
+    b.d = m_look_flat || b.flat ? 0.0f : b.d * b.w;  // ((02.01) Cover Shape: Flat)
+    b.rounded = m_look_rounded;
+    b.x = SlidesReady() ? 320.0f : 450.0f;
+    // ((02.11, the owner: «centrados en el lugar de la caja») a flat picture: in the middle of a box's place)
+    b.floor = 660.0f + 30.0f * (1.0f - m_coll_anim) - (b.flat ? (place_h - b.h) * 0.5f : 0.0f);
+    b.z = 40.0f;
+    b.turn = 34.0f;
+    b.alpha = box_alpha;
+    b.reflection = false;
+    MenuShowcase::Glow(dl, ui, ImVec2(150.0f, 630.0f), ImVec2(710.0f, 700.0f), IM_COL32(0, 0, 0, static_cast<int>(160 * box_alpha)));
+    // (Mark of the Chosen One: Collection's own is the four dots; a halo, or none.)
+    if (m_look_focus == 0)
+    {
+      const ImVec2 c = MenuShowcase::At(cam, b, 0.0f, -b.h * 0.5f, b.d * 0.5f);
+      MenuShowcase::Glow(dl, ui, ImVec2(c.x - b.w, c.y - b.h), ImVec2(c.x + b.w, c.y + b.h),
+                         MenuShowcase::Col(accent, 0.55f * box_alpha));
+    }
+    const MenuShowcase::Front front = MenuShowcase::DrawBox(dl, ui, cam, b);
+    if (SlidesReady())
+      DrawSlides(dl, ImVec2(520.0f, 330.0f), ImVec2(810.0f, 548.0f), box_alpha);  // ((02.10) its slideshow beside it)
+    if (m_look_focus == 0 && front.shown && !b.flat)
+      dl->AddPolyline(front.q, 4, MenuShowcase::Col(MenuShowcase::Mix(accent, 0xFFFFFF, 0.55f), box_alpha), ImDrawFlags_Closed,
+                      3.0f);
+    if (m_look_focus < 0 || m_look_focus == 1)
+      MenuShowcase::Diamond(dl, ui, ImVec2(430.0f, 250.0f), 16.0f, box_alpha);
+  }
+  // Under it: its name, its facts, its stars, its buttons (Cross's the first; Triangle chooses another).
+  const float info = under * (1.0f - k);
+  if (info <= 0.004f)
+    return;
+  const std::string dot = " \xC2\xB7 ";
+  if (chosen.game < 0)
+  {
+    Text(dl, m_bold, 46, ImVec2(90.0f, 735.0f), Rgba(0xFFFFFF, info), Fit(m_bold, 46, chosen.label, 700.0f), false);
+    Text(dl, m_font, 26, ImVec2(90.0f, 795.0f), Rgba(0xFFFFFF, 0.65f * info), PS4Lang::T("Folder") + dot + PS4Lang::T(chosen.detail),
+         false);
+    MenuShowcase::DrawPills(dl, ui, ImVec2(90.0f, 880.0f), {{MenuShowcase::Icon::Play, PS4Lang::T("Open")}}, 0, false, info);
+    return;
+  }
+  const Game& game = m_games[static_cast<size_t>(chosen.game)];
+  const System& system = GetSystem(game.rom.system);
+  const bool japan = game.rom.region.find("Japan") == 0;
+  const GameFacts& f = FactsOf(chosen.game);
+  dl->AddText(m_bold, 46, ImVec2(90.0f, 728.0f), Rgba(0xFFFFFF, info), Fit(m_bold, 46, game.rom.title, 700.0f).c_str());
+  std::string meta = japan ? system.name_japan : system.name;
+  if (!game.rom.region.empty())
+    meta += dot + PS4Lang::T(game.rom.region);
+  if (!game.rom.tags.empty())
+    meta += dot + game.rom.tags;  // ((02.04) its name's other tags, as the list's line)
+  for (int genre = 0; genre < Ratings::GENRE_COUNT; genre++)
+  {
+    if (game.rating.genres & (1u << genre))
+    {
+      meta += dot + PS4Lang::T(Ratings::GenreName(genre));
+      break;
+    }
+  }
+  dl->AddText(m_font, 26, ImVec2(90.0f, 786.0f), Rgba(0xFFFFFF, 0.65f * info), Fit(m_font, 26, meta, 700.0f).c_str());
+  float lx = 90.0f;
+  if (m_prefs.ratings && game.rating.half_stars >= 0)
+  {
+    DrawRating(dl, m_star, ImVec2(lx + 60.0f, 840.0f), 11.0f, game.rating.half_stars, Rgba(0xFFFFFF, 0.25f * info), info);
+    lx += 134.0f;
+  }
+  // ((02.04) The list's marks after the stars, as the XMB's row: the standard version's, RA, HACKS.)
+  if (const float mw = DrawGameMarks(dl, game, ImVec2(lx, 840.0f), info); mw > 0.0f)
+    lx += mw + 18.0f;
+  std::string line = PS4Lang::T(PlayedText(game.played));
+  if (f.states > 0)
+    line += dot + PS4Lang::T(f.states == 1 ? std::string("1 save state") : std::to_string(f.states) + " save states");
+  dl->AddText(m_font, 22, ImVec2(lx, 828.0f), Rgba(0xFFFFFF, 0.6f * info), Fit(m_font, 22, line, 790.0f - lx).c_str());
+  // ((02.10) its description, two lines, the buttons under it)
+  const float described = DrawDescription(dl, ImVec2(90.0f, 870.0f), 700.0f, 2, info);
+  std::vector<MenuShowcase::Pill> pills;
+  for (const int action : ShowcaseActions(chosen.game))
+  {
+    switch (action)
+    {
+    case SHOW_PLAY: pills.push_back({MenuShowcase::Icon::Play, PS4Lang::T("Play")}); break;
+    case SHOW_CONTINUE: pills.push_back({MenuShowcase::Icon::Continue, PS4Lang::T("Continue")}); break;
+    case SHOW_FAVORITE:
+      pills.push_back({MenuShowcase::Icon::Favorite,
+                       PS4Lang::T(m_favorites.count(game.rom.key) ? "Remove from Favorites" : "Favorite")});
+      break;
+    case SHOW_SETTINGS: pills.push_back({MenuShowcase::Icon::Settings, PS4Lang::T("Settings")}); break;
+    case SHOW_MORE: pills.push_back({MenuShowcase::Icon::More, ""}); break;
+    case SHOW_SEARCH: pills.push_back({MenuShowcase::Icon::Search, ""}); break;
+    default: break;
+    }
+  }
+  const bool focused = m_show_actions && m_show_game == chosen.game;
+  MenuShowcase::DrawPills(dl, ui, ImVec2(90.0f, 878.0f + (described > 0.0f ? described + 4.0f : 0.0f)), pills,
+                          focused ? std::clamp(m_show_action, 0, static_cast<int>(pills.size()) - 1) : 0, focused, info);
+}
+
+void Menu::Impl::DrawCollectionHome(ImDrawList* dl, float alpha)
+{
+  BuildHome();
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  Approach(m_home_card_pos, static_cast<float>(m_home_card), 12.0f, ImGui::GetIO().DeltaTime);
+  std::array<int, SYSTEM_COUNT> games{};
+  for (const Game& game : m_games)
+  {
+    const int s = static_cast<int>(game.rom.system);
+    if (s >= 0 && s < SYSTEM_COUNT)
+      games[static_cast<size_t>(s)]++;
+  }
+  const std::string dot = " \xC2\xB7 ";
+  MenuShowcase::CollectionHome h;
+  h.alpha = alpha;
+  h.focus = m_home_row == 1 ? 0 : 1;
+  h.rows_label = PS4Lang::T("You Also Played");
+  h.consoles_label = PS4Lang::T("Your Consoles");
+  h.empty_line = PS4Lang::T("The games you play show here");
+  const auto picture_of = [&](int index, float* aspect, bool* cover) {
+    const GameFacts& f = FactsOf(index);
+    ImTextureID tex = Picture(f.picture, aspect);
+    *cover = false;
+    if (tex == ImTextureID{})
+    {
+      tex = Cover(index, aspect);
+      *cover = tex != ImTextureID{};
+    }
+    return tex;
+  };
+  if (!m_home_recents.empty())
+  {
+    const int index = m_home_recents[0];
+    const Game& game = m_games[static_cast<size_t>(index)];
+    const System& system = GetSystem(game.rom.system);
+    const GameFacts& f = FactsOf(index);
+    h.picture = picture_of(index, &h.picture_aspect, &h.picture_cover);
+    h.label = PS4Lang::T("Continue Playing");
+    h.title = game.rom.title;
+    h.tag = system.tab;
+    h.tag_color = MenuShowcase::Accent(system.color);
+    h.meta = PS4Lang::T(PlayedText(game.played));
+    if (f.newest_slot >= 0)
+      h.meta += dot + PS4Lang::T(f.newest_slot == 0 ? std::string("Where you left off") : "State " + std::to_string(f.newest_slot));
+    const std::vector<int> actions = ShowcaseActions(index);
+    const bool can_continue =
+        std::find(actions.begin(), actions.end(), SHOW_CONTINUE) != actions.end() && f.newest_slot >= 0;
+    h.buttons = {{"Cross", PS4Lang::T(can_continue ? "Continue" : "Play")}, {"Square", PS4Lang::T("Play From the Start")}};
+  }
+  for (size_t i = 1; i < m_home_recents.size() && i <= 4; i++)
+  {
+    const int index = m_home_recents[i];
+    const Game& game = m_games[static_cast<size_t>(index)];
+    const System& system = GetSystem(game.rom.system);
+    MenuShowcase::CollectionHome::Row row;
+    bool cover = false;
+    row.picture = picture_of(index, &row.aspect, &cover);
+    row.title = game.rom.title;
+    row.tag = system.tab;
+    row.when = PS4Lang::T(PlayedText(game.played));
+    row.color = MenuShowcase::Accent(system.color);
+    h.rows.push_back(row);
+  }
+  h.row_chosen = m_home_row == 1 && m_home_recent >= 1 ? m_home_recent - 1 : -1;
+  for (const SystemId id : m_home_consoles)
+  {
+    const System& system = GetSystem(id);
+    MenuShowcase::CartridgeCard cart;
+    cart.system = static_cast<int>(id);
+    cart.name = system.name;
+    const int n = games[static_cast<size_t>(id)];
+    cart.count = n > 0 ? PS4Lang::T(std::to_string(n) + (n == 1 ? " game" : " games")) : PS4Lang::T("No games");
+    cart.color = MenuShowcase::Accent(system.color);
+    h.carts.push_back(cart);
+  }
+  h.cart = m_home_card;
+  h.cart_pos = m_home_card_pos;
+  MenuShowcase::DrawCollectionHome(dl, ui, h, W);
+}
+
+// ---- ((02.12, the owner: «un frontend así, con los logos girando como rueda o carrusel (sin el Pac-Man), y que en la
+// cajita de pantalla vayan apareciendo videos del juego (si lo hubiera), si no diapositivas, si no la carátula. Hacerlo
+// como tema nuevo»; «que tenga todo lo que tienen los otros temas») The Wheel style (es «Rueda»): src/MenuWheel.h
+// draws it, here its data. Home is Collection's, the game's actions Collection's buttons (Triangle), L2 / R2 Favorite
+// and Search as in Showcase.
+
+bool Menu::Impl::WheelCarousel() const
+{
+  return Settings::Get("look_wheel_layout") == "carousel";
+}
+
+void Menu::Impl::DrawWheelBackground()
+{
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  // The console's background, else Every Console's, else EmuSuNi's Neon (UpdateBackground); while it is read: the night.
+  if (!DrawMenuBackground(dl, true))
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W, H), Rgba(0x0D0C24, 1.0f), Rgba(0x0D0C24, 1.0f),
+                                Rgba(0x05051A, 1.0f), Rgba(0x05051A, 1.0f));
+  if (!IsGameList(m_category))
+    return;
+  if (WheelArtFrame())
+  {
+    // ((02.15) A see-through hole: the night behind what goes in it; the picture over them, as their frame, at the
+    // end of DrawWheelGames.
+    Approach(m_art_in, 1.0f, 6.0f, ImGui::GetIO().DeltaTime);
+    dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), Rgba(0x05051A, 0.92f));
+    return;
+  }
+  if (WheelArtBackground())
+  {
+    // ((02.13) The player's whole background (a console's, a game's) over it, coming in; its own veils and shade.
+    Approach(m_art_in, 1.0f, 6.0f, ImGui::GetIO().DeltaTime);
+    MenuWheel::DrawOwnBackground(dl, m_art_texture, m_art_w, m_art_h,
+                                 WheelCarousel() ? MenuWheel::Layout::Carousel : MenuWheel::Layout::Vertical, m_art_in);
+    return;
+  }
+  // The wheel's side a little darker: its logos read over any picture.
+  if (WheelCarousel())
+    dl->AddRectFilledMultiColor(ImVec2(0, H * 0.58f), ImVec2(W, H), Rgba(0x05051A, 0.0f), Rgba(0x05051A, 0.0f),
+                                Rgba(0x05051A, 0.62f), Rgba(0x05051A, 0.62f));
+  else
+    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(W * 0.42f, H), Rgba(0x05051A, 0.68f), Rgba(0x05051A, 0.0f),
+                                Rgba(0x05051A, 0.0f), Rgba(0x05051A, 0.68f));
+}
+
+// ((02.12, Frontend's: «videos de los juegos») The Wheel's screen: the chosen game's video - its file imported from a
+// USB drive (Appearance -> Covers -> Import Game Pictures: GamePictures::VIDEO), played by src/GameVideos.h's player.
+// The question is passed on at the next frame's start (UpdateGameVideo): opened half a second after the wheel stopped
+// on the game, stopped by a frame without it. Its newest picture copied into a texture of its size (made again when
+// the size changes). False until the first picture of this game's video is there - and for good when it has none or
+// it can't be played: its slideshow, else its cover.
+bool Menu::Impl::GameVideoFrame(int game, ImTextureID* frame, float* aspect, float* progress)
+{
+  const std::string path = VideoPathOf(game);
+  if (path.empty())
+    return false;
+  m_video_asked = path;
+  GameVideos::Player& player = GameVideos::Player::Get();
+  uint32_t w = 0, h = 0;
+  std::string of;
+  if (player.TakePicture(&m_video_pixels, &w, &h, &of) && w > 0 && h > 0)
+  {
+    if (m_video_texture != ImTextureID{} && (w != m_video_w || h != m_video_h))
+    {
+      m_display.DestroyTexture(m_video_texture);
+      m_video_texture = ImTextureID{};
+    }
+    if (m_video_texture == ImTextureID{})
+    {
+      m_video_texture = m_display.CreateTexture(m_video_pixels.data(), w, h);
+      m_video_w = w;
+      m_video_h = h;
+      m_video_shown = m_video_texture != ImTextureID{} ? of : std::string();
+    }
+    else if (m_display.UpdateTexture(m_video_texture, m_video_pixels.data(), w, h))
+    {
+      m_video_shown = of;
+    }
+  }
+  const GameVideos::Player::State now = player.Now();
+  if (m_video_texture == ImTextureID{} || now.path != path || m_video_shown != path)
+  {
+    m_video_heard = false;
+    return false;
+  }
+  *frame = m_video_texture;
+  *aspect = static_cast<float>(m_video_w) / static_cast<float>(std::max(1u, m_video_h));
+  *progress = now.progress;
+  m_video_heard = player.Heard();
+  return true;
+}
+
+// Each frame (Draw's start): the video the last frame asked for - none, another game's: the one playing stops. Wanted
+// for the first time, it opens once the wheel has rested half a second on its game (the Wheel's m_wheel_rest).
+void Menu::Impl::UpdateGameVideo()
+{
+  const std::string asked = m_video_asked;
+  m_video_asked.clear();
+  if (asked.empty())
+    m_video_heard = false;
+  GameVideos::Player::Get().Want(asked, Settings::GetOn("look_video_sound"), std::max(0.0f, 0.5f - m_wheel_rest));
+}
+
+void Menu::Impl::StopGameVideo()
+{
+  GameVideos::Player::Get().Stop();
+  if (m_video_texture != ImTextureID{})
+    m_display.DestroyTexture(m_video_texture);
+  m_video_texture = ImTextureID{};
+  m_video_w = m_video_h = 0;
+  m_video_asked.clear();
+  m_video_shown.clear();
+  m_video_heard = false;
+  m_video_pixels.clear();
+  m_video_pixels.shrink_to_fit();
+}
+
+std::string Menu::Impl::VideoPathOf(int game)
+{
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return "";
+  const std::string& key = m_games[static_cast<size_t>(game)].rom.key;
+  if (const auto it = m_video_files.find(key); it != m_video_files.end())
+    return it->second;
+  std::string found = ShownPath(key, GamePictures::VIDEO, false);
+  m_video_files[key] = found;
+  return found;
+}
+
+// ((02.12) The Wheel's wheel of logos: where it is (on to the chosen one the short way
+// round: the last to the first is one step; far at once), the chosen one and up to six each side (fewer in a short
+// list: each game once), their logos (Game Pictures' LOGO, read as they are shown - the 48 seen last kept, the others
+// let go -, else downloaded once) or their names, the letter of an arrow held. Its top: 0 (no Triangle over it).
+float Menu::Impl::DrawLogoWheel(ImDrawList* dl, float alpha, int c, MenuWheel::Layout layout, ImVec2 centre, float scale,
+                                const MenuWheel::Bounds& room)
+{
+  const auto& items = m_items[c];
+  const int count = static_cast<int>(items.size());
+  if (count == 0)
+    return 0.0f;
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  const int selected = std::clamp(m_selected[c], 0, count - 1);
+  const Item& chosen = items[static_cast<size_t>(selected)];
+  if (c != m_wheel_list || count != m_wheel_count)
+  {
+    m_wheel_list = c;
+    m_wheel_count = count;
+    m_wheel_pos = static_cast<float>(selected);
+  }
+  {
+    const float n = static_cast<float>(count);
+    float diff = std::fmod(static_cast<float>(selected) - m_wheel_pos, n);
+    if (diff > n * 0.5f)
+      diff -= n;
+    else if (diff < -n * 0.5f)
+      diff += n;
+    if (std::fabs(diff) > 12.0f)
+      m_wheel_pos = static_cast<float>(selected);
+    else
+      Approach(m_wheel_pos, m_wheel_pos + diff, 14.0f, ImGui::GetIO().DeltaTime);
+    if (m_wheel_pos < 0.0f)
+      m_wheel_pos += n;
+    else if (m_wheel_pos >= n)
+      m_wheel_pos -= n;
+  }
+  MenuWheel::Wheel wheel;
+  wheel.layout = layout;
+  wheel.centre = centre;
+  wheel.scale = scale;
+  wheel.room = room;
+  wheel.accent = CurrentTheme().wave;  // (the tabs' and the selector's colour, as Showcase's panel)
+  wheel.alpha = alpha;
+  wheel.focus = m_look_focus;  // (Appearance -> Covers -> Mark of the Chosen One)
+  wheel.time = m_time;
+  wheel.moving = !s_reduce_motion;
+  wheel.hack = [this](ImDrawList* d, ImVec2 at, float h, float a) { DrawHackMark(d, m_bold, at, h, a); };
+  wheel.hack_width = [this](float h) { return HackMarkWidth(m_bold, h); };
+  const int base = static_cast<int>(std::lround(m_wheel_pos));
+  const int before = std::min(6, (count - 1) / 2), after = std::min(6, count - 1 - before);
+  for (int j = -before; j <= after; j++)
+  {
+    const int i = ((base + j) % count + count) % count;
+    const Item& item = items[static_cast<size_t>(i)];
+    MenuWheel::Item w;
+    w.d = static_cast<float>(base + j) - m_wheel_pos;
+    if (item.game >= 0)
+    {
+      const Game& game = m_games[static_cast<size_t>(item.game)];
+      const System& system = GetSystem(game.rom.system);
+      // Its logo (ShownKind's in a wheel of logos); none - not read yet, or none anywhere -: its name.
+      bool flat = false;
+      float aspect = 2.0f;
+      if (const ImTextureID logo = ShownCover(item.game, &aspect, &flat, false); logo != ImTextureID{} && flat)
+      {
+        w.logo = logo;
+        w.aspect = aspect;
+      }
+      w.name = game.rom.title;
+      w.color = MenuShowcase::Accent(game.rom.region.find("Japan") == 0 ? system.color_japan : system.color);
+      w.favorite = m_favorites.count(game.rom.key) > 0;
+      w.hack = m_look_hacks && InHacksFolder(game.rom.path);  // (Appearance -> Covers -> Hacks Mark)
+    }
+    else
+    {
+      w.name = item.label;  // ((01.47) a folder's row)
+      w.color = 0xC8962E;
+    }
+    wheel.items.push_back(std::move(w));
+  }
+  MenuWheel::DrawWheel(dl, ui, wheel);
+  // An arrow held a while: the letter it goes by, big beside the wheel (on its open side).
+  if (const float since = m_time - m_wheel_letter_time; since >= 0.0f && since < 0.9f)
+  {
+    const std::string title = chosen.game >= 0 ? m_games[static_cast<size_t>(chosen.game)].rom.title : chosen.label;
+    MenuWheel::DrawLetter(dl, ui, FirstLetter(title),
+                          layout == MenuWheel::Layout::Vertical ? ImVec2(centre.x + 330.0f * scale, centre.y) :
+                                                                  ImVec2(centre.x, centre.y - 190.0f),
+                          wheel.accent, alpha * std::clamp((0.9f - since) / 0.3f, 0.0f, 1.0f));
+  }
+  return 0.0f;
+}
+
+// ((02.12) The song's notice (DrawNowPlaying's): how much of it shows now, 0 none - the Wheel's corner makes way for it.)
+float Menu::Impl::NowPlayingAlpha() const
+{
+  constexpr float SHOWN = 4.0f;
+  const float t = m_time - m_now_time;
+  if (t < 0.0f || t > SHOWN || m_intro || m_launch >= 0)
+    return 0.0f;
+  return std::clamp(std::min(t / 0.25f, (SHOWN - t) / 0.5f), 0.0f, 1.0f);
+}
+
+void Menu::Impl::DrawWheelGames(ImDrawList* dl, float alpha, int c)
+{
+  // ((02.15, Gabriel) A background of the player's with a see-through hole: what goes in it - the screen, the card if
+  // it fits - drawn on the background's list, and the picture over them, as their frame, whatever this draws (at its
+  // end): under the tabs, the wheel and the buttons' line.
+  const bool framed = c == m_category && WheelArtFrame();
+  ImDrawList* const under = framed ? ImGui::GetBackgroundDrawList() : dl;
+  struct FrameAtEnd
+  {
+    std::function<void()> draw;
+    ~FrameAtEnd()
+    {
+      if (draw)
+        draw();
+    }
+  } frame_at_end;
+  if (framed)
+    frame_at_end.draw = [this, under] {
+      MenuWheel::DrawFrameBackground(under, m_art_texture, m_art_w, m_art_h, m_art_hole,
+                                     WheelCarousel() ? MenuWheel::Layout::Carousel : MenuWheel::Layout::Vertical,
+                                     m_art_in);
+    };
+  const auto& items = m_items[c];
+  const int count = static_cast<int>(items.size());
+  const bool any = count > 0 && (items[0].game >= 0 || !items[0].folder.empty());
+  if (!any)
+  {
+    DrawLibraryGames(dl, alpha, c);  // (its words: no games yet, reading them, a filter or a search left none)
+    return;
+  }
+  const MenuShowcase::Ui ui = ShowcaseUi();
+  const MenuWheel::Layout layout = WheelCarousel() ? MenuWheel::Layout::Carousel : MenuWheel::Layout::Vertical;
+  const MenuWheel::Frame frame = MenuWheel::FrameOf(layout);
+  const float dt = ImGui::GetIO().DeltaTime;
+  const float k = m_keyboard_slide;  // (the search keyboard up: the wheel above it, the screen and the card away)
+  const float side = alpha * (1.0f - m_panel.slide) * (1.0f - k);  // (the screen and the card under a side panel)
+  const int selected = std::clamp(m_selected[c], 0, count - 1);
+  const Item& chosen = items[static_cast<size_t>(selected)];
+  const uint32_t accent = CurrentTheme().wave;  // (the tabs' and the selector's colour, as Showcase's panel)
+  const std::string dot = " \xC2\xB7 ";
+  if (chosen.game != m_wheel_game)
+  {
+    m_wheel_game = chosen.game;
+    m_wheel_rest = 0.0f;
+    m_wheel_video_in = 0.0f;
+  }
+  m_wheel_rest += dt;
+  // ((02.13) The player's character (a console's, a game's): standing in the gap, behind the corner and the logos.
+  const bool own_background = WheelArtBackground();
+  const bool character = m_art_texture != ImTextureID{} && !own_background;
+  if (character && layout == MenuWheel::Layout::Vertical)
+  {
+    Approach(m_art_in, 1.0f, 6.0f, dt);
+    MenuWheel::DrawCharacter(dl, m_art_texture, m_art_w / std::max(1.0f, m_art_h), alpha * (1.0f - k) * m_art_in);
+  }
+  // The corner: the console's icon - the player's own of iconos/ (Icons per Console), else its drawing; Favorites' own;
+  // All Games: the chosen game's console's -, where the list is, its line (a download's progress too, in two lines).
+  // (The song's notice in its place a few seconds: it makes way - nothing over anything.)
+  float corner_bottom = frame.corner.y + 84.0f;
+  {
+    MenuWheel::Corner corner;
+    corner.alpha = alpha * (1.0f - k) * (1.0f - NowPlayingAlpha());
+    int icon_system = SystemOfList(c);
+    if (icon_system < 0 && chosen.game >= 0)
+      icon_system = static_cast<int>(m_games[static_cast<size_t>(chosen.game)].rom.system);
+    if (c == static_cast<int>(Category::Favorites))
+    {
+      corner.icon = [this](ImDrawList* d, ImVec2 at, float s, float a) {
+        DrawFavoritesIcon(d, at, s, s * 0.42f, Rgba(0xFFD34D, a), Rgba(0x000000, 0.5f * a));
+      };
+    }
+    else if (float shape = 1.0f; c == static_cast<int>(Category::Games) && AllIcon(&shape) != ImTextureID{})
+    {
+      corner.icon = [this](ImDrawList* d, ImVec2 at, float s, float a) { DrawAllIcon(d, at, s, Rgba(0xFFFFFF, a)); };
+    }
+    else if (icon_system >= 0)
+    {
+      corner.icon = [this, icon_system](ImDrawList* d, ImVec2 at, float s, float a) {
+        const SystemId id = static_cast<SystemId>(icon_system);
+        if (!DrawConsoleIcon(d, id, at, s, Rgba(0xFFFFFF, a), true))
+          DrawCategoryIcon(d, static_cast<Category>(ListOfSystem(id)), at, s, Rgba(0xFFFFFF, a), true);
+      };
+    }
+    corner.counter = std::to_string(selected + 1) + " / " + std::to_string(count);
+    corner.line = PS4Lang::T(GamesLine(c));
+    corner_bottom = MenuWheel::DrawCorner(dl, ui, corner, frame.corner, frame.corner_w);
+  }
+  // The wheel (under the corner's lines, over the buttons' line).
+  {
+    MenuWheel::Bounds room;
+    room.top = corner_bottom + 6.0f;
+    ImVec2 centre = frame.centre;
+    centre.y -= (layout == MenuWheel::Layout::Vertical ? 150.0f : 380.0f) * k;
+    DrawLogoWheel(dl, alpha, c, layout, centre, std::clamp(s_menu_scale, 0.8f, 1.0f) * (1.0f - 0.3f * k), room);
+  }
+  if (side <= 0.004f)
+    return;
+  // The screen: its slideshow, else its cover - each over a blurred copy of itself -, and the game's video coming in
+  // over it half a second after the wheel stopped on the game (Frontend's: GameVideoFrame); a video not heard: the
+  // speaker struck out.
+  MenuWheel::Screen screen;
+  screen.p0 = frame.screen0;
+  screen.p1 = frame.screen1;
+  screen.accent = accent;
+  screen.alpha = side;
+  MenuWheel::Card card;
+  card.at = frame.card;
+  card.width = frame.card_w;
+  card.alpha = side;
+  // ((02.15) In the hole: the screen at its top, the card under it if there is room (else in its usual place).
+  MenuWheel::HoleLayout in_hole;
+  if (framed)
+  {
+    in_hole = MenuWheel::LayoutInHole(MenuWheel::HoleOnPage(m_art_hole, m_art_w, m_art_h));
+    screen.p0 = in_hole.screen0;
+    screen.p1 = in_hole.screen1;
+    if (in_hole.card_in)
+    {
+      card.at = in_hole.card;
+      card.width = in_hole.card_w;
+      card.lines = in_hole.lines;
+    }
+  }
+  ImDrawList* const screen_dl = under;
+  ImDrawList* const card_dl = framed && in_hole.card_in ? under : dl;
+  if (chosen.game < 0)
+  {
+    // ((01.47) a folder's row: its name, its games, Open)
+    screen.color = 0xC8962E;
+    MenuWheel::DrawScreen(screen_dl, ui, screen);
+    card.title = chosen.label;
+    card.played = PS4Lang::T("Folder") + dot + PS4Lang::T(chosen.detail);
+    card.pills = {{MenuShowcase::Icon::Play, PS4Lang::T("Open"), ""}};
+    MenuWheel::DrawCard(card_dl, ui, card);
+    return;
+  }
+  const Game& game = m_games[static_cast<size_t>(chosen.game)];
+  const System& system = GetSystem(game.rom.system);
+  const bool japan = game.rom.region.find("Japan") == 0;
+  const GameFacts& f = FactsOf(chosen.game);
+  screen.system = static_cast<int>(system.id);
+  screen.color = japan ? system.color_japan : system.color;
+  if (SlideTextures(&screen.picture, &screen.aspect, &screen.next, &screen.next_aspect, &screen.fade))
+  {
+    screen.dots = static_cast<int>(m_slides.size());
+    screen.dot = screen.dots > 0 ? static_cast<int>(m_slide_time / 3.0f) % screen.dots : 0;
+  }
+  else
+  {
+    screen.next = ImTextureID{};
+    float aspect = 0.72f;
+    if (const ImTextureID cover = Cover(chosen.game, &aspect); cover != ImTextureID{})
+    {
+      screen.picture = cover;
+      screen.aspect = aspect;
+      screen.cover = true;
+    }
+  }
+  {
+    const bool resting = m_wheel_rest >= 0.5f && std::fabs(m_item_pos[c] - static_cast<float>(selected)) < 0.05f;
+    ImTextureID video{};
+    float video_aspect = 4.0f / 3.0f, progress = -1.0f;
+    const bool playing =
+        resting && GameVideoFrame(chosen.game, &video, &video_aspect, &progress) && video != ImTextureID{};
+    Approach(m_wheel_video_in, playing ? 1.0f : 0.0f, playing ? 5.0f : 20.0f, dt);
+    if (playing)
+    {
+      screen.video = video;
+      screen.video_aspect = video_aspect;
+      screen.video_in = m_wheel_video_in;
+      screen.progress = progress;
+      screen.muted = !GameVideoHeard();
+    }
+  }
+  screen.plain = own_background;  // ((02.13) its own frame in the player's picture: no light round it)
+  MenuWheel::DrawScreen(screen_dl, ui, screen);
+  // ((02.13) The game's 3D box in the gap - not with a picture of the player's, not in the carousel (no gap there).
+  if (layout == MenuWheel::Layout::Vertical && m_art_texture == ImTextureID{} && m_art_wanted.empty() &&
+      Settings::GetOn("look_wheel_box"))
+    DrawWheelBox(dl, chosen.game, side);
+  // The card: its name; its console's badge (Japanese for a Japanese game), region, tags, genre, stars; its marks
+  // (the standard version's, RA, HACKS - each with its own switch), Favorite, when it was played and its states; its
+  // description (Appearance -> Covers -> Game Description; translated; Triangle -> More Options -> Full Description: all
+  // of it); its buttons (Triangle chooses one).
+  card.title = game.rom.title;
+  card.badge = [this, &game](ImDrawList* d, ImVec2 at, float a) { return DrawBadge(d, game.rom, at, a); };
+  if (!game.rom.region.empty())
+    card.chips.push_back(PS4Lang::T(game.rom.region));
+  if (!game.rom.tags.empty())
+    card.chips.push_back(game.rom.tags);  // ((02.04) its name's other tags: "(Rev 1)", "[!]")
+  for (int genre = 0; genre < Ratings::GENRE_COUNT; genre++)
+  {
+    if (game.rating.genres & (1u << genre))
+    {
+      card.chips.push_back(PS4Lang::T(Ratings::GenreName(genre)));
+      break;
+    }
+  }
+  if (m_prefs.ratings && game.rating.half_stars >= 0)
+  {
+    const std::string lang = PS4Lang::Current().code;
+    const char* comma = lang == "en" || lang == "ja" || lang == "ko" || lang == "zh" ? "." : ",";
+    card.half_stars = game.rating.half_stars;
+    card.rating = std::to_string(game.rating.half_stars / 2) + (game.rating.half_stars % 2 ? comma + std::string("5") : "");
+    card.stars = [this](ImDrawList* d, ImVec2 at, float r, int half, float a) {
+      DrawRating(d, m_star, at, r, half, Rgba(0xFFFFFF, 0.25f * a), a);
+    };
+  }
+  card.marks = [this, &game](ImDrawList* d, ImVec2 at, float a) { return DrawGameMarks(d, game, at, a); };
+  const bool favorite = m_favorites.count(game.rom.key) > 0;
+  if (favorite)
+    card.favorite = PS4Lang::T("Favorite");
+  card.played = PS4Lang::T(PlayedText(game.played));
+  if (f.states > 0)
+    card.played += dot + PS4Lang::T(f.states == 1 ? std::string("1 save state") : std::to_string(f.states) + " save states");
+  card.description = [this](ImDrawList* d, ImVec2 at, float width, int lines, float a) {
+    return DrawDescription(d, at, width, lines, a);
+  };
+  const std::vector<int> actions = ShowcaseActions(chosen.game);
+  for (const int action : actions)
+  {
+    switch (action)
+    {
+    case SHOW_PLAY:
+      card.pills.push_back({MenuShowcase::Icon::Play, PS4Lang::T("Play"), ""});
+      break;
+    case SHOW_CONTINUE:
+      card.pills.push_back({MenuShowcase::Icon::Continue, PS4Lang::T("Continue"),
+                            f.newest_slot < 0  ? PS4Lang::T("No save states") :
+                            f.newest_slot == 0 ? PS4Lang::T("Where you left off") :
+                                                 PS4Lang::T("State " + std::to_string(f.newest_slot))});
+      break;
+    case SHOW_FAVORITE:
+      card.pills.push_back(
+          {MenuShowcase::Icon::Favorite, PS4Lang::T(favorite ? "Remove from Favorites" : "Favorite"), ""});
+      break;
+    case SHOW_SETTINGS:
+      card.pills.push_back({MenuShowcase::Icon::Settings, PS4Lang::T("Settings"), ""});
+      break;
+    case SHOW_MORE:
+      card.pills.push_back({MenuShowcase::Icon::More, "", ""});
+      break;
+    default:
+      break;
+    }
+  }
+  card.focused = m_show_actions && m_show_game == chosen.game;
+  card.pill = card.focused ? std::clamp(m_show_action, 0, static_cast<int>(card.pills.size()) - 1) : 0;
+  if (own_background && card_dl == dl)
+    MenuWheel::DrawCardPlate(dl, layout, side);  // ((02.13) it reads on any picture; (02.15) not in the hole)
+  MenuWheel::DrawCard(card_dl, ui, card);
+}
+
+// ---- ((02.13, the owner: «el hueco de la Rueda... A y C, la A que no tape la rueda») The Wheel's gap, between the
+// wheel and the screen: (A) the chosen game's 3D box - LaunchBox's «Box - 3D» (Frontend's Box3D), else its cover made a
+// box -, fading in with each game; (C) the player's own picture, a console's or (a file named as the game) a game's: a
+// character standing in the gap behind the logos, or a whole 1920 x 1080 background (made with Gabriel's template);
+// with one of them, no box. Appearance -> 3D Box of the Game, Wheel Pictures per Console.
+
+// ((02.12, Frontend's: «Box - 3D» for the Wheel - estilo-frontend's, the owner's «Hueco de la Rueda») The chosen game's
+// 3D box (GamePictures::BOX3D), asked for each frame: its file where Covers Saved On saves, else the other place, read
+// on the covers' thread (Picture: nothing until it is read); the last 4 kept, an older one's texture let go. None there:
+// LaunchBox's "Box - 3D" downloaded once a session (the Find Cover thread's job 7) - LaunchBox's list of pictures older
+// than 02.12 has none: downloaded again once (Metadata.zip), as Game Pictures' was in 02.10.
+ImTextureID Menu::Impl::Box3D(int game, float* aspect)
+{
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return ImTextureID{};
+  const Game& g = m_games[static_cast<size_t>(game)];
+  const std::string& key = g.rom.key;
+  auto known = m_box3d_files.find(key);
+  if (known == m_box3d_files.end())
+    known = m_box3d_files.emplace(key, ShownPath(key, GamePictures::BOX3D, false)).first;
+  const std::string file = known->second;
+  if (!file.empty())
+  {
+    if (std::find(m_box3d_recent.begin(), m_box3d_recent.end(), file) == m_box3d_recent.end())
+    {
+      m_box3d_recent.push_back(file);
+      if (m_box3d_recent.size() > 4)
+      {
+        const std::string gone = m_box3d_recent.front();
+        m_box3d_recent.erase(m_box3d_recent.begin());
+        if (const auto pic = m_pictures.find(gone); pic != m_pictures.end() && !pic->second.requested)
+        {
+          if (pic->second.texture != ImTextureID{})
+            m_display.DestroyTexture(pic->second.texture);
+          m_pictures.erase(pic);
+        }
+      }
+    }
+    return Picture(file, aspect);
+  }
+  if (m_box3d_asked.count(key) || g.rating.id == 0)
+    return ImTextureID{};
+  if (!GamePictures::LaunchBoxHas3D(m_data_dir))
+  {
+    if (!m_box3d_list_asked && !m_safe_start && !m_rating_download.Busy() && !m_rating_download_tried)
+    {
+      m_box3d_list_asked = true;
+      Log("pictures: LaunchBox's list of pictures has no 3D boxes (none, or older than 02.12): downloading LaunchBox's "
+          "Metadata.zip again");
+      StartRatingsDownload();
+    }
+    return ImTextureID{};
+  }
+  m_box3d_asked.insert(key);
+  if (!m_find_thread.joinable())
+  {
+    m_find_stop = false;
+    m_find_thread = std::thread([this] { FindWorker(); });
+  }
+  FindJob job;
+  job.type = 7;
+  job.system = g.rom.system;
+  job.text = key;
+  job.path = ShownPath(key, GamePictures::BOX3D, true);
+  job.game = NamesOf(g.rom);
+  job.picture_kind = GamePictures::BOX3D;
+  job.launchbox_id = g.rating.id;
+  {
+    std::lock_guard lock(m_find_mutex);
+    m_find_jobs.push_back(std::move(job));
+  }
+  m_find_wake.notify_one();
+  return ImTextureID{};
+}
+
+// The chosen game's box in the gap, `game` fading in, the one before fading out (Vertical only: the carousel has no gap).
+void Menu::Impl::DrawWheelBox(ImDrawList* dl, int game, float alpha)
+{
+  const float dt = ImGui::GetIO().DeltaTime;
+  if (game != m_box_game)
+  {
+    m_box_prev = m_box_game;
+    m_box_prev_in = m_box_in;
+    m_box_game = game;
+    m_box_in = 0.0f;
+  }
+  Approach(m_box_in, 1.0f, 7.0f, dt);
+  Approach(m_box_prev_in, 0.0f, 12.0f, dt);
+  const auto draw = [&](int g, float in) {
+    if (g < 0 || g >= static_cast<int>(m_games.size()) || in * alpha <= 0.004f)
+      return;
+    const float rise = 18.0f * (1.0f - in);
+    float aspect = 0.7f;
+    if (const ImTextureID box = Box3D(g, &aspect); box != ImTextureID{})
+    {
+      MenuWheel::DrawBoxPicture(dl, ShowcaseUi(), box, aspect, rise, alpha * in);
+      return;
+    }
+    const Game& entry = m_games[static_cast<size_t>(g)];
+    const System& system = GetSystem(entry.rom.system);
+    const bool japan = entry.rom.region.find("Japan") == 0;
+    aspect = 0.72f;
+    const ImTextureID cover = Cover(g, &aspect);
+    MenuWheel::DrawCoverBox(dl, ShowcaseUi(), cover, aspect, japan ? system.color_japan : system.color,
+                            japan ? system.name_japan : system.name, entry.rom.title,
+                            m_look_flat ? 0.0f : MenuShowcase::DepthOf(system.id), rise, alpha * in);
+  };
+  draw(m_box_prev, m_box_prev_in);
+  draw(m_box_game, m_box_in);
+}
+
+// A console's own picture, chosen in Wheel Pictures per Console (one not there now: none).
+std::string Menu::Impl::ConsoleWheelArt(const std::string& key) const
+{
+  const auto it = m_prefs.wheel_art.find(key);
+  if (it == m_prefs.wheel_art.end() || it->second.empty())
+    return "";
+  std::error_code error;
+  return std::filesystem::is_regular_file(it->second, error) ? it->second : std::string();
+}
+
+// A game's own picture: rueda/<console>/juegos/<a name of the game's>.png|.jpg (its file's, its title's - as the covers
+// are matched; any case), the folder read once (again after an import or a removal).
+std::string Menu::Impl::GameWheelArt(int game)
+{
+  if (game < 0 || game >= static_cast<int>(m_games.size()))
+    return "";
+  const Library::Game& rom = m_games[static_cast<size_t>(game)].rom;
+  const System& system = GetSystem(rom.system);
+  auto it = m_art_games.find(system.key);
+  if (it == m_art_games.end())
+  {
+    std::map<std::string, std::string> files;
+    const std::string dir = UserDir() + "/rueda/" + system.key + "/juegos";
+    for (const auto& [name, bytes] : MenuBackgrounds::ReadFolder(dir).pictures)
+      files[Lower(std::filesystem::path(name).stem().string())] = dir + "/" + name;
+    it = m_art_games.emplace(system.key, std::move(files)).first;
+  }
+  if (it->second.empty())
+    return "";
+  const size_t prefix = std::strlen(system.prefix);
+  for (const std::string& name : CoverNames(rom))
+  {
+    const std::string stem = name.size() > prefix ? name.substr(prefix) : name;
+    if (const auto found = it->second.find(stem); found != it->second.end())
+      return found->second;
+  }
+  return "";
+}
+
+// A console's pictures in EmuSuNi: rueda/<console>/ (a game's are in its juegos/).
+std::vector<std::string> Menu::Impl::WheelArtPictures(const std::string& key) const
+{
+  std::vector<std::string> pictures;
+  const std::string dir = UserDir() + "/rueda/" + key;
+  for (const auto& [name, bytes] : MenuBackgrounds::ReadFolder(dir).pictures)
+    pictures.push_back(dir + "/" + name);
+  return pictures;
+}
+
+std::string Menu::Impl::WheelArtDetail() const
+{
+  return m_prefs.wheel_art.empty() ? "None" : "Per Console";
+}
+
+// Each frame: the picture wanted - in the Wheel's lists, the chosen game's own once the wheel stopped on it (none read at
+// each step), else its console's; while it turns, the one before stays -, read beside the menu (1920 x 1080 at most),
+// its texture made then (the one before freed); none wanted: freed at once.
+void Menu::Impl::UpdateWheelArt()
+{
+  std::string wanted = m_art_wanted;
+  if (!Wheel() || !IsGameList(m_category) || m_launch >= 0)
+  {
+    wanted.clear();
+    m_art_seen.clear();
+  }
+  else
+  {
+    const auto& items = m_items[m_category];
+    const int selected = m_selected[m_category];
+    const int game = selected >= 0 && selected < static_cast<int>(items.size()) ? items[static_cast<size_t>(selected)].game :
+                                                                                  -1;
+    const bool resting =
+        m_wheel_rest >= 0.4f && std::fabs(m_item_pos[m_category] - static_cast<float>(selected)) < 0.05f;
+    const std::string seen = std::to_string(m_category) + "|" + std::to_string(game) + "|" + (resting ? "r" : "") + "|" +
+                             std::to_string(m_art_serial);
+    const bool moved_tab = m_category != m_art_list;
+    if (seen != m_art_seen && (resting || moved_tab))
+    {
+      m_art_seen = seen;
+      m_art_list = m_category;
+      std::string console;
+      if (game >= 0 && game < static_cast<int>(m_games.size()))
+        console = GetSystem(m_games[static_cast<size_t>(game)].rom.system).key;
+      else if (const int system = SystemOfList(m_category); system >= 0)
+        console = GetSystem(static_cast<SystemId>(system)).key;
+      wanted = resting ? GameWheelArt(game) : std::string();
+      if (wanted.empty() && !console.empty())
+        wanted = ConsoleWheelArt(console);
+    }
+  }
+  m_art_wanted = wanted;
+  if (m_art_thread.joinable() && m_art_decoded.load(std::memory_order_acquire))
+  {
+    m_art_thread.join();
+    if (!m_art_image.empty() && m_art_decoding == m_art_wanted)
+    {
+      if (m_art_texture != ImTextureID{})
+        m_display.DestroyTexture(m_art_texture);
+      m_art_texture = m_display.CreateTexture(m_art_image.pixels.data(), m_art_image.width, m_art_image.height);
+      m_art_w = static_cast<float>(m_art_image.width);
+      m_art_h = static_cast<float>(m_art_image.height);
+      m_art_shown = m_art_decoding;
+      m_art_in = 0.0f;
+      m_art_hole = m_art_hole_next;
+      if (m_art_hole.found)
+        LogF("wheel: its see-through hole: %.0f%% %.0f%% to %.0f%% %.0f%% of it (the frame of the screen)",
+             m_art_hole.x0 * 100.0f, m_art_hole.y0 * 100.0f, m_art_hole.x1 * 100.0f, m_art_hole.y1 * 100.0f);
+      LogF("wheel: %s shown (%ux%u, %s)", m_art_shown.c_str(), m_art_image.width, m_art_image.height,
+           MenuWheel::IsBackground(m_art_w, m_art_h) ? "a background" : "a character");
+    }
+    else if (m_art_image.empty())
+    {
+      m_art_failed = m_art_decoding;
+    }
+    m_art_image = {};
+  }
+  if (m_art_wanted.empty())
+  {
+    if (m_art_texture != ImTextureID{})
+    {
+      m_display.DestroyTexture(m_art_texture);
+      m_art_texture = ImTextureID{};
+      m_art_shown.clear();
+    }
+    return;
+  }
+  if (m_art_wanted == m_art_shown || m_art_wanted == m_art_failed || m_art_thread.joinable())
+    return;
+  m_art_decoding = m_art_wanted;
+  m_art_decoded.store(false);
+  m_art_thread = std::thread([this, file = m_art_wanted] {
+    ImageRGBA image;
+    std::string why;
+    if (!LoadPicture(file, &image, 1920, 1080, &why))
+    {
+      LogF("wheel: %s can't be read: %s", file.c_str(), why.c_str());
+      image = {};
+    }
+    // ((02.15) a see-through hole in it, looked for here, beside the menu)
+    m_art_hole_next = image.empty() ? MenuWheel::Hole{} : MenuWheel::FindHole(image.pixels.data(), image.width, image.height);
+    m_art_image = std::move(image);
+    m_art_decoded.store(true, std::memory_order_release);
+  });
+}
+
+// The picture shown is a whole background (else a character, or none).
+bool Menu::Impl::WheelArtBackground() const
+{
+  return m_art_texture != ImTextureID{} && MenuWheel::IsBackground(m_art_w, m_art_h);
+}
+
+// ((02.15) A whole background with a see-through hole: drawn over what goes in it, as its frame.)
+bool Menu::Impl::WheelArtFrame() const
+{
+  return WheelArtBackground() && m_art_hole.found;
+}
+
+// Wheel Pictures per Console: each console with its picture (Cross: its list).
+void Menu::Impl::OpenWheelArtConsoles(const std::string& select_key)
+{
+  m_look_console.clear();
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_WHEEL_ART;
+  m_panel.title = "Wheel Pictures per Console";
+  SettingRow save{"Save the Template to USB", "", "wha:template"};
+  save.help = "Copies to the USB drive, in EmuSuNi-Apariencia/rueda/plantilla/, the template for your Wheel "
+              "backgrounds: the picture with the screen's frame, a guide to what goes over it, the carousel's two and "
+              "the measurements.";
+  m_panel.rows.push_back(save);  // ((02.14, Gabriel: «la imagen con el marco transparente»)
+  m_panel.rows.push_back({"Consoles", "", "", true});
+  for (SystemId id : ConsoleOrder())
+  {
+    const System& system = GetSystem(id);
+    const auto own = m_prefs.wheel_art.find(system.key);
+    SettingRow row{system.name,
+                   own == m_prefs.wheel_art.end() ? std::string("None") :
+                                                    std::filesystem::path(own->second).stem().string(),
+                   std::string("wha:console:") + system.key};
+    row.help = WHEEL_ART_HELP;
+    m_panel.rows.push_back(row);
+  }
+  m_panel.selected = 2;  // (the first console)
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    if (!select_key.empty() && m_panel.rows[i].key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// A console's pictures: None, the player's pictures, Import From USB..., Remove a Picture; "In Use" beside the one.
+void Menu::Impl::OpenWheelArtList(const std::string& key, const std::string& select_key)
+{
+  const System* system = SystemByKey(key);
+  if (!system)
+  {
+    OpenWheelArtConsoles();
+    return;
+  }
+  m_look_console = key;
+  m_look_kind = "wheelart";
+  const std::string chosen = ConsoleWheelArt(key);
+  m_panel = {};
+  m_panel.open = true;
+  m_panel.setting = SET_LOOK_WHEEL_ART_LIST;
+  m_panel.title = "Wheel Pictures per Console";
+  m_panel.rows.push_back({system->name, "", "", true});
+  SettingRow none{"None", chosen.empty() ? "In Use" : "", "wha:set:"};
+  none.help = "Nothing of yours: the game's 3D box, if it is on (a game's own picture still shows).";
+  m_panel.rows.push_back(none);
+  const std::vector<std::string> pictures = WheelArtPictures(key);
+  if (!pictures.empty())
+    m_panel.rows.push_back({"Yours", "", "", true});
+  for (const std::string& picture : pictures)
+  {
+    SettingRow row{std::filesystem::path(picture).stem().string(), picture == chosen ? "In Use" : "", "wha:pic:" + picture};
+    row.help = picture + "\n" + PS4Lang::T(WHEEL_ART_HELP);
+    m_panel.rows.push_back(row);
+  }
+  SettingRow browse{"Import From USB...", "", "wha:browse"};
+  browse.help = WHEEL_ART_HELP;
+  m_panel.rows.push_back(browse);
+  if (!pictures.empty())
+  {
+    SettingRow remove{"Remove a Picture", "", "look:remove"};
+    remove.help = "Deletes a picture imported into this PS4 (the USB drive's isn't touched).";
+    m_panel.rows.push_back(remove);
+  }
+  m_panel.selected = 1;
+  for (size_t i = 0; i < m_panel.rows.size(); i++)
+  {
+    const SettingRow& row = m_panel.rows[i];
+    if (select_key.empty() ? row.value == "In Use" : row.key == select_key)
+      m_panel.selected = static_cast<int>(i);
+  }
+  MoveSettingRow(0);
+}
+
+// The list's console's picture ("": none), kept in xmb.ini at once and shown from the next frame.
+void Menu::Impl::ChooseWheelArt(const std::string& value)
+{
+  if (m_look_console.empty())
+    return;
+  if (value.empty())
+    m_prefs.wheel_art.erase(m_look_console);
+  else
+    m_prefs.wheel_art[m_look_console] = value;
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  m_art_serial++;
+  LogF("appearance: wheel picture of %s: %s", m_look_console.c_str(), value.empty() ? "none" : value.c_str());
+  const std::string selected =
+      m_panel.selected >= 0 && m_panel.selected < static_cast<int>(m_panel.rows.size()) ?
+          m_panel.rows[static_cast<size_t>(m_panel.selected)].key :
+          std::string();
+  OpenWheelArtList(m_look_console, selected);
+}
+
+// Import From USB's Import All: every file listed copied beside the menu, one after another (one of its name replaced);
+// at the end (UpdateLookCopy) the pictures read again.
+void Menu::Impl::StartLookBatch()
+{
+  if (m_look_batch_state.load() == 1 || m_look_copy_state.load() == 1)
+  {
+    ShowToast("A copy is going on: wait for it.", 0);
+    Play("error");
+    return;
+  }
+  if (m_look_batch.joinable())
+    m_look_batch.join();
+  m_look_batch_state = 1;
+  const std::vector<std::pair<std::string, std::string>> jobs = m_look_import;
+  try
+  {
+    m_look_batch = std::thread([this, jobs] {
+      namespace fs = std::filesystem;
+      int done = 0;
+      for (const auto& [from, to] : jobs)
+      {
+        std::error_code error;
+        fs::create_directories(fs::path(to).parent_path(), error);
+        const std::string part = to + ".part";
+        fs::remove(part, error);
+        const bool ok = fs::copy_file(from, part, fs::copy_options::overwrite_existing, error) &&
+                        (fs::rename(part, to, error), !error);
+        if (!ok)
+        {
+          fs::remove(part, error);
+          continue;
+        }
+        done++;
+        if (to.find("/themes/sounds/") != std::string::npos)
+        {
+          // (A sound of another kind than the one before: the one before gone - ImportLookFile's.)
+          const fs::path target(to);
+          for (const char* ext : {".wav", ".ogg", ".mp3"})
+          {
+            const fs::path other = target.parent_path() / (target.stem().string() + ext);
+            if (other != target)
+              fs::remove(other, error);
+          }
+        }
+      }
+      m_look_batch_done = done;
+      m_look_batch_state = 2;
+    });
+  }
+  catch (...)
+  {
+    m_look_batch_state = 0;
+    ShowToast("It couldn't be copied", 0);
+    Play("error");
+    return;
+  }
+  ShowToast("Importing...", 0, 30.0f);
+  Play("confirm");
+}
+
+void Menu::Impl::UpdateShowcase(float dt)
+{
+  // The game chosen without a picture: its screenshot asked for once it has been chosen a second (Game Screenshots;
+  // libretro's, matched as Download Covers matches its box - the Find Cover thread's), once a session.
+  if (!NewStyle() || !IsGameList(m_category) || m_panel.open || m_keyboard || !Settings::GetOn("covers_snaps"))
+  {
+    m_snap_rest = 0.0f;
+    return;
+  }
+  const auto& items = m_items[m_category];
+  const int selected = m_selected[m_category];
+  if (items.empty() || selected < 0 || selected >= static_cast<int>(items.size()) ||
+      items[static_cast<size_t>(selected)].game < 0)
+    return;
+  const int game = items[static_cast<size_t>(selected)].game;
+  if (game != m_snap_for)
+  {
+    m_snap_for = game;
+    m_snap_rest = 0.0f;
+    return;
+  }
+  m_snap_rest += dt;
+  if (m_snap_rest < 1.0f)
+    return;
+  const Library::Game& rom = m_games[static_cast<size_t>(game)].rom;
+  if (m_snap_asked.count(rom.key) || !FactsOf(game).picture.empty())
+    return;
+  m_snap_asked.insert(rom.key);
+  if (!m_find_thread.joinable())
+  {
+    m_find_stop = false;
+    m_find_thread = std::thread([this] { FindWorker(); });
+  }
+  FindJob job;
+  job.type = 6;
+  job.system = rom.system;
+  job.text = rom.key;
+  job.path = FactsOf(game).snap;
+  job.game = NamesOf(rom);
+  {
+    std::lock_guard lock(m_find_mutex);
+    m_find_jobs.push_back(std::move(job));
+  }
+  m_find_wake.notify_one();
 }
 
 // The keyboard (00.80, src/TextKeyboard.h): the search's - a field with what is typed and how many games match - or a
@@ -20937,6 +31464,14 @@ void Menu::Impl::DrawLibraryList(ImDrawList* dl, float alpha)
   const int c = m_category;
   const auto& items = m_items[c];
   const bool themes = c == static_cast<int>(Category::Themes);
+  if (c == static_cast<int>(Category::JackSparrow))
+  {
+    // (JackSparrow inside EmuSuNi) Its page under its title (src/JackSparrowUi.h).
+    DrawPageTitle(dl, Category::JackSparrow, "Downloads", JackSparrowUi::Summary(), alpha, alpha * 0.85f);
+    JackSparrowUi::Draw(dl, m_font, m_bold, {theme.text, theme.wave, theme.text != 0xFFFFFF}, alpha, 90.0f,
+                        W - 90.0f, 258.0f, 960.0f);
+    return;
+  }
   const bool online = c == static_cast<int>(Category::Online);
   if (online)
   {
@@ -21050,6 +31585,50 @@ void Menu::Impl::DrawLibraryHints(ImDrawList* dl)
     }
     return;
   }
+  if (m_music_chord.Waiting())
+  {
+    // ((02.11, the owner: «falta la leyenda de los controles de la música») R2 held: the music's buttons.)
+    left("R2", "Menu Music");
+    left("R1", "Next Song");
+    left("L1", "Previous Song");
+    left("Square", "Pause / Play");
+    return;
+  }
+  // ((02.11, the owner: «falta la leyenda en el tema Colección, en la pestaña Inicio») The Showcase and Collection
+  // styles' own buttons, here - their legend (until 02.11 only in DrawHints, the XMB's, never shown in them): Home's,
+  // a game's actions, Collection's letters (below).
+  if (NewStyle() && m_category == static_cast<int>(Category::Home))
+  {
+    // Home: the game chosen in Continue Playing (Collection's big one too) - Cross continues it from its newest state,
+    // Square plays it from the start (ShowcaseInput's play); one without a state, or whose console keeps none: Cross
+    // plays it. A console's card: Cross opens its tab.
+    left("D-Pad", "Browse");
+    if (m_home_row == 1 && m_home_recent >= 0 && m_home_recent < static_cast<int>(m_home_recents.size()))
+    {
+      if (HomeContinues(m_home_recent))
+      {
+        left("Cross", "Continue");
+        left("Square", "Play From the Start");
+      }
+      else
+      {
+        left("Cross", "Play");
+      }
+    }
+    else
+    {
+      left("Cross", "Open");
+    }
+    return;
+  }
+  if (NewStyle() && m_show_actions)
+  {
+    // A game's actions being chosen in its panel.
+    left("D-Pad", "Browse");
+    left("Cross", "Select");
+    left("Circle", "Back");
+    return;
+  }
   if (m_category == static_cast<int>(Category::Online))
   {
     // (00.85) The Online tab's table. (00.86: Cross on our own room goes back to it.)
@@ -21089,12 +31668,48 @@ void Menu::Impl::DrawLibraryHints(ImDrawList* dl)
       right("Square", "Previous Game");
       return;
     }
+    if (m_online_page == PAGE_FRIENDS)
+    {
+      left("Cross", "Select");  // ((01.92) the friends)
+      right("Options", "Online Settings");
+      right("Triangle", "Add by Code");
+      return;
+    }
+    if (m_online_page == PAGE_CONNECTED)
+    {
+      left("Cross", "Select");  // ((01.92) every player online now)
+      right("Options", "Online Settings");
+      return;
+    }
     left("Cross", mine ? "Go to Your Room" : OnlineRowWatch() ? "Watch" : "Join");
     if (!mine && OnlineRowCanWatch() && !OnlineRowWatch())
       left("Touchpad", "Watch");  // ((01.15) a spectator's, a player's place left or not)
     right("Options", "Online Settings");
     right("Triangle", "Join with Code");
     right("Square", "Create Room");
+    return;
+  }
+  if (m_category == static_cast<int>(Category::JackSparrow))
+  {
+    // (JackSparrow inside EmuSuNi) Its page's buttons (src/JackSparrowUi.h), in reading order: Cross and Circle on
+    // the left after Browse, the rest on the right (drawn from the right: the last first; L2 before R2).
+    const std::vector<JackSparrowUi::Hint> jsp_hints = JackSparrowUi::Hints();
+    left("D-Pad", "Browse");
+    for (const JackSparrowUi::Hint& h : jsp_hints)
+      if (h.left)
+        left(h.glyph.c_str(), h.label);
+    for (auto it = jsp_hints.rbegin(); it != jsp_hints.rend(); ++it)
+    {
+      if (it->left)
+        continue;
+      right(it->glyph.c_str(), it->label);
+      if (!it->glyph2.empty())
+      {
+        rx += 36.0f - PS4Glyphs::Width(it->glyph2.c_str(), 36);
+        PS4Glyphs::Draw(dl, m_bold, it->glyph2.c_str(), rx, y, 36, 0.9f);
+        rx -= 44.0f;
+      }
+    }
     return;
   }
   const bool games = IsGameList(m_category);
@@ -21119,11 +31734,25 @@ void Menu::Impl::DrawLibraryHints(ImDrawList* dl)
     if (m_ra_marks && m_search.empty())
       right("Touchpad", "RA Filter");
     right("Square", "Refresh");
-    right("R2", "Search");
-    if (has_game)
+    if (Collection())
     {
-      right("L2", "Favorite");
-      right("Triangle", "Options");
+      // ((02.11) Collection: L2 / R2 the letter before and after (ShowcaseInput's); Search and Favorite in Triangle's
+      // actions.)
+      right("R2", "Previous / Next Letter");
+      rx += 44.0f - 12.0f - PS4Glyphs::Width("L2", 36);
+      PS4Glyphs::Draw(dl, m_bold, "L2", rx, y, 36, 0.9f);
+      rx -= 44.0f;
+      if (has_game)
+        right("Triangle", "Actions");
+    }
+    else
+    {
+      right("R2", "Search");
+      if (has_game)
+      {
+        right("L2", "Favorite");
+        right("Triangle", NewStyle() ? "Actions" : "Options");  // ((02.11) Showcase: the game's actions)
+      }
     }
   }
 }
@@ -21166,7 +31795,8 @@ bool Menu::Impl::Run(Library::Game* result)
   if (m_read_resume)
   {
     m_read_resume = false;
-    AskRead(true, true);
+    AskRead(true, true, m_read_resume_only);
+    m_read_resume_only = -1;
   }
   // A drive plugged in or taken out while a game ran: the games read again (the first time, as just read).
   CheckPlaces(true);
@@ -21198,6 +31828,12 @@ bool Menu::Impl::Run(Library::Game* result)
   m_rating_matcher.Pause(false);
   Achievements::PauseLibrary(false);  // (00.77)
   m_rating_download.Pause(false);
+  m_picture_download.Pause(false);  // (02.10)
+  m_image_import.Pause(false);
+  // (JackSparrow inside EmuSuNi) Downloads left in its queue (the app's start, back from a game): they go on in the
+  // background without its tab being entered (not in a safe start).
+  if (!m_safe_start)
+    JackSparrowUi::StartInBackground(UserDir() + "/jacksparrow", App::VERSION);
   // Star ratings: LaunchBox's, downloaded in the background when there are none or they are 60 days old (once a
   // session; Settings -> Star Ratings Off: never), paused while a game runs.
   if (m_prefs.ratings && !m_rating_download_tried && !m_safe_start && Ratings::CopyOld(m_rating_copy))
@@ -21235,6 +31871,11 @@ bool Menu::Impl::Run(Library::Game* result)
     m_stats_waiting = m_stats_notice;
     if (!m_stats_waiting)
       UsageStats::Start(m_data_dir, App::VERSION);
+    // ((01.99, the owner's 01.98: "en la pestaña en línea conectados ... no veo a ninguno") The friends' thread at every
+    // start, the statistics' notice or not: 01.92 to 01.98 started it only once the notice was answered - never after
+    // the first start, so nobody saw us and we saw nobody. It sends no statistics: our presence, for our friends and
+    // Connected (its own settings).)
+    Friends::Start(m_data_dir);
     // (00.91) EmuSuNi closed by itself last time (crash.log grew, or the start watchdog restarted it): ask to send it.
     // (01.11: or the start-up watchdog closed it - a safe start now: SafeStart)
     m_report_ask = LogReport::CrashToAsk(m_data_dir, StartGuard::Restarted() || m_safe_start);
@@ -21350,7 +31991,7 @@ bool Menu::Impl::Run(Library::Game* result)
       SetSearch("");
       if (m_prefs.style != m_tour_style)
       {
-        m_prefs.style = m_tour_style;
+        SetStyle(m_tour_style);  // ((02.01) its Home tab and loading look too)
         ApplyPreferences();
       }
       BuildItems();  // (the Settings rows without the tour's "set" values)
@@ -21368,13 +32009,20 @@ bool Menu::Impl::Run(Library::Game* result)
     if (m_intro)
     {
       if (m_input.Poll(dt) != 0 && !touring)
-        m_intro_time = std::max(m_intro_time, 2.1f);
+      {
+        m_intro_time = std::max(m_intro_time, IntroOutStart());  // ((02.10) its own: the classic's 2.1 s)
+        m_music_wait = std::min(m_music_wait, m_time);  // ((02.09) skipped: the music now)
+      }
     }
     else if (!m_capture)
     {
       const uint32_t pad = m_input.Poll(dt);
       m_repeated = touring ? 0u : m_input.Repeated();  // (the tour's presses are fresh ones)
-      HandleInput((touring ? 0u : pad) | MenuButtons(tour.buttons));
+      // ((02.06) The Friends page: Cross + L2 / R2 its tabs, Cross's action on its release - CrossChordInput.)
+      const uint32_t pressed = CrossChordInput((touring ? 0u : pad) | MenuButtons(tour.buttons),
+                                               touring ? 0u : m_input.Held());
+      // ((02.10) R2 held + R1 / L1 / Square: the music's - R2's own on its release.)
+      HandleInput(MusicChordInput(pressed, touring ? 0u : m_input.Held(), m_repeated));
     }
     // (00.76) A console tab reached with L1 / R1 (held through the others): the drives' look once the tabs settle.
     if (m_places_waiting && TabsSettled())
@@ -21384,6 +32032,7 @@ bool Menu::Impl::Run(Library::Game* result)
         CheckPlaces(false);
     }
     UpdateCovers();
+    UpdateShowcase(dt);  // ((02.01) the Showcase style's screenshot of the game chosen)
     UpdateRatings();
     UpdateCoverDownload();
     UpdateBezelDownload();  // (Game Bezels, 00.80)
@@ -21403,6 +32052,12 @@ bool Menu::Impl::Run(Library::Game* result)
     Update3dsTextures();  // ((01.42) a texture pack's count, its install as it goes)
 #endif
     UpdatePatchedCopy();  // ((01.22) an Arcade game's patched romset's copy as it goes)
+    UpdateDiscTextures();  // ((01.99) a PS1 or PSP game's texture pack's install as it goes)
+    UpdateBackgroundImport();  // ((01.99) a menu background's import as it goes)
+    UpdateBackground();        // ((01.99) the background of the list shown, read beside the menu)
+    UpdateWheelArt();          // ((02.13) the Wheel's own picture of the player's, read beside the menu)
+    UpdateMusic();             // ((02.04) the tab's console's song, read beside the menu)
+    UpdateLookCopy();          // ((02.07) an icon's picture or a song copied into EmuSuNi: in use once there)
     UpdateCheatFinder();
     UpdateAchievements(dt);  // (RetroAchievements, 00.73: the login as it goes, rc_client's waiting work)
     // (00.23) Voice Chat: Test Microphone's progress and level meter while its panel shows; it stops when it closes.
@@ -21416,6 +32071,7 @@ bool Menu::Impl::Run(Library::Game* result)
 #endif
     UpdatePortable();  // (00.87: the copy of the player's data, a drive's question, the warnings)
     UpdateOnline();  // (00.23: the room as it goes; the match's start)
+    UpdateFriends();  // ((01.92) the friends: their news, an invitation's notice)
     // Without Cover: the games whose covers were just saved leave the lists, each list keeping its
     // place (the next game without a cover). Not while a game's options are open: Cross there acts
     // on the selected item (HandleInput, "Game").
@@ -21466,6 +32122,7 @@ bool Menu::Impl::Run(Library::Game* result)
   }
   m_input.Close();
   Voice::PanelUpdate(false);  // (00.23: Test Microphone stops with the menu)
+  StopGameVideo();  // ((02.12) the Wheel's video stopped, its memory let go before the game)
   m_audio.Stop();
   ForgetStatePictures();
   m_running = false;
@@ -21474,8 +32131,12 @@ bool Menu::Impl::Run(Library::Game* result)
   m_rating_matcher.Pause(true);  // (its games wait while a game runs, and the ratings' download)
   Achievements::PauseLibrary(true);  // (the RetroAchievements marks' hashing too, 00.77)
   m_rating_download.Pause(true);
+  m_picture_download.Pause(true);  // ((02.10) Game Pictures' automatic download and an import too)
+  m_image_import.Pause(true);
   m_bezel_download.Pause(true);  // (Game Bezels, 00.80: the file coming stops, its part kept for afterwards)
   NetplayLibrary::Pause(true);  // (00.23: no game file hashed while a game runs)
+  JackSparrowUi::Stop();  // (JackSparrow inside EmuSuNi: no download while a game runs - the queue saved -; back in
+                          // the menu the ones left go on by themselves, StartInBackground)
   if (m_find_thread.joinable())
   {
     {

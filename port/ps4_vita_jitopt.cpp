@@ -12,8 +12,9 @@
 // CPU predicts on its own; through the shared handler every return of the game goes through one indirect jump. About 60
 // bytes of code a site; a miss goes on in the shared handler as before.
 //
-// Switches: their own, off by default: the files /data/EmuSuNi/vita-condflags-on and /data/EmuSuNi/vita-rsbsite-on (the
-// PC: EMUSUNI_VITA_CONDFLAGS=1 or =check, EMUSUNI_VITA_RSBSITE=1), each read once, when the first block is made. The log
+// Switches: their own, ON by default since 00.26 (OFF before, until the console had run them): the files
+// /data/EmuSuNi/vita-condflags-off and /data/EmuSuNi/vita-rsbsite-off turn them off (the PC: EMUSUNI_VITA_CONDFLAGS=0,
+// =1 or =check, EMUSUNI_VITA_RSBSITE=0 or =1), each read once, when the first block is made. The log
 // says each one's state, and now and then how many blocks used it.
 
 #include <atomic>
@@ -37,12 +38,12 @@ int Read(std::atomic<int>& state, const char* name, const char* what) {
         return now;
     }
     char text[32] = "";
-    bool on = false;
+    bool on = true;  // (00.26: on unless its file vita-<name>-off is there)
 #if defined(__ORBIS__)
     char path[96];
-    snprintf(path, sizeof(path), "/data/EmuSuNi/vita-%s-on", name);
+    snprintf(path, sizeof(path), "/data/EmuSuNi/vita-%s-off", name);
     if (FILE* const f = fopen(path, "r")) {
-        on = true;
+        on = false;
         fclose(f);
     }
 #else
@@ -53,8 +54,8 @@ int Read(std::atomic<int>& state, const char* name, const char* what) {
             *p = static_cast<char>(*p - 'a' + 'A');
         }
     }
-    if (const char* const value = getenv(variable); value != nullptr && value[0] != '\0' && value[0] != '0') {
-        on = true;
+    if (const char* const value = getenv(variable); value != nullptr && value[0] != '\0') {
+        on = value[0] != '0';
         snprintf(text, sizeof(text), "%s", value);
     }
 #endif
@@ -62,9 +63,9 @@ int Read(std::atomic<int>& state, const char* name, const char* what) {
     int none = 0;
     if (state.compare_exchange_strong(none, value)) {
         emusuni_vita_log("vita: %s: %s: %s", name, what,
-                         value == 1 ? "off (its file vita-...-on makes it on; read once)"
+                         value == 1 ? "off (its file vita-...-off; read once)"
                          : value == 3 ? "on, with the PC's check (a stop where the CPU's flags and the stored ones disagree)"
-                                      : "on (its file vita-...-on; read once)");
+                                      : "on (by default; its file vita-...-off turns it off; read once)");
     }
     return state.load(std::memory_order_acquire);
 }

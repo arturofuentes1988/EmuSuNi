@@ -48,6 +48,12 @@
 #                                        its number pad
 #   assets/xmb/bezels/openbor-console[-169].png  OpenBOR (01.82): a street at night, brick walls, neon signs, wet
 #                                        asphalt; a 4:3 window and a 16:9 one (1600x900) for the wide mods
+#   (02.04, the owner: "agregar marco a las consolas que faltan" - drawings of our own, generic, in the console's
+#   colour: no logos, no real console's or pad's design)
+#   assets/xmb/bezels/psvita-console.png  a handheld in deep blue around a 16:9 window (1600x900), as the PSP's:
+#                                        a lit rim, the D-pad and a stick, four plain buttons and a stick, bumpers
+#   assets/xmb/bezels/gamecube-console[-169].png  indigo, a silver rim, the D-pad, two sticks, four plain buttons; a
+#                                        4:3 window and a 16:9 one for a game shown wide
 #   (00.80 to 00.82 also had the Sega CD's, the 32X's, the PC Engine CD's, the Neo Geo Pockets' and the WonderSwans':
 #   gone in 00.83 with those consoles.)
 #   assets/xmb/bezels/nds-console[-wide|-tall|-169].png  the DS in white, a window for each DS Screens view
@@ -2008,6 +2014,106 @@ def openbor_console(rect):
     return image
 
 
+# --- (02.04, the owner: "agregar marco a las consolas que faltan") The PS Vita and the GameCube: drawings of our own,
+# generic, in the console's colour (Systems.cpp's) - no logo, no symbols, no real console's or pad's shape.
+
+VITA_BLUE = (26, 63, 143)        # 0x1A3F8F
+GAMECUBE_INDIGO = (91, 79, 168)  # 0x5B4FA8
+
+
+def shade(colour, k):
+    return tuple(max(0, min(255, int(c * k))) for c in colour)
+
+
+def tint(colour, toward, t):
+    return tuple(int(colour[i] + (toward[i] - colour[i]) * t) for i in range(3))
+
+
+def small_stick(image, centre, radius, well, rim, cap):
+    """A thumbstick from above, `radius` (2x) its well's: the well, its rim, the cap's shadow and the cap."""
+    sx, sy = centre
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((sx - radius, sy - radius, sx + radius, sy + radius), fill=well + (255,))
+    inner = int(radius * 0.86)
+    draw.ellipse((sx - inner, sy - inner, sx + inner, sy + inner), fill=rim + (255,))
+    c = int(radius * 0.52)
+    soft_shadow(image, (sx - c, sy - c + 4 * S, sx + c, sy + c + 6 * S), c, 5 * S)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((sx - c, sy - c, sx + c, sy + c), fill=cap + (255,))
+    draw.ellipse((sx - c * 0.55, sy - c * 0.55, sx + c * 0.55, sy + c * 0.55), outline=shade(cap, 0.82) + (255,),
+                 width=max(1, 2 * S))
+
+
+def plain_buttons(image, centre, distance, radius, colour):
+    """Four round buttons in a diamond, plain: no symbols, no letters."""
+    cx, cy = centre
+    for dx, dy in ((0, -1), (-1, 0), (1, 0), (0, 1)):
+        button(image, (cx + dx * distance, cy + dy * distance), radius, colour + (255,))
+
+
+def psvita_console():
+    """(02.04) The PS Vita's: a handheld of our own in the console's deep blue around a 16:9 screen (the 1600x900
+    window, as the PSP's): its glossy body, a lit line around the screen's black face, the D-pad and a stick left, four
+    plain buttons and a stick right, two bumpers above, a speaker, two small buttons and the power light below."""
+    rect = WINDOWS["-169"]
+    x0, y0, x1, y1 = scaled(rect)
+    image = Image.new("RGBA", (W, H), (0, 0, 0, 255))
+    shape = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(shape).rounded_rectangle((0, 6 * S, W - 1, H - 6 * S), radius=260 * S, fill=255)
+    image.paste(vertical_gradient((W, H), tint(VITA_BLUE, (255, 255, 255), 0.10), shade(VITA_BLUE, 0.30)), (0, 0), shape)
+    gloss(image, 0, W, 60)
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((2 * S, 8 * S, W - 3 * S, H - 8 * S), radius=258 * S,
+                           outline=tint(VITA_BLUE, (255, 255, 255), 0.45) + (190,), width=3 * S)
+    for bx0, bx1 in ((90 * S, 380 * S), (W - 380 * S, W - 90 * S)):
+        draw.rounded_rectangle((bx0, 18 * S, bx1, 42 * S), radius=12 * S, fill=shade(VITA_BLUE, 0.55) + (255,))
+    draw.rounded_rectangle((x0 - 24 * S, y0 - 24 * S, x1 + 24 * S - 1, y1 + 24 * S - 1), radius=20 * S,
+                           fill=(10, 12, 18, 255))
+    draw.rounded_rectangle((x0 - 27 * S, y0 - 27 * S, x1 + 27 * S - 1, y1 + 27 * S - 1), radius=22 * S,
+                           outline=tint(VITA_BLUE, (170, 210, 255), 0.65) + (170,), width=2 * S)
+    cut_box(image, rect)
+    lx, rx = 76 * S, W - 76 * S
+    body, dark = shade(VITA_BLUE, 0.48), shade(VITA_BLUE, 0.26)
+    dpad(image, (lx, 380 * S), 104 * S, body + (255,), dark + (255,))
+    small_stick(image, (lx, 700 * S), 42 * S, dark, shade(VITA_BLUE, 0.40), (176, 182, 196))
+    plain_buttons(image, (rx, 380 * S), 38 * S, 20 * S, tint(body, (255, 255, 255), 0.12))
+    small_stick(image, (rx, 700 * S), 42 * S, dark, shade(VITA_BLUE, 0.40), (176, 182, 196))
+    for x in (W - 330 * S, W - 230 * S):
+        pill(image, (x, H - 45 * S), (60 * S, 18 * S), tint(body, (255, 255, 255), 0.25), angle=0)
+    dot_grille(image, (330 * S, H - 45 * S), 6, 2, 16 * S, 4 * S, (0, 0, 0, 170))
+    power_led(image, (W - 120 * S, H - 45 * S), (110, 180, 255))
+    return image
+
+
+def gamecube_console(rect):
+    """(02.04) The GameCube's: a frame of our own in the console's indigo around a 4:3 window, or a 16:9 one (-169)
+    for a game shown wide - light from above, a silver rim, the D-pad and a stick left, four plain buttons and a small
+    stick right, the power light. The controls are as big as the side panels allow."""
+    x0, y0, x1, y1 = scaled(rect)
+    image = vertical_gradient((W, H), tint(GAMECUBE_INDIGO, (255, 255, 255), 0.08), shade(GAMECUBE_INDIGO, 0.28))
+    # Fine diagonal lines, a brushed sheen on the panels.
+    lines = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(lines)
+    for i in range(-H, W, 14 * S):
+        draw.line((i, 0, i + H, H), fill=(255, 255, 255, 9), width=S)
+    image.alpha_composite(lines)
+    light_from_above(image, 30)
+    draw = ImageDraw.Draw(image)
+    ring(draw, rect, 18, shade(GAMECUBE_INDIGO, 0.45) + (255,), 8)
+    ring(draw, rect, 8, (196, 198, 212, 255), 4)
+    ring(draw, rect, 3, (90, 92, 110, 255), 2)
+    cut_box(image, rect)
+    k = min(1.0, x0 / (240 * S))  # (the 16:9 window's side panels are 160 wide)
+    lx, rx = x0 // 2, (x1 + W) // 2
+    body, dark = shade(GAMECUBE_INDIGO, 0.50), shade(GAMECUBE_INDIGO, 0.30)
+    small_stick(image, (lx, int(H * 0.36)), int(62 * S * k), dark, shade(GAMECUBE_INDIGO, 0.42), (200, 202, 214))
+    dpad(image, (lx, int(H * 0.66)), int(104 * S * k), body + (255,), dark + (255,))
+    plain_buttons(image, (rx, int(H * 0.36)), int(48 * S * k), int(26 * S * k), tint(body, (255, 255, 255), 0.15))
+    small_stick(image, (rx, int(H * 0.66)), int(50 * S * k), dark, shade(GAMECUBE_INDIGO, 0.42), (200, 202, 214))
+    power_led(image, spot(rect, "led"), (150, 140, 255))
+    return image
+
+
 def frames(name, make):
     """A shared frame in every window: frame-<name>.png and its -169, -wide and -tall windows."""
     return {"frame-" + name + shape: (lambda make=make, rect=rect: make(rect)) for shape, rect in WINDOWS.items()}
@@ -2032,6 +2138,9 @@ BEZELS = {
     "atari2600-console": atari2600_console, "atari7800-console": atari7800_console,
     "atarijaguar-console": atarijaguar_console,
     "openbor-console": lambda: openbor_console(WINDOWS[""]), "openbor-console-169": lambda: openbor_console(WINDOWS["-169"]),
+    "psvita-console": psvita_console,  # (02.04)
+    "gamecube-console": lambda: gamecube_console(WINDOWS[""]),
+    "gamecube-console-169": lambda: gamecube_console(WINDOWS["-169"]),
     **{"nds-console" + shape: (lambda shape=shape: nds_console(shape)) for shape in NDS_WINDOWS},
     **{"3ds-console" + shape: (lambda shape=shape: ds3_console(shape)) for shape in DS3_WINDOWS},
 }

@@ -35,7 +35,8 @@ const std::string& T(const std::string& english);
 const char* T(const char* english);
 
 // Font files with the glyphs the menus need beyond Nunito's (Japanese, Chinese, Korean - only
-// the characters the translations use), the current language's first. regular or bold.
+// the characters the translations use), the current language's first. regular or bold. ((02.11) The regular: the
+// current language's common characters too, after its font - NotoSans*-Text.ttf, the descriptions translated.)
 std::vector<std::string> ExtraFonts(const std::string& assets_dir, bool bold);
 
 // (01.07) A country's name in the current language (its ISO 3166-1 code, "CL": <assets>/xmb/netplay/countries.tsv,

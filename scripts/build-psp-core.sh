@@ -87,6 +87,8 @@
 #   - (01.05) Midnight Club: L.A. Remix at 30 FPS at most (compat.ini's own EmuSuNiMax30FPS: its controller reads, which
 #     pace its main loop, return every other vblank at most), the rate it was made for: its races drew a picture every
 #     vblank, twice the PSP's work.
+#   - (01.95) A game's texture pack (PPSSPP's texture replacement) when the app turns it on, from the folder it found
+#     (EMUSUNI_PSP_TEXTURES), with the PS4's limits: pictures up to 2048 a side, at most 192 MiB of them in memory.
 #   - (01.06) A game's stray access never closes the app (v00.23's reports with cheats and a damaged image):
 #     the JIT's accesses up to 32 KiB below the PSP's memory or past its 1 GiB are the game's too, skipped as on
 #     a PC (64 KiB reserved on each side); lv.q/sv.q are MOVUPS (MOVAPS faulted on a bad pointer off 16 bytes);
@@ -700,6 +702,14 @@ bool MemArena::NeedsProbing() {
 }
 
 bool MemArena::GrabMemSpace(size_t size) {
+	// (01.95, the memory audit) What a start before still held is given back first: it never should be (a start that
+	// fails gives it back - Core/MemMap.cpp's MemoryMap_Setup at once, CPU_Shutdown in any case), but a second grab would
+	// leave the first one's memory and addresses for good.
+	if (g_base || g_size) {
+		WARN_LOG(Log::MemMap, "EmuSuNi: the PSP's memory of a start before was still held (%d MiB): given back first",
+			(int)(g_size >> 20));
+		ReleaseSpace();
+	}
 	g_size = (size + GRANULE - 1) & ~(GRANULE - 1);
 	g_mappedCount = 0;
 	g_aliased = 0;
@@ -737,6 +747,10 @@ uintptr_t EmuSuNiMemGuard() {
 }
 
 void MemArena::ReleaseSpace() {
+	// (01.95, the memory audit) Said in the log: the game's end, or a start that failed (MemoryMap_Setup, CPU_Shutdown).
+	if (g_base || g_size)
+		INFO_LOG(Log::MemMap, "EmuSuNi: the PSP's memory given back (%d MiB%s)", (int)(g_size >> 20),
+			g_base ? ", and its 1 GiB of addresses" : "");
 #if defined(__ORBIS__)
 	if (g_base)
 		sceKernelMunmap((void *)(g_base - GUARD), SPAN + 2 * GUARD);
@@ -888,6 +902,29 @@ patch('Core/MemMap.cpp',
       '#ifdef EMUSUNI_PORT\n'
       '// EmuSuNi (Common/MemArenaEmuSuNi.cpp): whether the VRAM mirrors are the same memory, and why not.\n'
       'const char *EmuSuNiMirrorReport(bool aliased);\n'
+      '#endif\n')
+# (01.95, the memory audit) A memory map that can't be set up gives its memory back at once (the direct memory and its
+# 1 GiB of addresses), not only at CPU_Shutdown; MemArena::GrabMemSpace gives back anything still held as well.
+patch('Core/MemMap.cpp',
+      '\t\tbase = g_arena.Find4GBBase();\n\t\tif (!base) {\n\t\t\treturn false;\n\t\t}\n',
+      '\t\tbase = g_arena.Find4GBBase();\n\t\tif (!base) {\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\t\t\tg_arena.ReleaseSpace();  // EmuSuNi: its memory back at once\n'
+      '#endif\n'
+      '\t\t\treturn false;\n\t\t}\n')
+patch('Core/MemMap.cpp',
+      '\t// Should return true...\n\treturn Memory_TryBase(flags);\n',
+      '\t// Should return true...\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\tif (!Memory_TryBase(flags)) {\n'
+      '\t\tERROR_LOG(Log::MemMap, "EmuSuNi: the PSP\'s memory map couldn\'t be set up: its memory given back");\n'
+      '\t\tg_arena.ReleaseSpace();\n'
+      '\t\tbase = nullptr;\n'
+      '\t\treturn false;\n'
+      '\t}\n'
+      '\treturn true;\n'
+      '#else\n'
+      '\treturn Memory_TryBase(flags);\n'
       '#endif\n')
 patch('Core/System.cpp',
       '\tInstallExceptionHandler(&Memory::HandleFault);\n',
@@ -2140,6 +2177,205 @@ for request in ('void UPnP_Add(const char* protocol, unsigned short port, unsign
           '\tif (!upnpServiceRunning)\n'
           '\t\treturn;  // EmuSuNi: no UPnP service to take it (sceNet.cpp)\n'
           '#endif\n')
+
+# --- (01.95, the owner) A game's texture pack: the player's own pictures that the core draws instead of the game's
+# textures (PPSSPP's texture replacement: textures.ini or textures.zip, PNG, DDS - BC1 to BC7 - and KTX2 pictures named
+# after the textures they replace). On only when the app says (src/Emulator.cpp: the game's PSP HD Textures On, the option
+# ppsspp_texture_replacement enabled), only from the app's folders (EMUSUNI_PSP_TEXTURES, src/PspTextures.h: this PS4's
+# textures/psp, textures beside the PSP games...), in the game's own folder there: named as its file
+# (EMUSUNI_PSP_TEXTURES_NAME) or as its disc's ID (ULUS10391, PPSSPP's packs). The PS4's limits:
+#   - a picture over 2048 a side is left out (the game's own texture instead);
+#   - at most 192 MiB of pictures in memory (the app's heap): unused ones let go after 60 s, after 2 s once 3/4 of it is
+#     in use; with all of it in use, a new picture waits (the game's own texture meanwhile) until some are let go;
+#   - each picture loaded at its first use on the core's I/O threads (upstream's), the game never waiting for it.
+# The log: the pack's folder when it starts, and every ~10 s while it is on its pictures in memory, those loaded and those
+# left out (libretro.cpp's EmuSuNiLog). The pack is the player's: never in the PKG, on GitHub or on our server.
+patch('GPU/Common/ReplacedTexture.h',
+      '\tdouble lastUsed = 0.0;\n',
+      '\tdouble lastUsed = 0.0;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\tsize_t emusuniBytes_ = 0;     // EmuSuNi: its pictures\' bytes counted in the PS4\'s budget (ReplacedTexture.cpp)\n'
+      '\tsize_t emusuniReserved_ = 0;  // and what its load in flight holds of it until it is done\n'
+      '#endif\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      'static ReplacedImageType IdentifyMagic(const uint8_t magic[4]) {\n',
+      (r'''#ifdef EMUSUNI_PORT
+// EmuSuNi (scripts/build-psp-core.sh): a texture pack's limits on the PS4 - pictures up to 2048 a side, at most 192 MiB of
+// them in memory (a new one waits while all of it is in use; TextureReplacer::Decimate lets the unused go sooner once 3/4
+// of it is) - and its counts for the log (EmuSuNiTexturePackLine, libretro.cpp's EmuSuNiLog).
+static constexpr int EMUSUNI_PACK_MAX_SIDE = 2048;
+static constexpr size_t EMUSUNI_PACK_BUDGET = (size_t)192 << 20;
+static std::atomic<size_t> g_emusuniPackBytes{0};
+static std::atomic<size_t> g_emusuniPackReserved{0};  // the loads in flight (each its estimate, until it is done)
+static std::atomic<int> g_emusuniPackPictures{0};
+static std::atomic<unsigned> g_emusuniPackLoaded{0}, g_emusuniPackTooBig{0}, g_emusuniPackWaits{0};
+std::atomic<bool> g_emusuniPackOn{false};  // (TextureReplacer.cpp: the pack loaded for this game)
+
+bool EmuSuNiTexturePackPressure() {
+    return g_emusuniPackBytes.load() >= EMUSUNI_PACK_BUDGET / 4 * 3;
+}
+
+static void EmuSuNiTexturePackLetGo(size_t &bytes) {
+    if (bytes) {
+        g_emusuniPackBytes -= bytes;
+        g_emusuniPackPictures--;
+        bytes = 0;
+    }
+}
+
+// The log's line every ~10 s while a pack is on (false: none on).
+bool EmuSuNiTexturePackLine(char *line, size_t size, double seconds) {
+    if (!g_emusuniPackOn.load())
+        return false;
+    const unsigned loaded = g_emusuniPackLoaded.exchange(0), tooBig = g_emusuniPackTooBig.exchange(0);
+    const unsigned waits = g_emusuniPackWaits.exchange(0);
+    snprintf(line, size, "psp: texture pack: %d pictures in memory (%.1f MiB of %d), %u loaded in %.1f s, %u over %d a side "
+        "left out%s", g_emusuniPackPictures.load(), g_emusuniPackBytes.load() / 1048576.0, (int)(EMUSUNI_PACK_BUDGET >> 20),
+        loaded, seconds, tooBig, EMUSUNI_PACK_MAX_SIDE, waits ? "; its memory full: new pictures waited (the game's own textures meanwhile)" : "");
+    return true;
+}
+#endif
+
+''').replace('    ', '\t') + 'static ReplacedImageType IdentifyMagic(const uint8_t magic[4]) {\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      '\t\tlevel.fileRef = nullptr;\n\t}\n}\n\nvoid ReplacedTexture::PurgeIfNotUsedSinceTime(double t) {\n',
+      '\t\tlevel.fileRef = nullptr;\n\t}\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\tEmuSuNiTexturePackLetGo(emusuniBytes_);  // EmuSuNi: out of the PS4\'s budget\n'
+      '#endif\n'
+      '}\n\nvoid ReplacedTexture::PurgeIfNotUsedSinceTime(double t) {\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      '\tdata_.clear();\n\tlevels_.clear();\n\tfmt = Draw::DataFormat::UNDEFINED;\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '\tEmuSuNiTexturePackLetGo(emusuniBytes_);  // EmuSuNi: out of the PS4\'s budget\n'
+      '#endif\n'
+      '\tdata_.clear();\n\tlevels_.clear();\n\tfmt = Draw::DataFormat::UNDEFINED;\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      '\tif (budget < 0.0)\n\t\treturn false;\n',
+      '\tif (budget < 0.0)\n\t\treturn false;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\t{\n'
+      '\t\t// EmuSuNi: the PS4\'s budget, the loads in flight counted (each at its texture 4 times bigger, 64 KiB to 16 MiB, until\n'
+      '\t\t// it is done): when it doesn\'t fit, this one waits (the game\'s own texture meanwhile) until some are let go.\n'
+      '\t\tconst size_t estimate = std::min(std::max((size_t)desc_.w * desc_.h * 4 * 16, (size_t)65536), (size_t)16 << 20);\n'
+      '\t\tif (g_emusuniPackBytes.load() + g_emusuniPackReserved.load() + estimate > EMUSUNI_PACK_BUDGET) {\n'
+      '\t\t\tg_emusuniPackWaits++;\n'
+      '\t\t\treturn false;\n'
+      '\t\t}\n'
+      '\t\temusuniReserved_ = estimate;\n'
+      '\t\tg_emusuniPackReserved += estimate;\n'
+      '\t}\n'
+      '#endif\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      'void ReplacedTexture::Prepare(VFSBackend *vfs) {\n\t_assert_(vfs != nullptr);\n',
+      'void ReplacedTexture::Prepare(VFSBackend *vfs) {\n\t_assert_(vfs != nullptr);\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\t// EmuSuNi: its load\'s estimate given back to the budget when it is done, however it ends (Poll reserved it).\n'
+      '\tstruct EmuSuNiReserved {\n'
+      '\t\tsize_t &bytes;\n'
+      '\t\t~EmuSuNiReserved() {\n'
+      '\t\t\tg_emusuniPackReserved -= bytes;\n'
+      '\t\t\tbytes = 0;\n'
+      '\t\t}\n'
+      '\t} emusuniReserved{emusuniReserved_};\n'
+      '#endif\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      '\t\t\tlevel.fullDataSize = RoundUpTo4(level.fullW) * RoundUpTo4(level.fullH) * blockSize / 16;\n\t\t}\n\t}\n\n'
+      '\tSetState(ReplacementState::ACTIVE);\n',
+      '\t\t\tlevel.fullDataSize = RoundUpTo4(level.fullW) * RoundUpTo4(level.fullH) * blockSize / 16;\n\t\t}\n\t}\n\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\t{\n'
+      '\t\t// EmuSuNi: its pictures counted in the PS4\'s budget.\n'
+      '\t\tsize_t bytes = 0;\n'
+      '\t\tfor (const auto &data : data_)\n'
+      '\t\t\tbytes += data.size();\n'
+      '\t\tEmuSuNiTexturePackLetGo(emusuniBytes_);\n'
+      '\t\temusuniBytes_ = bytes;\n'
+      '\t\tif (bytes) {\n'
+      '\t\t\tg_emusuniPackBytes += bytes;\n'
+      '\t\t\tg_emusuniPackPictures++;\n'
+      '\t\t}\n'
+      '\t\tg_emusuniPackLoaded++;\n'
+      '\t}\n'
+      '#endif\n'
+      '\tSetState(ReplacementState::ACTIVE);\n')
+patch('GPU/Common/ReplacedTexture.cpp',
+      '\t// TODO: We no longer really need to have a split in this function, the upper and lower parts can be merged now.\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '\tif (good && (level.w > EMUSUNI_PACK_MAX_SIDE || level.h > EMUSUNI_PACK_MAX_SIDE)) {\n'
+      '\t\t// EmuSuNi: over the PS4\'s 2048 a side: left out (the game\'s own texture instead).\n'
+      '\t\tif (g_emusuniPackTooBig++ < 10)\n'
+      '\t\t\tWARN_LOG(Log::TexReplacement, "EmuSuNi: %s is %dx%d, over %d a side: left out", filename.c_str(), level.w, level.h,\n'
+      '\t\t\t\tEMUSUNI_PACK_MAX_SIDE);\n'
+      '\t\tgood = false;\n'
+      '\t}\n'
+      '#endif\n'
+      '\t// TODO: We no longer really need to have a split in this function, the upper and lower parts can be merged now.\n')
+patch('GPU/Common/TextureReplacer.cpp',
+      '\t\tbasePath_ = GetSysDirectory(DIRECTORY_TEXTURES) / gameID_;\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '\t\t{\n'
+      '\t\t\t// EmuSuNi: the game\'s pack in the first of the app\'s folders that has one (EMUSUNI_PSP_TEXTURES, src/PspTextures.h:\n'
+      '\t\t\t// \';\' between them): <folder>/<the game\'s file name> (EMUSUNI_PSP_TEXTURES_NAME), else <folder>/<the disc\'s ID>\n'
+      '\t\t\t// (ULUS10391, or ULUS-10391 as the app shows it), else none.\n'
+      '\t\t\tbasePath_ = Path();\n'
+      '\t\t\tconst char *roots = getenv("EMUSUNI_PSP_TEXTURES");\n'
+      '\t\t\tconst char *fileName = getenv("EMUSUNI_PSP_TEXTURES_NAME");\n'
+      '\t\t\tstd::string list = roots ? roots : "";\n'
+      '\t\t\tstd::string named = fileName ? fileName : "";\n'
+      '\t\t\tstd::string dashed = gameID_.size() > 4 ? gameID_.substr(0, 4) + "-" + gameID_.substr(4) : gameID_;\n'
+      '\t\t\tfor (size_t at = 0; replaceEnabled_ && !gameID_.empty() && at < list.size() && basePath_.empty();) {\n'
+      '\t\t\t\tsize_t end = list.find(\';\', at);\n'
+      '\t\t\t\tif (end == std::string::npos)\n'
+      '\t\t\t\t\tend = list.size();\n'
+      '\t\t\t\tconst Path root(list.substr(at, end - at));\n'
+      '\t\t\t\tat = end + 1;\n'
+      '\t\t\t\tfor (const std::string &name : {named, gameID_, dashed}) {\n'
+      '\t\t\t\t\tif (basePath_.empty() && !root.empty() && !name.empty() && File::IsDirectory(root / name))\n'
+      '\t\t\t\t\t\tbasePath_ = root / name;\n'
+      '\t\t\t\t}\n'
+      '\t\t\t}\n'
+      '\t\t\tif (replaceEnabled_ && basePath_.empty())\n'
+      '\t\t\t\tNOTICE_LOG(Log::TexReplacement, "EmuSuNi: HD Textures on, but no folder %s%s%s in %s: the game\'s own textures",\n'
+      '\t\t\t\t\tnamed.c_str(), named.empty() ? "" : " or ", gameID_.c_str(), list.empty() ? "(none given)" : list.c_str());\n'
+      '\t\t}\n'
+      '#else\n'
+      '\t\tbasePath_ = GetSysDirectory(DIRECTORY_TEXTURES) / gameID_;\n'
+      '#endif\n')
+patch('GPU/Common/TextureReplacer.cpp',
+      '\tif (!replaceEnabled_ && wasReplaceEnabled) {\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '\tif (!replaceEnabled_)\n'
+      '\t\tg_emusuniPackOn = false;  // EmuSuNi: the log\'s pack line off (ReplacedTexture.cpp)\n'
+      '#endif\n'
+      '\tif (!replaceEnabled_ && wasReplaceEnabled) {\n')
+patch('GPU/Common/TextureReplacer.cpp',
+      '\t// The ini doesn\'t have to exist for the texture directory or zip to be valid.\n\treturn true;\n',
+      '#ifdef EMUSUNI_PORT\n'
+      '\tif (replaceEnabled_) {\n'
+      '\t\tg_emusuniPackOn = true;\n'
+      '\t\tNOTICE_LOG(Log::TexReplacement, "EmuSuNi: texture pack on from %s (%s): pictures up to 2048 a side, at most 192 MiB of "\n'
+      '\t\t\t"them in memory", basePath_.c_str(), vfsIsZip_ ? "textures.zip" : iniLoaded ? "textures.ini" : "no textures.ini: "\n'
+      '\t\t\t"its hash-named pictures");\n'
+      '\t}\n'
+      '#endif\n'
+      '\t// The ini doesn\'t have to exist for the texture directory or zip to be valid.\n\treturn true;\n')
+patch('GPU/Common/TextureReplacer.cpp',
+      '\t\tage = 90.0 + (1.0 - pressure) * 1710.0;\n\t}\n',
+      '\t\tage = 90.0 + (1.0 - pressure) * 1710.0;\n\t}\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '\t// EmuSuNi: the PS4\'s budget (ReplacedTexture.cpp): pictures unused for 60 s let go, for 2 s once 3/4 of it is in use.\n'
+      '\tif (mode != ReplacerDecimateMode::ALL)\n'
+      '\t\tage = EmuSuNiTexturePackPressure() ? 2.0 : 60.0;\n'
+      '#endif\n')
+patch('GPU/Common/TextureReplacer.cpp',
+      'static const double MAX_CACHE_SIZE = 4.0;\n',
+      'static const double MAX_CACHE_SIZE = 4.0;\n'
+      '#ifdef EMUSUNI_PORT\n'
+      '// EmuSuNi (ReplacedTexture.cpp): the PS4\'s budget for a texture pack\'s pictures, and whether its log line is on.\n'
+      'bool EmuSuNiTexturePackPressure();\n'
+      'extern std::atomic<bool> g_emusuniPackOn;\n'
+      '#endif\n')
 
 # --- Online play: the games' own (infrastructure, through the servers that revived them: PS Rewired's DNS or the
 # game's in infra-dns.json) and ad hoc's (through a PRO ad hoc server and its relay, aemu_postoffice). Off unless the
@@ -3587,6 +3823,9 @@ static void EmuSuNiGpuStats(uint32_t stats[16]) {
       stats[i] = (uint32_t)values[i];
 }
 
+// (01.95) A texture pack's line while one is on (GPU/Common/ReplacedTexture.cpp).
+bool EmuSuNiTexturePackLine(char *line, size_t size, double seconds);
+
 static void EmuSuNiLog(uint64_t frames, double seconds, double msPerTick, const uint32_t *stats, const uint32_t *last) {
    using namespace EmuSuNiTiming;
    if (!log_cb || frames == 0 || seconds <= 0.0)
@@ -3717,6 +3956,9 @@ static void EmuSuNiLog(uint64_t frames, double seconds, double msPerTick, const 
          net[EMUSUNI_NET_ADHOC_OUT] / 1024.0, net[EMUSUNI_NET_ADHOC_IN] / 1024.0);
       log_cb(RETRO_LOG_INFO, "%s\n", line);
    }
+   // (01.95) The texture pack's pictures, while one is on.
+   if (EmuSuNiTexturePackLine(line, sizeof(line), seconds))
+      log_cb(RETRO_LOG_INFO, "%s\n", line);
 }
 
 EmuSuNiRunTimer::~EmuSuNiRunTimer() {

@@ -41,6 +41,12 @@ struct Game
   // the same way: its full name's covers, and its BIOS's zip, a clone's parent zip, a GD-ROM game's disc image.
   std::vector<std::string> cover_names;
   std::vector<std::string> missing;
+  // ((02.02, Biblioteca grande) The file's own size and date (path's: the first disc's of a game on several discs) as
+  // the read found them - kept in the cache too. RetroAchievements' and online play's passes over the library compare
+  // their records with these instead of asking the drive about every file again: Gabriel's 20 844 games took one look
+  // each for RetroAchievements (167 s) and three for online play at every start. 0: not known (ask the drive).
+  uint64_t file_size = 0;
+  int64_t file_time = 0;
 };
 
 bool IsRomName(const std::string& name);
@@ -157,6 +163,8 @@ struct FileFacts
   bool cd_data = false, cd_playstation = false;  // a CD track: a data track (an ISO 9660 volume), a PlayStation disc's
   bool dreamcast = false, psp = false;           // a disc image: a Dreamcast GD-ROM's, a PSP game's
   bool saturn = false;                           // an image whose first sector is a Saturn disc's
+  // ((02.02) with-gamecube) a disc image's header as Dolphin's: 1 a GameCube disc's, 2 a Wii disc's, 0 neither
+  int8_t dolphin = 0;
   bool naomi = false;                            // a NAOMI cartridge image, and its header's names:
   std::string naomi_japan, naomi_usa, naomi_export;
   bool naomi_vertical = false;
@@ -173,8 +181,11 @@ struct ScanProgress
 // Every console's games, as above; with a progress (its games counted up, its stop and pause followed) and the files'
 // contents: what an earlier read learnt of them in, what this one learnt of the files it looked at out (a read stopped
 // before its end keeps the earlier read's others too). The games are the same as without them.
+// ((02.04, Gabriel's 20 000 games) `only` a SystemId: that console's games alone - every console's folders still
+// known, a folder it shares with another read as before (its games the same as a whole read's); the others' counts 0
+// and none of their games; the contents learnt of the other files kept, as a stopped read's.)
 Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places& places, ScanProgress* progress = nullptr,
-              Contents* contents = nullptr);
+              Contents* contents = nullptr, int only = -1);
 // The library's cache (00.85, the menu's data_dir/cache/library.tsv): what the last read found - each console's folder
 // asked for, the places, every game as ScanAll gave it - and what it learnt of the files. A start shows those games at
 // once (made by the same version, the same folders asked for) while its read looks again on a thread (Menu.cpp). One

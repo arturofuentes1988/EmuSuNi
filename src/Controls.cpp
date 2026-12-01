@@ -131,6 +131,22 @@ const std::vector<Binding> DC_BINDINGS = {
     {"fast_forward", "Fast Forward (hold)", "None", false},
     EMUSUNI_MACROS,
 };
+#ifdef EMUSUNI_GAMECUBE
+// The GameCube's pad where DolphinPS4 puts it on the DualShock 4: A on Cross, B on Square, X on Circle, Y on Triangle,
+// Z on R1, its analog L and R triggers on L2 / R2 (src/Emulator.cpp: their pressure), START on Options; the control
+// stick the left stick and the C-stick the right one (libretro/dolphin reads the RetroPad's A as A, B as B, X as X, Y as
+// Y, R as Z and the L2 / R2 pressure as its triggers).
+const std::vector<Binding> GAMECUBE_BINDINGS = {
+    {"gc_a", "A", "Cross", false},          {"gc_b", "B", "Square", false},
+    {"gc_x", "X", "Circle", false},         {"gc_y", "Y", "Triangle", false},
+    {"gc_z", "Z", "R1", false},
+    {"l2", "L Trigger", "L2", false},       {"r2", "R Trigger", "R2", false},
+    {"start", "START", "Options", false},
+    {"dpad", "D-Pad", "D-Pad", true},
+    {"fast_forward", "Fast Forward (hold)", "None", false},
+    EMUSUNI_MACROS,
+};
+#endif
 // The Mega Drive's six-button pad: A, B and C along the bottom (Square, Cross, Circle), X, Y and Z
 // above them (L1, Triangle, R1), MODE on the touchpad. A game for the three-button pad has only A,
 // B, C and START.
@@ -395,6 +411,10 @@ const std::pair<const char*, int> KEY_IDS[] = {
     {"saturn_a", ID_B}, {"saturn_b", ID_A}, {"saturn_c", ID_L}, {"saturn_x", ID_Y},
     {"saturn_y", ID_X}, {"saturn_z", ID_R},
 #endif
+#ifdef EMUSUNI_GAMECUBE
+    // The GameCube's as libretro/dolphin reads the RetroPad: A on A, B on B, X on X, Y on Y, Z on R.
+    {"gc_a", ID_A},    {"gc_b", ID_B},    {"gc_x", ID_X},      {"gc_y", ID_Y},      {"gc_z", ID_R},
+#endif
 };
 
 // The N64's normal layout until 00.30 is dropped once: the core read the buttons another way then
@@ -523,6 +543,15 @@ const std::vector<StickSetting> STICK_SETTINGS = {
     {"left_stick_sensitivity", "Left Stick Sensitivity", 100, 50, 200, 10},
     {"right_stick_sensitivity", "Right Stick Sensitivity", 100, 50, 200, 10},
     {"stick_dead_zone", "Stick Dead Zone", 0, 0, 50, 5},
+    // (02.04, the owner) The N64's: Off / On, off unless chosen (Layout: swap_sticks).
+    {"n64_swap_sticks", "Swap the Sticks", 0, 0, 1, 1, true},
+    // ((02.10, the owner) Each DS4 stick's up/down and left/right turned over: Off / On each, off unless chosen, on the
+    // consoles whose games read sticks (Layout: invert). The N64's Invert Up and Down / Left and Right of 02.04 -
+    // n64_invert_y / n64_invert_x, its control stick's - became the stick that moved it (Load).)
+    {"left_stick_invert_y", "Left Stick: Invert Up and Down", 0, 0, 1, 1, false, true},
+    {"left_stick_invert_x", "Left Stick: Invert Left and Right", 0, 0, 1, 1, false, true},
+    {"right_stick_invert_y", "Right Stick: Invert Up and Down", 0, 0, 1, 1, false, true},
+    {"right_stick_invert_x", "Right Stick: Invert Left and Right", 0, 0, 1, 1, false, true},
 };
 
 int GetStickLocked(const StickSetting& setting, const std::string& game_id, SystemId system)
@@ -544,6 +573,44 @@ int GetStickLocked(const StickSetting& setting, const std::string& game_id, Syst
     return static_cast<int>(std::clamp<long>(number, setting.low, setting.high));
   }
   return setting.fallback;
+}
+
+// (02.02) Turbo (Controls.h): a button's mark kept next to it, and the speed - presses a second, from the slowest (at 60
+// passes a second, down and up 6, 5, 3, 2, 1 passes).
+std::string TurboKey(const Binding& binding)
+{
+  return std::string(binding.key) + "_turbo";
+}
+constexpr const char* TURBO_RATE_KEY = "turbo_rate";
+constexpr int TURBO_RATES[] = {5, 6, 10, 15, 30};
+constexpr int TURBO_RATE_DEFAULT = 15;
+
+// A key's value in the game's section, else in its console's; "" in neither.
+std::string GetValueLocked(const std::string& key, const std::string& game_id, SystemId system)
+{
+  for (const std::string& section : {game_id, GlobalSection(system)})
+  {
+    if (section.empty())
+      continue;
+    auto it = s_sections.find(section);
+    if (it == s_sections.end())
+      continue;
+    auto value = it->second.find(key);
+    if (value != it->second.end())
+      return value->second;
+  }
+  return "";
+}
+
+int TurboRateLocked(const std::string& game_id, SystemId system)
+{
+  const int rate = std::atoi(GetValueLocked(TURBO_RATE_KEY, game_id, system).c_str());
+  for (int allowed : TURBO_RATES)
+  {
+    if (rate == allowed)
+      return rate;
+  }
+  return TURBO_RATE_DEFAULT;  // (none, or not one of them)
 }
 }  // namespace
 
@@ -578,6 +645,8 @@ std::string StickText(const StickSetting& setting, int value)
 {
   if (value == 0 && setting.low == 0)
     return "Off";
+  if (setting.high == 1)
+    return "On";  // (02.04) an Off / On one
   return std::to_string(value) + "%";
 }
 
@@ -585,6 +654,23 @@ std::string StickHelp(size_t index)
 {
   if (index >= STICK_SETTINGS.size())
     return {};
+  const std::string key = STICK_SETTINGS[index].key;
+  if (key == "n64_swap_sticks")
+    return "Left/Right: On, the right stick moves the N64's control stick and the left one does the right one's job.";
+  // ((02.10) the DS4's own sticks, whatever each one moves in the game: with Swap the Sticks too)
+  if (key == "left_stick_invert_y")
+    return "Left/Right: On, the controller's left stick goes down when pushed up and up when pushed down - for all it "
+           "does in the game (as the D-pad, the stylus too). The stick under your left thumb, Swap the Sticks or not.";
+  if (key == "left_stick_invert_x")
+    return "Left/Right: On, the controller's left stick goes right when pushed left and left when pushed right - for "
+           "all it does in the game (as the D-pad, the stylus too). The stick under your left thumb, Swap the Sticks or "
+           "not.";
+  if (key == "right_stick_invert_y")
+    return "Left/Right: On, the controller's right stick goes down when pushed up and up when pushed down - for all it "
+           "does in the game. The stick under your right thumb, Swap the Sticks or not.";
+  if (key == "right_stick_invert_x")
+    return "Left/Right: On, the controller's right stick goes right when pushed left and left when pushed right - for "
+           "all it does in the game. The stick under your right thumb, Swap the Sticks or not.";
   if (std::string(STICK_SETTINGS[index].key) == "stick_dead_zone")
     return "Left/Right: how far from the middle both sticks are taken as untouched, for a stick that drifts. Off: as "
            "it is. Past it, the stick's way counts from there.";
@@ -631,6 +717,47 @@ void TuneSticks(const Layout& layout, OrbisPadData* data)
 {
   TuneStick(&data->leftStick.x, &data->leftStick.y, layout.sensitivity[0], layout.dead_zone);
   TuneStick(&data->rightStick.x, &data->rightStick.y, layout.sensitivity[1], layout.dead_zone);
+  // ((02.10) Each stick's inverts: its middle (128) stays, all the way one side is all the way the other.)
+  const auto flip = [](uint8_t* v) { *v = static_cast<uint8_t>(std::clamp(256 - static_cast<int>(*v), 0, 255)); };
+  if (layout.invert[0][0])
+    flip(&data->leftStick.x);
+  if (layout.invert[0][1])
+    flip(&data->leftStick.y);
+  if (layout.invert[1][0])
+    flip(&data->rightStick.x);
+  if (layout.invert[1][1])
+    flip(&data->rightStick.y);
+}
+
+bool AnalogConsole(SystemId system)
+{
+  switch (system)
+  {
+  case SystemId::N64:
+  case SystemId::PS1:
+  case SystemId::PSP:
+  case SystemId::DC:
+  case SystemId::SATURN:
+  case SystemId::NDS:
+  case SystemId::THREEDS:
+  case SystemId::ARCADE:
+  case SystemId::NAOMI:
+  case SystemId::ATOMISWAVE:
+#ifdef EMUSUNI_VITA
+  case SystemId::VITA:
+#endif
+#ifdef EMUSUNI_GAMECUBE
+  case SystemId::GAMECUBE:
+#endif
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool StickShown(const StickSetting& setting, SystemId system)
+{
+  return (!setting.n64_only || system == SystemId::N64) && (!setting.analog_only || AnalogConsole(system));
 }
 
 const std::vector<Binding>& Bindings(SystemId system)
@@ -693,6 +820,10 @@ const std::vector<Binding>& Bindings(SystemId system)
   case SystemId::MUGEN:
     return MUGEN_BINDINGS;
 #endif
+#ifdef EMUSUNI_GAMECUBE
+  case SystemId::GAMECUBE:
+    return GAMECUBE_BINDINGS;
+#endif
   default:
     return SNES_BINDINGS;
   }
@@ -733,6 +864,42 @@ void Load(const std::string& data_dir)
     version["n64"] = N64_LAYOUT;
     SaveLocked();
   }
+  // ((02.10) The N64's Invert Up and Down / Left and Right of 02.04 (n64_invert_y / x) turned its control stick over
+  // after Swap the Sticks: they become the DS4 stick that moved it - the left one, the right one with the sticks swapped
+  // (the section's own swap, a game's else its console's) - so nothing changes for anyone. A game's section gets both
+  // sticks' written (Off too: its console's don't show through). Another console's (the in-game menu showed them
+  // everywhere, of no use there) just go.)
+  bool moved = false;
+  for (auto& [name, section] : s_sections)
+  {
+    if (name == VERSION_SECTION || (!section.count("n64_invert_y") && !section.count("n64_invert_x")))
+      continue;
+    const bool n64 = name == "n64" || name.rfind("n64/", 0) == 0;
+    if (n64)
+    {
+      std::string swap = section.count("n64_swap_sticks") ? section["n64_swap_sticks"] : std::string();
+      if (swap.empty() && name != "n64" && s_sections.count("n64") && s_sections["n64"].count("n64_swap_sticks"))
+        swap = s_sections["n64"]["n64_swap_sticks"];
+      const bool swapped = std::atoi(swap.c_str()) == 1;
+      for (const char* axis : {"y", "x"})
+      {
+        const auto old = section.find(std::string("n64_invert_") + axis);
+        const bool on = old != section.end() && std::atoi(old->second.c_str()) == 1;
+        if (old == section.end())
+          continue;
+        section[std::string("left_stick_invert_") + axis] = on && !swapped ? "1" : "0";
+        section[std::string("right_stick_invert_") + axis] = on && swapped ? "1" : "0";
+        if (on)
+          LogF("controls: %s's N64 control stick inverted (%s) is now the %s stick's", name.c_str(),
+               std::string(axis) == "y" ? "up/down" : "left/right", swapped ? "right" : "left");
+      }
+    }
+    section.erase("n64_invert_y");
+    section.erase("n64_invert_x");
+    moved = true;
+  }
+  if (moved)
+    SaveLocked();
 }
 
 std::string Get(const Binding& binding, const std::string& game_id, SystemId system)
@@ -768,6 +935,12 @@ void CreateGameProfile(const std::string& game_id, SystemId system)
   }
   for (const StickSetting& setting : STICK_SETTINGS)  // (01.27)
     section[setting.key] = std::to_string(GetStickLocked(setting, "", system));
+  for (const Binding& binding : Bindings(system))  // (02.02) the turbo marks and speed
+  {
+    if (CanTurbo(binding))
+      section[TurboKey(binding)] = GetValueLocked(TurboKey(binding), "", system) == "on" ? "on" : "off";
+  }
+  section[TURBO_RATE_KEY] = std::to_string(TurboRateLocked("", system));
   SaveLocked();
 }
 
@@ -803,12 +976,79 @@ void ResetToDefault(const std::string& game_id, SystemId system)
   }
   for (const StickSetting& setting : STICK_SETTINGS)  // (01.27)
     section[setting.key] = std::to_string(setting.fallback);
+  for (const Binding& binding : Bindings(system))  // (02.02) no turbo, its speed the default
+  {
+    if (CanTurbo(binding))
+      section[TurboKey(binding)] = "off";
+  }
+  section[TURBO_RATE_KEY] = std::to_string(TURBO_RATE_DEFAULT);
   SaveLocked();
 }
 
 bool IsMacro(const Binding& binding)
 {
   return std::string(binding.key).rfind("macro_", 0) == 0;
+}
+
+bool CanTurbo(const Binding& binding)
+{
+  if (binding.stick_group || IsMacro(binding))
+    return false;
+  const std::string key = binding.key;
+  if (key == "turbo_a" || key == "turbo_b")
+    return false;  // (the NES's and the Game Boy's own turbo buttons: their cores')
+  for (const auto& [name, id] : KEY_IDS)
+  {
+    if (key == name)
+      return true;  // (one of the console's buttons; the D-pad's are the D-Pad row's)
+  }
+  return false;
+}
+
+bool GetTurbo(const Binding& binding, const std::string& game_id, SystemId system)
+{
+  std::lock_guard lock(s_mutex);
+  return CanTurbo(binding) && GetValueLocked(TurboKey(binding), game_id, system) == "on";
+}
+
+void SetTurbo(const Binding& binding, bool on, const std::string& game_id, SystemId system)
+{
+  if (!CanTurbo(binding))
+    return;
+  std::lock_guard lock(s_mutex);
+  s_sections[game_id.empty() ? GlobalSection(system) : game_id][TurboKey(binding)] = on ? "on" : "off";
+  SaveLocked();
+}
+
+int GetTurboRate(const std::string& game_id, SystemId system)
+{
+  std::lock_guard lock(s_mutex);
+  return TurboRateLocked(game_id, system);
+}
+
+void SetTurboRate(int rate, const std::string& game_id, SystemId system)
+{
+  std::lock_guard lock(s_mutex);
+  s_sections[game_id.empty() ? GlobalSection(system) : game_id][TURBO_RATE_KEY] = std::to_string(rate);
+  SaveLocked();
+}
+
+int StepTurboRate(int rate, int direction)
+{
+  constexpr int COUNT = static_cast<int>(std::size(TURBO_RATES));
+  int at = 3;  // (15: the default)
+  for (int i = 0; i < COUNT; i++)
+  {
+    if (TURBO_RATES[i] == rate)
+      at = i;
+  }
+  at = ((at + (direction < 0 ? -1 : 1)) % COUNT + COUNT) % COUNT;
+  return TURBO_RATES[at];
+}
+
+std::string TurboRateText(int rate)
+{
+  return std::to_string(rate) + " presses a second";
 }
 
 std::string MacroPresses(const Binding& binding, const std::string& game_id, SystemId system)
@@ -958,6 +1198,7 @@ Layout LayoutFor(const std::string& game_id, SystemId system)
   std::lock_guard lock(s_mutex);
   std::string dpad;
   size_t macros = 0;
+  uint32_t turbo_bits[16] = {}, steady_bits[16] = {};  // (02.02) per joypad id: its rows' bits, in turbo or not
   for (const Binding& binding : Bindings(system))
   {
     const std::string key = binding.key, value = GetLocked(binding, game_id, system);
@@ -975,12 +1216,28 @@ Layout LayoutFor(const std::string& game_id, SystemId system)
       if (trigger && presses)
         layout.macros[macros++] = {trigger, presses};
     }
+    const bool turbo = CanTurbo(binding) && GetValueLocked(TurboKey(binding), game_id, system) == "on";  // (02.02)
     for (const auto& [name, id] : KEY_IDS)
     {
-      if (key == name)
-        layout.button_mask[id] |= MaskOf(value);
+      if (key != name)
+        continue;
+      layout.button_mask[id] |= MaskOf(value);
+      (turbo ? turbo_bits[id] : steady_bits[id]) |= MaskOf(value);
     }
   }
+  // (02.02) Turbo: a button's bits in turbo - unless a row not in turbo presses that button with them too - and the
+  // speed (TurboDown: down turbo_frames passes, up as many).
+  int turbo_buttons = 0;
+  for (int id = 0; id < 16; id++)
+  {
+    layout.turbo_mask[id] = turbo_bits[id] & ~steady_bits[id];
+    turbo_buttons += layout.turbo_mask[id] != 0 ? 1 : 0;
+  }
+  const int turbo_rate = TurboRateLocked(game_id, system);
+  layout.turbo_frames = std::max(1, 30 / turbo_rate);
+  if (turbo_buttons > 0)
+    LogF("controls: turbo on %d button(s) for %s, %d presses a second (down and up %d passes)", turbo_buttons,
+         game_id.empty() ? GetSystem(system).key : game_id.c_str(), turbo_rate, layout.turbo_frames);
   layout.dpad = dpad != "Left Stick";
   layout.left_stick = dpad != "D-Pad";
   // (01.27) The sticks' sensitivity and dead zone.
@@ -991,6 +1248,26 @@ Layout LayoutFor(const std::string& game_id, SystemId system)
     LogF("controls: the sticks for %s: sensitivity %d%% left, %d%% right, dead zone %d%%",
          game_id.empty() ? GetSystem(system).key : game_id.c_str(), layout.sensitivity[0], layout.sensitivity[1],
          layout.dead_zone);
+  // (02.04) The N64's sticks swapped (src/Emulator.cpp); the N64's only.
+  if (system == SystemId::N64)
+  {
+    layout.swap_sticks = GetStickLocked(STICK_SETTINGS[3], game_id, system) == 1;
+    if (layout.swap_sticks)
+      LogF("controls: the N64's sticks for %s swapped", game_id.empty() ? GetSystem(system).key : game_id.c_str());
+  }
+  // ((02.10) Each DS4 stick's inverts (TuneSticks), on the consoles whose games read sticks.)
+  if (AnalogConsole(system))
+  {
+    layout.invert[0][1] = GetStickLocked(STICK_SETTINGS[4], game_id, system) == 1;
+    layout.invert[0][0] = GetStickLocked(STICK_SETTINGS[5], game_id, system) == 1;
+    layout.invert[1][1] = GetStickLocked(STICK_SETTINGS[6], game_id, system) == 1;
+    layout.invert[1][0] = GetStickLocked(STICK_SETTINGS[7], game_id, system) == 1;
+    if (layout.invert[0][0] || layout.invert[0][1] || layout.invert[1][0] || layout.invert[1][1])
+      LogF("controls: the sticks for %s inverted: left %s%s, right %s%s",
+           game_id.empty() ? GetSystem(system).key : game_id.c_str(), layout.invert[0][1] ? "up/down " : "",
+           layout.invert[0][0] ? "left/right" : "", layout.invert[1][1] ? "up/down " : "",
+           layout.invert[1][0] ? "left/right" : "");
+  }
   // A D-pad direction bound to a button (Pad N...) still works as the D-pad too.
   // A macro's button does the macro only (IsMacro).
   for (const Layout::Macro& macro : layout.macros)
@@ -1004,7 +1281,7 @@ Layout LayoutFor(const std::string& game_id, SystemId system)
   return layout;
 }
 
-uint16_t PadButtons(const Layout& layout, const OrbisPadData& data)
+uint16_t PadButtons(const Layout& layout, const OrbisPadData& data, uint32_t pass)
 {
   uint16_t out = 0;
   uint32_t buttons = data.buttons | StickBits(data);  // (00.90: the sticks' directions, STICK_BITS)
@@ -1017,9 +1294,12 @@ uint16_t PadButtons(const Layout& layout, const OrbisPadData& data)
       pressed |= macro.presses;
   }
   buttons = (buttons & ~triggers) | pressed;
+  // ((02.02) A button in turbo: down only in its turbo's down passes while held.)
+  const bool turbo_down = TurboDown(layout, pass);
   for (int id : {ID_B, ID_A, ID_Y, ID_X, ID_L, ID_R, ID_START, ID_SELECT, ID_L2, ID_R2, ID_L3, ID_R3})
   {
-    if (layout.button_mask[id] && (buttons & layout.button_mask[id]))
+    const uint32_t steady = layout.button_mask[id] & ~layout.turbo_mask[id];
+    if ((buttons & steady) || (turbo_down && (buttons & layout.turbo_mask[id])))
       out |= 1u << id;
   }
   if (layout.dpad)

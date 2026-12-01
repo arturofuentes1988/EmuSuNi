@@ -28,6 +28,9 @@ void DrawWaiting(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::strin
 // input delay under them). Its bottom.
 float DrawLatencyBar(ImDrawList* dl, ImFont* regular, ImFont* bold, const std::vector<Netplay::PlayerView>& players,
                      ImVec2 corner, int delay, float alpha);
+// ((02.04, Gabriel) A player's number as the menus show it beside its nickname: "P2", "P2-P3" with two controllers
+// (PS4Lang's "P": the player's letter in this language); "" without ports.
+std::string PortsText(int first_port, int ports);
 // A connection's quality as four bars (from `at`, `h` tall), lit by it - good 4, fair 3, bad 2 (1 over 250 ms), none
 // while not known - in its colour.
 void DrawBars(ImDrawList* dl, ImVec2 at, float h, int quality, int ping_ms, float alpha);
