@@ -30536,7 +30536,7 @@ void Menu::Impl::DrawWheelGames(ImDrawList* dl, float alpha, int c)
   MenuWheel::HoleLayout in_hole;
   if (framed)
   {
-    in_hole = MenuWheel::LayoutInHole(MenuWheel::HoleOnPage(m_art_hole, m_art_w, m_art_h));
+    in_hole = MenuWheel::LayoutInHole(MenuWheel::HoleOnPage(m_art_hole, m_art_w, m_art_h), layout);
     screen.p0 = in_hole.screen0;
     screen.p1 = in_hole.screen1;
     if (in_hole.card_in)

@@ -717,10 +717,12 @@ struct Hole
 {
   bool found = false;
   float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;  // in the picture, 0 to 1
-  // In 16 bands of its height: from where to where it is see-through from its middle out (an adornment of the picture
-  // coming into the hole there: no text under it).
-  static constexpr int BANDS = 16;
-  float left[BANDS] = {}, right[BANDS] = {};
+  // ((00.27, «Rueda hueco SNES/GC») Where the picture is drawn for real (alpha 96 or more), on the same grid: the
+  // card goes where its rows are clear of it - an adornment coming into the hole -, a speck or a faint haze left in
+  // the hole not counting. gw x gh cells, each cell_u x cell_v of the picture.)
+  int gw = 0, gh = 0;
+  float cell_u = 0.0f, cell_v = 0.0f;
+  std::vector<uint8_t> drawn;
 };
 inline Hole FindHole(const uint8_t* rgba, uint32_t w, uint32_t h)
 {
@@ -730,14 +732,17 @@ inline Hole FindHole(const uint8_t* rgba, uint32_t w, uint32_t h)
   const uint32_t step = std::max(1u, w / 240);
   const int gw = static_cast<int>(w / step), gh = static_cast<int>(h / step);
   std::vector<uint8_t> clear(static_cast<size_t>(gw) * static_cast<size_t>(gh), 0);
+  std::vector<uint8_t> drawn(clear.size(), 0);
   bool any = false;
   for (int y = 0; y < gh; y++)
   {
     for (int x = 0; x < gw; x++)
     {
-      const size_t at = (static_cast<size_t>(y) * step * w + static_cast<size_t>(x) * step) * 4 + 3;
-      clear[static_cast<size_t>(y) * static_cast<size_t>(gw) + static_cast<size_t>(x)] = rgba[at] < 24 ? 1 : 0;
-      any = any || rgba[at] < 24;
+      const uint8_t alpha = rgba[(static_cast<size_t>(y) * step * w + static_cast<size_t>(x) * step) * 4 + 3];
+      const size_t cell = static_cast<size_t>(y) * static_cast<size_t>(gw) + static_cast<size_t>(x);
+      clear[cell] = alpha < 24 ? 1 : 0;
+      drawn[cell] = alpha >= 96 ? 1 : 0;
+      any = any || alpha < 24;
     }
   }
   if (!any)
@@ -784,61 +789,108 @@ inline Hole FindHole(const uint8_t* rgba, uint32_t w, uint32_t h)
   if (best < bw * bh * 3 / 4 || bw * 5 < gw || bh * 5 < gh)
     return hole;
   hole.found = true;
-  const int mid = (bx0 + bx1) / 2;
-  for (int band = 0; band < Hole::BANDS; band++)
-  {
-    const int r0 = by0 + bh * band / Hole::BANDS, r1 = std::max(r0 + 1, by0 + bh * (band + 1) / Hole::BANDS);
-    int lo = bx0, hi = bx1;
-    bool rows = false;
-    for (int y = r0; y < r1 && y < gh; y++)
-    {
-      if (clear[static_cast<size_t>(y) * static_cast<size_t>(gw) + static_cast<size_t>(mid)] == 0)
-        continue;  // (its middle not see-through: the hole's ragged edge, not in it)
-      rows = true;
-      int l = mid, r = mid;
-      while (l > bx0 && clear[static_cast<size_t>(y) * static_cast<size_t>(gw) + static_cast<size_t>(l - 1)] != 0)
-        l--;
-      while (r < bx1 && clear[static_cast<size_t>(y) * static_cast<size_t>(gw) + static_cast<size_t>(r + 1)] != 0)
-        r++;
-      lo = std::max(lo, l);
-      hi = std::min(hi, r);
-    }
-    if (!rows)
-      lo = hi = mid;
-    hole.left[band] = static_cast<float>(lo) * static_cast<float>(step) / static_cast<float>(w);
-    hole.right[band] = std::min(1.0f, static_cast<float>(hi + 1) * static_cast<float>(step) / static_cast<float>(w));
-  }
   hole.x0 = static_cast<float>(bx0) * static_cast<float>(step) / static_cast<float>(w);
   hole.y0 = static_cast<float>(by0) * static_cast<float>(step) / static_cast<float>(h);
   hole.x1 = std::min(1.0f, static_cast<float>(bx1 + 1) * static_cast<float>(step) / static_cast<float>(w));
   hole.y1 = std::min(1.0f, static_cast<float>(by1 + 1) * static_cast<float>(step) / static_cast<float>(h));
+  hole.gw = gw;
+  hole.gh = gh;
+  hole.cell_u = static_cast<float>(step) / static_cast<float>(w);
+  hole.cell_v = static_cast<float>(step) / static_cast<float>(h);
+  hole.drawn = std::move(drawn);
   return hole;
 }
-// The hole on the page (as the background is drawn: cropped to 16:9), with its bands' see-through spans.
+// The hole on the page (as the background is drawn: cropped to 16:9), and the way back to its picture's grid.
 struct PageHole
 {
   ImVec2 p0, p1;
-  float left[Hole::BANDS] = {}, right[Hole::BANDS] = {};
+  const Hole* hole = nullptr;
+  ImVec2 uv0, uv1;
 };
 inline PageHole HoleOnPage(const Hole& hole, float w, float h)
 {
-  ImVec2 uv0, uv1;
-  OwnBackgroundUv(w, h, &uv0, &uv1);
+  PageHole page;
+  OwnBackgroundUv(w, h, &page.uv0, &page.uv1);
+  const ImVec2 uv0 = page.uv0, uv1 = page.uv1;
   const auto x = [&](float u) { return std::clamp((u - uv0.x) / (uv1.x - uv0.x), 0.0f, 1.0f) * 1920.0f; };
   const auto y = [&](float v) { return std::clamp((v - uv0.y) / (uv1.y - uv0.y), 0.0f, 1.0f) * 1080.0f; };
-  PageHole page;
   page.p0 = ImVec2(x(hole.x0), y(hole.y0));
   page.p1 = ImVec2(x(hole.x1), y(hole.y1));
-  for (int band = 0; band < Hole::BANDS; band++)
-  {
-    page.left[band] = x(hole.left[band]);
-    page.right[band] = x(hole.right[band]);
-  }
+  page.hole = &hole;
   return page;
 }
-// What goes in the hole: the screen at its top and the card under it (its description in 3 lines, 2 if less room) when
-// there is room for both (a screen 300 tall at least, the card about 300, 640 wide); else the screen alone, filling it -
-// the card in its usual place (a template-made background's hole is the screen's own place).
+// ((00.27) Between x0 and x1 of the page, in the rows y0 to y1: the widest run of columns clear of the picture - in
+// each, the picture drawn in 6% of the rows at most (an adornment's tip, a speck), a lone column between clear ones
+// forgiven. Its page span in *left, *right; false: none.)
+inline bool ClearRun(const PageHole& page, float x0, float x1, float y0, float y1, float* left, float* right)
+{
+  const Hole* hole = page.hole;
+  if (!hole || hole->gw <= 0 || hole->drawn.empty())
+  {
+    *left = x0;
+    *right = x1;
+    return x1 > x0;
+  }
+  const float du = (page.uv1.x - page.uv0.x) / 1920.0f, dv = (page.uv1.y - page.uv0.y) / 1080.0f;
+  const auto col = [&](float x) { return static_cast<int>(std::floor((page.uv0.x + x * du) / hole->cell_u)); };
+  const auto row = [&](float y) { return static_cast<int>(std::floor((page.uv0.y + y * dv) / hole->cell_v)); };
+  const auto page_x = [&](int c) { return (static_cast<float>(c) * hole->cell_u - page.uv0.x) / du; };
+  const int c0 = std::clamp(col(x0), 0, hole->gw - 1), c1 = std::clamp(col(x1) - 1, 0, hole->gw - 1);
+  const int r0 = std::clamp(row(y0), 0, hole->gh - 1), r1 = std::clamp(row(y1), 0, hole->gh - 1);
+  if (c1 < c0 || r1 < r0)
+    return false;
+  std::vector<uint8_t> ok(static_cast<size_t>(c1 - c0 + 1), 0);
+  for (int c = c0; c <= c1; c++)
+  {
+    int count = 0;
+    for (int r = r0; r <= r1; r++)
+      count += hole->drawn[static_cast<size_t>(r) * static_cast<size_t>(hole->gw) + static_cast<size_t>(c)];
+    ok[static_cast<size_t>(c - c0)] = count * 100 <= (r1 - r0 + 1) * 6 ? 1 : 0;
+  }
+  for (size_t i = 1; i + 1 < ok.size(); i++)
+  {
+    if (ok[i] == 0 && ok[i - 1] == 1 && ok[i + 1] == 1)
+      ok[i] = 2;
+  }
+  int best0 = -1, best1 = -2;
+  for (int i = 0; i < static_cast<int>(ok.size());)
+  {
+    if (ok[static_cast<size_t>(i)] == 0)
+    {
+      i++;
+      continue;
+    }
+    int j = i;
+    while (j + 1 < static_cast<int>(ok.size()) && ok[static_cast<size_t>(j + 1)] != 0)
+      j++;
+    if (j - i > best1 - best0)
+    {
+      best0 = i;
+      best1 = j;
+    }
+    i = j + 1;
+  }
+  if (best0 < 0)
+    return false;
+  *left = std::max(x0, page_x(c0 + best0));
+  *right = std::min(x1, page_x(c0 + best1 + 1));
+  return *right > *left;
+}
+// The dark plate behind the card in its usual place (DrawCardPlate's).
+inline void CardPlateRect(Layout layout, ImVec2* p0, ImVec2* p1)
+{
+  const Frame f = FrameOf(layout);
+  *p0 = ImVec2(f.card.x - 14.0f, f.card.y - 10.0f);
+  *p1 = ImVec2(f.card.x + f.card_w + 14.0f, layout == Layout::Vertical ? 958.0f : 580.0f);
+}
+// What goes in the hole, in the part of it the page leaves free (under the top bar, over the buttons' line, beside the
+// wheel's logos: Vertical, right of them; Carousel, over them and under the icon and counter's line):
+// - a hole that does not reach the card's usual place (a template-made background's: the screen's own place): the
+//   screen fills it, the card in its usual place;
+// - else the screen and the card both in it, the card where its rows are clear of the picture: under the screen
+//   (Vertical first; raised a little if the hole's bottom is taken) or beside it, on its right (Carousel first); its
+//   description in 3 lines, 2 if less room; 560 wide at least (its buttons fit: their icons alone if need be);
+// - else the card in its usual place and the screen in the biggest part of the hole beside its plate, never under it.
 struct HoleLayout
 {
   ImVec2 screen0, screen1;
@@ -847,39 +899,92 @@ struct HoleLayout
   float card_w = 0.0f;
   int lines = 3;
 };
-inline HoleLayout LayoutInHole(const PageHole& hole)
+inline HoleLayout LayoutInHole(const PageHole& hole, Layout layout)
 {
-  const ImVec2 h0 = hole.p0, h1 = hole.p1;
+  constexpr float PAD = 20.0f, GAP = 18.0f, SCREEN_MIN = 300.0f, CARD_BASE = 238.0f, LINE = 28.0f, CARD_MIN = 560.0f,
+                  CARD_MOST = 1060.0f, SIDE_SCREEN_MIN = 380.0f;
+  const bool vertical = layout == Layout::Vertical;
+  ImVec2 h0 = hole.p0, h1 = hole.p1;
+  h0.y = std::max(h0.y, vertical ? 128.0f : 236.0f);
+  h1.y = std::min(h1.y, vertical ? 962.0f : 664.0f);
+  if (vertical)
+    h0.x = std::max(h0.x, 660.0f);
   HoleLayout out;
   out.screen0 = h0;
   out.screen1 = h1;
-  constexpr float PAD = 20.0f, GAP = 18.0f, SCREEN_MIN = 300.0f, CARD_BASE = 238.0f, LINE = 28.0f;
-  const float room = h1.y - h0.y - PAD * 2.0f;
-  if (h1.x - h0.x - PAD * 2.0f < 640.0f || room < SCREEN_MIN + GAP + CARD_BASE + LINE * 2.0f)
-    return out;
-  const int lines = room >= SCREEN_MIN + GAP + CARD_BASE + LINE * 3.0f ? 3 : 2;
-  const float card_h = CARD_BASE + LINE * static_cast<float>(lines);
-  const float card_top = h1.y - PAD - card_h;
-  // The card's rows: where they are see-through all the way (no text under the picture's adornments).
-  float left = h0.x, right = h1.x;
-  for (int band = 0; band < Hole::BANDS; band++)
+  ImVec2 plate0, plate1;
+  CardPlateRect(layout, &plate0, &plate1);
+  if (h1.x <= h0.x || h1.y <= h0.y)
   {
-    const float b0 = h0.y + (h1.y - h0.y) * static_cast<float>(band) / Hole::BANDS;
-    const float b1 = h0.y + (h1.y - h0.y) * static_cast<float>(band + 1) / Hole::BANDS;
-    if (b1 > card_top - 8.0f && b0 < h1.y - PAD)
+    out.screen0 = hole.p0;
+    out.screen1 = hole.p1;
+    return out;
+  }
+  if (h1.x <= plate0.x || h0.x >= plate1.x || h1.y <= plate0.y + 10.0f || h0.y >= plate1.y)
+    return out;  // (the card's usual place is free)
+  const float room = h1.y - h0.y - PAD * 2.0f, wide = h1.x - h0.x - PAD * 2.0f;
+  // Under the screen.
+  const auto stacked = [&]() {
+    if (wide < CARD_MIN + 12.0f || room < SCREEN_MIN + GAP + CARD_BASE + LINE * 2.0f)
+      return false;
+    const int lines = room >= SCREEN_MIN + GAP + CARD_BASE + LINE * 3.0f ? 3 : 2;
+    const float card_h = CARD_BASE + LINE * static_cast<float>(lines);
+    for (float lift = 0.0f;; lift += 24.0f)
     {
-      left = std::max(left, hole.left[band]);
-      right = std::min(right, hole.right[band]);
+      const float bottom = h1.y - PAD - lift, top = bottom - card_h;
+      if (top - GAP - (h0.y + PAD) < SCREEN_MIN)
+        return false;
+      float left = 0.0f, right = 0.0f;
+      if (!ClearRun(hole, h0.x, h1.x, top - 8.0f, bottom + 4.0f, &left, &right) ||
+          right - left - PAD * 2.0f - 12.0f < CARD_MIN)
+        continue;
+      out.card_in = true;
+      out.lines = lines;
+      out.screen0 = ImVec2(h0.x + PAD, h0.y + PAD);
+      out.screen1 = ImVec2(h1.x - PAD, top - GAP);
+      out.card = ImVec2(left + PAD + 6.0f, top + 10.0f);
+      out.card_w = std::min(CARD_MOST, right - left - PAD * 2.0f - 12.0f);
+      return true;
+    }
+  };
+  // Beside it, on its right.
+  const auto beside = [&]() {
+    const int lines = room >= CARD_BASE + LINE * 3.0f ? 3 : 2;
+    const float card_h = CARD_BASE + LINE * static_cast<float>(lines);
+    if (room < std::max(card_h, 240.0f) || wide < SIDE_SCREEN_MIN + GAP + CARD_MIN + 12.0f)
+      return false;
+    const float top = h0.y + PAD;
+    float left = 0.0f, right = 0.0f;
+    if (!ClearRun(hole, h0.x + PAD + SIDE_SCREEN_MIN + GAP, h1.x, top - 8.0f, top + card_h + 4.0f, &left, &right) ||
+        right - left - PAD - 12.0f < CARD_MIN)
+      return false;
+    const float card_w = std::min({CARD_MOST, right - left - PAD - 12.0f, std::max(CARD_MIN, wide * 0.56f)});
+    out.card_in = true;
+    out.lines = lines;
+    out.card = ImVec2(right - PAD - card_w, top + 6.0f);
+    out.card_w = card_w;
+    out.screen0 = ImVec2(h0.x + PAD, h0.y + PAD);
+    out.screen1 = ImVec2(out.card.x - 6.0f - GAP, h1.y - PAD);
+    return true;
+  };
+  if (vertical ? stacked() || beside() : beside() || stacked())
+    return out;
+  // The card in its usual place: the screen in the biggest part of the hole beside its plate (300 x 170 at least).
+  const ImVec2 parts[4][2] = {{h0, ImVec2(h1.x, std::min(h1.y, plate0.y - GAP))},
+                              {ImVec2(h0.x, std::max(h0.y, plate1.y + GAP)), h1},
+                              {h0, ImVec2(std::min(h1.x, plate0.x - GAP), h1.y)},
+                              {ImVec2(std::max(h0.x, plate1.x + GAP), h0.y), h1}};
+  float best = 0.0f;
+  for (const auto& part : parts)
+  {
+    const float pw = part[1].x - part[0].x, ph = part[1].y - part[0].y;
+    if (pw >= 300.0f && ph >= 170.0f && pw * ph > best)
+    {
+      best = pw * ph;
+      out.screen0 = part[0];
+      out.screen1 = part[1];
     }
   }
-  if (right - left - PAD * 2.0f < 640.0f)
-    return out;  // (too little clear room for the card: the screen alone in the hole)
-  out.card_in = true;
-  out.lines = lines;
-  out.screen0 = ImVec2(h0.x + PAD, h0.y + PAD);
-  out.screen1 = ImVec2(h1.x - PAD, card_top - GAP);
-  out.card = ImVec2(left + PAD + 6.0f, card_top + 10.0f);
-  out.card_w = right - left - PAD * 2.0f - 12.0f;
   return out;
 }
 // The background as the frame, over what is in its hole: the picture as it is, the wheel's side darker.
@@ -905,10 +1010,9 @@ inline void DrawCardPlate(ImDrawList* dl, Layout layout, float a)
 {
   if (a <= 0.004f)
     return;
-  const Frame f = FrameOf(layout);
-  const float bottom = layout == Layout::Vertical ? 958.0f : 580.0f;
-  dl->AddRectFilled(ImVec2(f.card.x - 14.0f, f.card.y - 10.0f), ImVec2(f.card.x + f.card_w + 14.0f, bottom),
-                    MS::Col(0x05051A, 0.58f * a), 18.0f);
+  ImVec2 p0, p1;
+  CardPlateRect(layout, &p0, &p1);
+  dl->AddRectFilled(p0, p1, MS::Col(0x05051A, 0.58f * a), 18.0f);
 }
 // A character standing between the wheel and the screen (Vertical), its feet on the buttons' line, 760 tall at most,
 // never over the screen's frame; drawn before the logos - the wheel's side darkened over it so they read.

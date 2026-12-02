@@ -16,6 +16,29 @@ version 00.23.
 
 **Public release v00.26 (2026-12-01)** gathers the test builds 01.94 to 02.15 (the section below), packaged as version 00.26.
 
+**Public release v00.27 (2026-12-02)** is v00.26 with the PlayStation's and the Nintendo 64's online play and the
+Wheel's see-through backgrounds fixed (the section below).
+
+## 00.27 (public release, 2026-12-02)
+
+v00.26's source with two changes, built with `with-saturn`, `with-gblink`, `with-openbor`, `with-vita-nokeys`,
+`with-gamecube` and the new `with-online-public` (not `with-online-testers`).
+
+- **PlayStation and Nintendo 64 online, public** (src/Netplay.cpp, src/Netplay.h, src/NetplayProtocol.h,
+  CMakeLists.txt, scripts/build.sh): `with-online-public` turns the PS1's and the N64's online play on in a public
+  package, with the testers' factory values of 02.15 (a rollback of 2 frames on both; for the PS1 its software
+  renderer for the rollback, a state every 2 frames and its own fast states; rollback-lean, delay-margins,
+  rollback-smooth and spectators). No Test Options menu and none of the GameCube's testers-only speed switches;
+  netplay.ini's test values aren't read. NET_LEVEL_HISTORY: the PS1 and the N64 published from 00.27; no console's
+  NetLevel changed. A v00.25 is told it needs 00.27; the testers' 02.15 and v00.27 play together.
+- **Wheel: see-through backgrounds** (src/MenuWheel.h, src/Menu.cpp, assets/xmb/plantilla-rueda/medidas.txt): the
+  hole was found, but the room for the game's card was measured from the hole's middle by its worst row, so a stray
+  opaque speck or an adornment's edge left it too short: the screen filled the hole and the card fell back to its
+  usual place over it. FindHole now keeps where the picture is really drawn (alpha 96 or more) and finds the clean
+  columns with a tolerance. Vertical wheel: the card under the screen, in the clean part (higher past an adornment,
+  else beside the screen); carousel: the screen on the left, the card on the right, between the icon's line and the
+  logos. A background made with the template stays as before.
+
 ## 00.26 (public release, 2026-12-01)
 
 The first public release since 00.25: **the test builds 01.94 to 02.15** (01.94 to 01.97: friends and Connected, the

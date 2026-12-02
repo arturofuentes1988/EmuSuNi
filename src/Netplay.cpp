@@ -7924,6 +7924,16 @@ constexpr bool TESTERS_BUILD = true;
 #else
 constexpr bool TESTERS_BUILD = false;
 #endif
+// ((00.27, the owner: "Pero la idea era si dejar el online" - 00.26 was published without them) A public build with PS1
+// and N64 online on: scripts/build.sh with-online-public, the define EMUSUNI_ONLINE_PUBLIC for this file only. Their
+// matches as the testers' PKG's factory values (TestOptions' defaults, the switches on) - not its Test Options, nor
+// the GameCube's testers' switches (TestersBuild stays false); the switch's file and the PC's variables over them.
+#ifdef EMUSUNI_ONLINE_PUBLIC
+constexpr bool ONLINE_PUBLIC = true;
+#else
+constexpr bool ONLINE_PUBLIC = false;
+#endif
+constexpr bool FACTORY_ON = TESTERS_BUILD || ONLINE_PUBLIC;  // (PS1 and N64 online on from the factory)
 
 bool TestersConsole(const std::string& key)
 {
@@ -7953,7 +7963,7 @@ bool TestersOnline()
     struct stat st;
     const char* env = std::getenv("EMUSUNI_ONLINE_TESTERS");
     const bool by_env = env && std::atoi(env) != 0, by_file = stat("/data/EmuSuNi/online-testers", &st) == 0;
-    const int is = by_env || by_file || TESTERS_BUILD ? 1 : 0;
+    const int is = by_env || by_file || FACTORY_ON ? 1 : 0;
     // ((02.00) A line "ps1-rollback=N" in that file (1 to 4; on the PC EMUSUNI_PS1_ROLLBACK=N): the PS1's matches this
     // console hosts roll back up to N frames - a test on the PS4 (RulesFor); none: delay-based.)
     // ((02.02) And "rollback-save-every=K" (2 to 4: a state every K frames) and "rollback-dark=1" (the frames a rollback
@@ -7963,13 +7973,14 @@ bool TestersOnline()
     // prueben todo. así que deja todo activado") This testers' build: all on from the factory (Online Settings' Test
     // Options may change them); a public one: all off. The switch's file and the PC's variables over both.)
     int rollback = 0, save_every = 0, ps1_every = 1, dark = 0, software = 0;  // (save_every: every console's; 0 none)
-    int lean = TESTERS_BUILD ? 1 : 0;  // ((02.04) "rollback-lean": the testers' build's, on)
-    int margins = TESTERS_BUILD ? 1 : 0;  // ((02.07) "delay-margins": the testers' build's, on)
-    int smooth = TESTERS_BUILD ? 1 : 0;   // ((02.07) "rollback-smooth": the testers' build's, on)
+    // ((00.27) The public build with-online-public: the same as the testers' build's, FACTORY_ON.)
+    int lean = FACTORY_ON ? 1 : 0;  // ((02.04) "rollback-lean": the testers' build's, on)
+    int margins = FACTORY_ON ? 1 : 0;  // ((02.07) "delay-margins": the testers' build's, on)
+    int smooth = FACTORY_ON ? 1 : 0;   // ((02.07) "rollback-smooth": the testers' build's, on)
     int n64 = 0;  // ((02.07) "n64-rollback=N": the N64's, 0 to 4 frames - the testers' build's, Test Options' (2)
-    int ps1_fast = TESTERS_BUILD ? 1 : 0;  // ((02.07) "ps1-fast-states": the testers' build's, on
+    int ps1_fast = FACTORY_ON ? 1 : 0;  // ((02.07) "ps1-fast-states": the testers' build's, on
     // ((02.09) "n64-watch", "ps1-watch": their rooms may be watched - the testers' build's, on)
-    int n64_watch = TESTERS_BUILD ? 1 : 0, ps1_watch = TESTERS_BUILD ? 1 : 0;
+    int n64_watch = FACTORY_ON ? 1 : 0, ps1_watch = FACTORY_ON ? 1 : 0;
     if (TESTERS_BUILD)
     {
       n64 = s_menu_n64_rollback;
@@ -7977,6 +7988,17 @@ bool TestersOnline()
       ps1_every = s_menu_save_every;
       dark = s_menu_dark;
       software = s_menu_software;
+    }
+    else if (ONLINE_PUBLIC)
+    {
+      // ((00.27) No Test Options here: their factory values, whatever netplay.ini's test_* keys say (a testers' PKG
+      // installed before may have left them).)
+      const TestOptions factory;
+      n64 = factory.n64_rollback;
+      rollback = factory.ps1_rollback;
+      ps1_every = factory.save_every;
+      dark = factory.dark ? 1 : 0;
+      software = factory.ps1_software ? 1 : 0;
     }
     if (const char* forced = std::getenv("EMUSUNI_PS1_ROLLBACK"))
       rollback = std::atoi(forced);
@@ -8061,6 +8083,9 @@ bool TestersOnline()
                                       "/data/EmuSuNi/online-testers over them" :
                                       "this testers' build: all on from the factory, Online Settings' Test Options may "
                                       "change them") :
+           ONLINE_PUBLIC ? (by_file ? "this public build with PS1 and N64 online: the testers' factory values, "
+                                      "/data/EmuSuNi/online-testers over them" :
+                                      "this public build with PS1 and N64 online: the testers' factory values") :
                            "a public build: all off unless /data/EmuSuNi/online-testers or this PC's EMUSUNI_* say",
            rollback, rollback > 0 ? "" : " (delay-based)", software ? "on" : "off",
            dark ? "undrawn where the match stays the same" : "drawn", ps1_every, save_every > 0 ? save_every : 1,
@@ -8078,8 +8103,10 @@ bool TestersOnline()
            by_env    ? "on for testers (EMUSUNI_ONLINE_TESTERS)" :
            by_file   ? (TESTERS_BUILD ? "on for testers (this testers' build, with-online-testers; and "
                                         "/data/EmuSuNi/online-testers)" :
+                        ONLINE_PUBLIC ? "on (this public build, with-online-public; and /data/EmuSuNi/online-testers)" :
                                         "on for testers (/data/EmuSuNi/online-testers)") :
-                       "on for testers (this testers' build, with-online-testers)",
+           TESTERS_BUILD ? "on for testers (this testers' build, with-online-testers)" :
+                           "on (this public build, with-online-public)",
            is && rollback > 0 ? (": the PS1's matches hosted here roll back up to " + std::to_string(rollback) +
                                  " frames (ps1-rollback)").c_str() : "");
   }

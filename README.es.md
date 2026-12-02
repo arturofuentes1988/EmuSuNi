@@ -92,6 +92,15 @@ dos sacados de tu propia Vita ([BIOS](#bios)). Muchos juegos todavía van lentos
 ni trucos. La **GameCube** es experimental y nueva en la v00.26: Dolphin juega discos de GameCube (no de Wii) sin BIOS;
 muchos juegos todavía van lentos.
 
+## Novedades de la v00.27
+
+- **PlayStation y Nintendo 64 en línea**: salas de PS1 y N64 en la pestaña **En línea**, con rollback y espectadores.
+  Todos necesitan la misma región del juego (USA con USA, Europa con Europa) y la v00.27.
+- **Rueda**: tus fondos con un hueco transparente ahora meten la pantalla del juego y su ficha dentro del hueco, en la
+  rueda vertical y en el carrusel (en SNES y GameCube quedaban mal encuadrados).
+- **Los que tienen la v00.25 o la v00.26** ven el aviso **Actualización importante** al abrir la app: **Actualizar
+  ahora** la instala.
+
 ## Novedades de la v00.26
 
 - **GameCube (experimental), nueva**: Dolphin, sin BIOS. Discos de GameCube (`.rvz`, `.iso`, `.gcm`, `.gcz`, `.ciso`,
@@ -611,7 +620,7 @@ EmuSuNi usa su propio sistema online (no el de RetroArch) con **rollback**, la t
 juego sigue sin esperar y se corrige solo si el botón del otro jugador llega tarde.
 
 - **Consolas**: NES, Super Nintendo, Genesis, Master System, Game Gear, SG-1000, PC Engine, Arcade, Atari 2600 y
-  Atari 7800 (las más ligeras), y el cable link de Game Boy, Game Boy Color y Game Boy Advance. Llevan un pequeño globo
+  Atari 7800 (las más ligeras), PlayStation y Nintendo 64 (desde la v00.27), y el cable link de Game Boy, Game Boy Color y Game Boy Advance. Llevan un pequeño globo
   en el menú.
 - **La pestaña En línea** tiene cuatro páginas, que **L2 / R2** cambian (**Options**: Ajustes online):
   - **Salas**: todas las salas con su juego, consola, anfitrión, jugadores, tipo y ping. **Cruz** se une,
@@ -640,7 +649,8 @@ juego sigue sin esperar y se corrige solo si el botón del otro jugador llega ta
   consola no haya cambiado entre ellas; si cambió, la app dice por qué y quién tiene que actualizar. La v00.26 juega con
   la v00.25 en todas las consolas en las que la v00.25 jugaba en línea, también los cables link y Elegir juntos (una
   v00.25 no entra a esas dos salas de una v00.26). Lo nuevo (amigos, Conectados, Llamar al anfitrión, la partida que
-  sigue si un invitado sale) solo funciona si todos lo tienen.
+  sigue si un invitado sale) solo funciona si todos lo tienen. La v00.27 suma PlayStation y Nintendo 64: sus salas piden la v00.27 en todas las
+  PS4.
 - **El mismo archivo del juego**: las salas comparan el contenido del juego (sin su cabecera), y cada jugador ve la
   versión del juego de los demás. **Revisar mis juegos** (Ajustes online) dice cuáles de tus juegos son la versión
   estándar (la de No-Intro; la de FinalBurn Neo 1.0.0.03 en Arcade), la que tiene la mayoría, con una marca bajo las

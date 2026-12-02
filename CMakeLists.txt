@@ -320,8 +320,19 @@ target_sources(emusuni PRIVATE src/Netplay.cpp src/Elo.cpp src/Friends.cpp src/N
 # were there (src/Netplay.cpp's TestersOnline; the file still adds ps1-rollback=N). Only src/Netplay.cpp's define: one
 # file compiled again when it comes in or goes out. Off: the public build's, as ever.
 option(EMUSUNI_ONLINE_TESTERS "PS1 and N64 online on in this build, for testers (build.sh with-online-testers)" OFF)
+# ((00.27, the owner: "Pero la idea era si dejar el online") The public PKG with PS1 and N64 online on (scripts/build.sh
+# with-online-public): the testers' PKG's factory values (src/Netplay.cpp's TestersOnline), without its Test Options nor
+# the GameCube's testers' switches (Netplay::TestersBuild stays false). The same one file's define.
+option(EMUSUNI_ONLINE_PUBLIC "PS1 and N64 online on in this public build (build.sh with-online-public)" OFF)
+set(EMUSUNI_NETPLAY_DEFINES "")
 if(EMUSUNI_ONLINE_TESTERS)
-  set_source_files_properties(src/Netplay.cpp PROPERTIES COMPILE_DEFINITIONS EMUSUNI_ONLINE_TESTERS=1)
+  list(APPEND EMUSUNI_NETPLAY_DEFINES EMUSUNI_ONLINE_TESTERS=1)
+endif()
+if(EMUSUNI_ONLINE_PUBLIC)
+  list(APPEND EMUSUNI_NETPLAY_DEFINES EMUSUNI_ONLINE_PUBLIC=1)
+endif()
+if(EMUSUNI_NETPLAY_DEFINES)
+  set_source_files_properties(src/Netplay.cpp PROPERTIES COMPILE_DEFINITIONS "${EMUSUNI_NETPLAY_DEFINES}")
 endif()
 # The Game Boy link cable online's match (00.95: src/GbLink.h; its core only with GBLINK_CORE_OBJECT, below) and the
 # Game Boy Advance's (01.04: its core in GBA_CORE_OBJECT's).

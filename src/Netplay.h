@@ -122,7 +122,8 @@ bool RoomIsOlder(const std::string& room_version);
 std::string CantJoinShort(const NetProto::RoomEntry& room);
 // (02.00, the owner: PS1 and N64 online for testers only in 2.00) Those consoles (TestersConsole) are played online
 // only with the file /data/EmuSuNi/online-testers (TestersOnline; on the PC EMUSUNI_ONLINE_TESTERS=1), or in the
-// testers' PKG (scripts/build.sh with-online-testers): RulesFor offers them then. PlaysOnline: RulesFor's online, or
+// testers' PKG (scripts/build.sh with-online-testers): RulesFor offers them then. ((00.27) Or a public PKG with them on
+// (with-online-public): the testers' factory values, no Test Options.) PlaysOnline: RulesFor's online, or
 // Choose Together's.
 bool TestersConsole(const std::string& key);
 bool TestersOnline();

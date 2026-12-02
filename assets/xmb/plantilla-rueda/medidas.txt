@@ -73,11 +73,15 @@ siguen encima de todo. Vale para las dos disposiciones (rueda vertical y carruse
 - Cuenta como hueco la zona transparente más grande (casi del todo transparente: menos del 10 % de opacidad) si
   mide al menos una quinta parte del ancho y del alto de la imagen y es casi un rectángulo (esquinas redondeadas o
   algún adorno que entre por los lados valen).
-- Pantalla y ficha dentro: el hueco ha de medir unos 680 x 660 px o más. La pantalla va arriba, con 20 px de
-  margen, y la ficha debajo, en la parte limpia del hueco: si un adorno entra por un lado a la altura de la ficha,
-  la ficha se aparta de él (y si no le queda sitio, va en su sitio de siempre). En un hueco estrecho los botones de
-  la ficha se quedan solo con su icono para caber.
-- Con un hueco más pequeño, la pantalla llena el hueco y la ficha va en su sitio de siempre.
+- Pantalla y ficha dentro (rueda vertical): el hueco ha de medir unos 620 x 660 px o más. La pantalla va arriba,
+  con 20 px de margen, y la ficha debajo, en la parte limpia del hueco: si un adorno entra a la altura de la ficha,
+  la ficha se aparta de él o sube un poco; si aun así no cabe, va a la derecha de la pantalla. Unos puntos sueltos o
+  una bruma tenue dentro del hueco no cuentan como adorno. En un hueco estrecho los botones de la ficha se quedan
+  solo con su icono para caber.
+- Con el carrusel se usa la parte del hueco que queda entre la línea del icono y los logos (y 236 a 664): la
+  pantalla a la izquierda y la ficha a la derecha, como en su disposición de siempre.
+- Si la ficha no cabe en el hueco, va en su sitio de siempre y la pantalla ocupa la parte del hueco que no queda
+  debajo de ella. Si el hueco no llega al sitio de la ficha (el de la plantilla), la pantalla lo llena entero.
 - Sin transparencia (JPG, o PNG sin hueco): todo como antes.
 - Un fondo hecho con esta plantilla y exportado en PNG con el hueco de la pantalla transparente sigue sirviendo: el
   hueco es el de la pantalla (1030 x 460), la pantalla lo llena y la ficha va debajo, en su sitio.
@@ -103,7 +107,10 @@ drive's EmuSuNi-Apariencia/rueda/plantilla/.
   background; anything else: a character standing between the wheel and the screen.
 - A see-through hole: a whole background in PNG whose biggest see-through part (under 10% opacity) is at least a
   fifth of its width and height and roughly a box is used as a frame. The game's screen goes in the hole, and the card
-  under it when the hole is about 680 x 660 or bigger (in its clear part, away from adornments coming in from the
-  sides); your picture is drawn over them (what is not see-through passes in front); the top bar, the wheel and the
-  buttons stay on top. A smaller hole: the screen fills it, the card in its usual place. No see-through part: as
-  before. A background made with this template, its screen's hole left see-through, still works: the screen fills it.
+  under it when the hole is about 620 x 660 or bigger (in its clear part: moved aside or up from adornments coming in,
+  else to the screen's right; specks or a faint haze in the hole do not count). With the Carousel, the hole's part
+  between the icon's line and the logos (y 236 to 664) takes the screen on the left and the card on the right. Your
+  picture is drawn over them (what is not see-through passes in front); the top bar, the wheel and the buttons stay
+  on top. If the card does not fit, it goes in its usual place and the screen takes the part of the hole not under
+  it. No see-through part: as before. A background made with this template, its screen's hole left see-through,
+  still works: the screen fills it.

@@ -897,12 +897,14 @@ constexpr NetLevelSince NET_LEVEL_HISTORY[] = {
     {GBLINK, 2, "00.24", "01.04"},      {GBALINK, 1, "00.24", "01.04"},
     // (Choose Together: v00.24's and v00.25's messages are 01.99's - their Netplay.cpp's room code, compared.)
     {TOGETHER, 1, "00.24", "01.91"},
-    // ((02.00) For testers first: the published version after v00.25 that carries them.)
-    {"ps1", 1, "00.26", "02.00"},       {"n64", 1, "00.26", "02.00"},
+    // ((02.00) For testers first: the published version after v00.25 that carries them. ((00.27) v00.26 was published
+    // without them - its PS1 and N64 online off (Netplay.cpp's TestersOnline): 00.27 is the first that plays them, so a
+    // 00.26's level of them is none, whatever it says - LevelOf, the server's Join and Create.)
+    {"ps1", 1, "00.27", "02.00"},       {"n64", 1, "00.27", "02.00"},
     // ((02.02) The N64's match starts after a frame - 02.01's never started: published first with it as well.)
-    {"n64", 2, "00.26", "02.02"},
+    {"n64", 2, "00.27", "02.02"},
     // ((02.07) The N64's rollback for testers: its core's states and option, its checksum.)
-    {"n64", 3, "00.26", "02.07"},
+    {"n64", 3, "00.27", "02.07"},
 };
 inline bool PublishedVersion(const std::string& version)
 {
@@ -921,8 +923,8 @@ inline int LevelIn(const std::string& console, const std::string& version)
   }
   return level;
 }
-// (02.00) A version from before a console's online play (its history's first line - "00.25" for the PS1, whose first
-// is "00.26"): its app has no match of that console, so a room of it, or a level of it said, comes from a modified app
+// (02.00) A version from before a console's online play (its history's first line - "00.26" for the PS1, whose first
+// is "00.27"): its app has no match of that console, so a room of it, or a level of it said, comes from a modified app
 // (23-11: "Gab"'s PS1 rooms of Crash Bash "of v00.24" and "of v00.25" - the official apps of that version listed them,
 // and might have joined them). Never Choose Together's (v00.23 had one before its history's first line), nor a test
 // build's before 01.03 (whose levels the history doesn't say).

@@ -37,7 +37,7 @@
 # WonderSwans: gone in 00.83 with those consoles and the Sega CD; their sources stay in /root/src.)
 #   build.sh [setup] [no-n64] [no-ps1] [no-nds] [no-psp] [no-dc] [no-sega] [no-arcade] [no-3ds] [with-saturn]
 #            [no-pce] [no-atari] [no-jaguar] [with-gblink] [with-openbor] [with-vita] [with-mugen] [with-gamecube]
-#            [with-online-testers]
+#            [with-online-testers] [with-online-public]
 #   (with-vita: with the PS Vita, experimental and out by default - Vita3K's libretro core, by
 #   scripts/build-vita-core.sh in <build>/vita, from ~/vita-port/src/vita3k-libretro and ~/vita-port/src/ffmpeg-7.1;
 #   about 28 MiB less flexible memory free at display ready with it.)
@@ -54,6 +54,9 @@
 #   (with-online-testers (02.00): the testers' PKG - PS1 and N64 online on in it, as if /data/EmuSuNi/online-testers
 #   were there (CMakeLists.txt's EMUSUNI_ONLINE_TESTERS, src/Netplay.cpp's TestersOnline); without it the public
 #   build's, off. Only the switch: no game goes in the PKG.)
+#   (with-online-public (00.27): a public PKG with PS1 and N64 online on - the testers' PKG's factory values
+#   (CMakeLists.txt's EMUSUNI_ONLINE_PUBLIC, src/Netplay.cpp's TestersOnline), without its Test Options nor the
+#   GameCube's testers' switches. Instead of with-online-testers.)
 #                                                 (setup: configure from scratch; no-n64: without
 #                                                 the Nintendo 64; no-ps1: without the PlayStation;
 #                                                 no-nds: without the Nintendo DS; no-psp: without
@@ -88,6 +91,7 @@ VITA=OFF
 MUGEN=OFF
 GAMECUBE=OFF
 ONLINE_TESTERS=OFF
+ONLINE_PUBLIC=OFF
 for arg in "$@"; do
     case "$arg" in
         setup) SETUP=1 ;;
@@ -111,6 +115,7 @@ for arg in "$@"; do
         with-mugen) MUGEN=ON ;;
         with-gamecube) GAMECUBE=ON ;;
         with-online-testers) ONLINE_TESTERS=ON ;;
+        with-online-public) ONLINE_PUBLIC=ON ;;
     esac
 done
 # (with-vita-nokeys is the PS Vita too, and wins over with-vita: no keys inside.)
@@ -272,6 +277,8 @@ OPUS_DIR="$BUILD/opus"
 EXTRA="$EXTRA -DOPUS_DIR=$OPUS_DIR"
 # (02.00) The testers' switch built in (with-online-testers) or not.
 EXTRA="$EXTRA -DEMUSUNI_ONLINE_TESTERS=$ONLINE_TESTERS"
+# (00.27) PS1 and N64 online in the public PKG (with-online-public) or not.
+EXTRA="$EXTRA -DEMUSUNI_ONLINE_PUBLIC=$ONLINE_PUBLIC"
 source "$HERE/ps4-env.sh"
 # From scratch also when the Nintendo 64 comes in or goes out.
 if [ "$SETUP" = 1 ] || [ ! -f "$BUILD/build.ninja" ] || \
@@ -381,6 +388,10 @@ else
     # (02.00) The testers' switch in (with-online-testers) or out - a build without it turns it off again.
     if ! grep -q "^EMUSUNI_ONLINE_TESTERS:BOOL=$ONLINE_TESTERS\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DEMUSUNI_ONLINE_TESTERS="$ONLINE_TESTERS")
+    fi
+    # (00.27) The same for with-online-public.
+    if ! grep -q "^EMUSUNI_ONLINE_PUBLIC:BOOL=$ONLINE_PUBLIC\$" "$BUILD/CMakeCache.txt"; then
+        AGAIN+=(-DEMUSUNI_ONLINE_PUBLIC="$ONLINE_PUBLIC")
     fi
     if [ ${#AGAIN[@]} -gt 0 ]; then
         env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS cmake "${AGAIN[@]}" "$BUILD" > /dev/null

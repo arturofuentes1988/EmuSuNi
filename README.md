@@ -93,7 +93,16 @@ own Vita ([BIOS files](#bios-files)). Many games still run slowly or don't start
 The **GameCube** is experimental and new in v00.26: Dolphin plays GameCube discs (not Wii ones) without a BIOS; many
 games still run slowly.
 
-## What's new in v00.26
+## What's new in v00.27
+
+- **PlayStation and Nintendo 64 online**: PS1 and N64 rooms on the **Online** tab, with rollback and spectators.
+  Everyone needs the same region of the game (USA with USA, Europe with Europe) and v00.27.
+- **Wheel**: your backgrounds with a see-through hole now hold the game's screen and its card inside the hole, in the
+  vertical wheel and the carousel (on the SNES and the GameCube they came out of place).
+- **If you have v00.25 or v00.26**, the app shows the **Important Update** notice when it opens: **Update Now**
+  installs it.
+
+## What was new in v00.26
 
 - **GameCube (experimental), new**: Dolphin, no BIOS needed. GameCube discs (`.rvz`, `.iso`, `.gcm`, `.gcz`, `.ciso`,
   `.wia`) in `Roms/gamecube`; a game on two discs is one game (**L3 + R3 → Disc**). Wii games don't show, and many
@@ -605,7 +614,7 @@ online system (not RetroArch's) with **rollback**, the technique fighting games 
 without waiting, and fixes itself if the other player's button arrives late.
 
 - **Consoles**: NES, Super Nintendo, Genesis, Master System, Game Gear, SG-1000, PC Engine, Arcade, Atari 2600
-  and Atari 7800 (the lighter ones), and the link cable of the Game Boy, Game Boy Color and Game Boy Advance. They
+  and Atari 7800 (the lighter ones), the PlayStation and the Nintendo 64 (since v00.27), and the link cable of the Game Boy, Game Boy Color and Game Boy Advance. They
   show a small globe in the menu.
 - **The Online tab** has four pages, which **L2 / R2** change (**Options**: Online Settings):
   - **Rooms**: every room with its game, console, host, players, type and ping. **Cross** joins, **Square** creates
@@ -634,7 +643,7 @@ without waiting, and fixes itself if the other player's button arrives late.
   them; when it changed, the app says why and who needs to update. v00.26 plays with v00.25 on every console v00.25
   played online, the link cables and Choose Together included (a v00.25 doesn't join those two kinds of room of a
   v00.26). What is new (friends, Connected, Ring the Host, the match going on when a guest leaves) works only when
-  everyone has it.
+  everyone has it. v00.27 adds the PlayStation and the Nintendo 64: their rooms need v00.27 on every PS4.
 - **The same game file**: the rooms compare the game's contents (without its header), and each player sees the
   others' version of the game. **Check My Games** (Online Settings) tells which of your games are the standard
   version (No-Intro's; FinalBurn Neo 1.0.0.03's on the Arcade), the one most players have, with a mark under the
