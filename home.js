@@ -19,11 +19,11 @@
   var FEATURES = {
     snes: { on: "friends", ra: 1, st: 1, ch: 1, bios: "no", pl: 4, files: ".sfc .smc .swc .fig .bs", zip: 1 },
     nes: { on: "friends", ra: 1, st: 1, ch: 1, bios: "fds", pl: 4, files: ".nes .fds .unf .unif", zip: 1, note: "n_nes" },
-    n64: { on: "", ra: 1, st: 1, ch: 1, bios: "no", pl: 4, files: ".z64 .n64 .v64", zip: 1, note: "n_hd4" },
+    n64: { on: "friends", ra: 1, st: 1, ch: 1, bios: "no", pl: 4, files: ".z64 .n64 .v64", zip: 1, note: "n_hd4" },
     gb: { on: "link", ra: 1, st: 1, ch: 1, bios: "no", pl: 1, files: ".gb .sgb .dmg", zip: 1 },
     gbc: { on: "link", ra: 1, st: 1, ch: 1, bios: "no", pl: 1, files: ".gbc .cgb", zip: 1 },
     gba: { on: "link", ra: 1, st: 1, ch: 1, bios: "no", pl: 1, files: ".gba .agb", zip: 1 },
-    ps1: { on: "", ra: 1, st: 1, ch: 1, bios: "opt", pl: 4, files: ".cue .chd .pbp .m3u .iso .img .ecm .mds", note: "n_hd4" },
+    ps1: { on: "friends", ra: 1, st: 1, ch: 1, bios: "opt", pl: 4, files: ".cue .chd .pbp .m3u .iso .img .ecm .mds", note: "n_hd4" },
     nds: { on: "wfc", ra: 1, st: 1, ch: 1, bios: "opt", pl: 1, files: ".nds .ids" },
     "3ds": { on: "", ra: 0, st: 1, ch: 0, bios: "no", pl: 1, files: ".3ds .cci .cxi .3dsx", note: "n_3ds" },
     psp: { on: "psp", ra: 1, st: 1, ch: 1, bios: "no", pl: 1, files: ".iso .cso .chd .pbp .elf", note: "n_hd4" },
