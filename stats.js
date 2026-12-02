@@ -140,7 +140,7 @@
       });
     }
     E.byId("dl-week").textContent = week;
-    E.bars(E.byId("list-downloads"), (downloads.by_version || []).slice(0, 10), function (r) { return r.tag; },
+    E.bars(E.byId("list-downloads"), (downloads.by_version || []).slice(0, 30), function (r) { return r.tag; },
            function (r) { return r.total || 0; });
     renderRooms(s);
     renderRankings();

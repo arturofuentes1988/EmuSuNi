@@ -300,16 +300,18 @@
   fetch("https://api.github.com/repos/" + E.REPO + "/releases?per_page=100", { headers: { Accept: "application/vnd.github+json" } })
     .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
     .then(function (releases) {
-      var sum = 0;
+      var sum = 0, onGitHub = {};
       releases.forEach(function (rel) {
         if (rel.draft) return;
         var pkg = null;
+        onGitHub[rel.tag_name] = true;
         (rel.assets || []).forEach(function (a) {
           if (/\.pkg$/i.test(a.name || "")) { sum += a.download_count || 0; if (!pkg) pkg = a; }
         });
         if (!latest && !rel.prerelease && pkg) latest = { tag: rel.tag_name, url: pkg.browser_download_url };
       });
-      apiDownloads = sum;
+      // (v00.27) The releases taken off GitHub keep their downloads (common.js's GONE).
+      apiDownloads = sum + E.goneSum(onGitHub);
       render();
     })
     .catch(function () { /* the button keeps its link to the releases page */ });

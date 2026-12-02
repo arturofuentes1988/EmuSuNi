@@ -162,7 +162,48 @@ var EmuSuNi = (function () {
       return r.json();
     });
   }
-  function getStats() { return getJson("stats.json"); }
+  // (v00.27, the owner: "mantén las estadísticas de las versiones anteriores y las descargas totales, no borres esos
+  // datos") GitHub keeps only the newest release, so stats.json's downloads count only it. Each release taken off
+  // GitHub keeps here its downloads when it went (v00.17 to v00.24: stats.json's last day before 2026-12-01; v00.25 and
+  // v00.26: GitHub's count when deleted on 2026-12-02), from that day on: in each day's total, in the total and in the
+  // list by version. A version's count is the most ever seen of it (history, today, this list).
+  var GONE = {
+    "v00.17": [966, "2026-12-01"], "v00.18": [286, "2026-12-01"], "v00.19": [842, "2026-12-01"],
+    "v00.20": [2941, "2026-12-01"], "v00.21": [6662, "2026-12-01"], "v00.22": [8127, "2026-12-01"],
+    "v00.23": [12916, "2026-12-01"], "v00.24": [17440, "2026-12-01"],
+    "v00.25": [14592, "2026-12-02"], "v00.26": [1256, "2026-12-02"]
+  };
+  function goneSum(except) {
+    var sum = 0;
+    Object.keys(GONE).forEach(function (tag) { if (!except || !except[tag]) sum += GONE[tag][0]; });
+    return sum;
+  }
+  function keepDownloads(s) {
+    var dl = s && s.downloads;
+    if (!dl) return s;
+    var most = {};  // tag -> the most seen so far
+    var history = (dl.history || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    function seen(tag, n) { if (typeof n === "number" && n > (most[tag] || 0)) most[tag] = n; }
+    function dayTotal(date) {
+      var sum = 0;
+      Object.keys(GONE).forEach(function (tag) { if (date >= GONE[tag][1]) seen(tag, GONE[tag][0]); });
+      Object.keys(most).forEach(function (tag) { sum += most[tag]; });
+      return sum;
+    }
+    history.forEach(function (d) {
+      var by = d.by_version || {};
+      Object.keys(by).forEach(function (tag) { seen(tag, by[tag]); });
+      d.total = Math.max(d.total || 0, dayTotal(d.date));
+    });
+    (dl.by_version || []).forEach(function (r) { seen(r.tag, r.total); });
+    var today = dl.date || (history.length ? history[history.length - 1].date : "9999-12-31");
+    dl.total = Math.max(dl.total || 0, dayTotal(today > "2026-12-02" ? today : "2026-12-02"));
+    dl.history = history;
+    dl.by_version = Object.keys(most).map(function (tag) { return { tag: tag, total: most[tag] }; })
+      .sort(function (a, b) { return a.tag < b.tag ? 1 : a.tag > b.tag ? -1 : 0; });
+    return s;
+  }
+  function getStats() { return getJson("stats.json").then(keepDownloads); }
   // (00.95) stats.json counts only the versions published on GitHub: none of them has sent a heartbeat yet (the first
   // one that does is v00.23) - no players to show, only the downloads.
   function hasPlayers(s) {
@@ -291,7 +332,7 @@ var EmuSuNi = (function () {
   return {
     REPO: REPO, BASE: function () { return BASE; }, CONSOLES: CONSOLES, start: start, t: t, fmt: fmt, num: num,
     hours: hours, el: el, byId: byId, clear: clear, flag: flag, countryName: countryName, consoleName: consoleName,
-    date: date, getJson: getJson, getStats: getStats, hasPlayers: hasPlayers, rooms: rooms, bars: bars, chart: chart,
+    date: date, getJson: getJson, getStats: getStats, goneSum: goneSum, hasPlayers: hasPlayers, rooms: rooms, bars: bars, chart: chart,
     lang: function () { return lang; }, NS: NS
   };
 })();
