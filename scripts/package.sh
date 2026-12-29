@@ -6,7 +6,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
 VERSION="${1:-${EMUSUNI_VERSION:-00.10}}"
 BUILD="${EMUSUNI_BUILD:-$HOME/emusuni-build}"
-TITLE_ID=EMSN00001; TITLE="EmuSuNi"; LABEL=EMUSUNI
+# EMUSUNI_TITLE_ID / EMUSUNI_TITLE / EMUSUNI_LABEL: a package of one's own beside the release's (another app on the PS4,
+# the same /data/EmuSuNi), e.g. EMUSUNI_TITLE_ID=EMSD00001 EMUSUNI_TITLE="EmuSuNi Dev" EMUSUNI_LABEL=EMUSUNIDEV.
+TITLE_ID="${EMUSUNI_TITLE_ID:-EMSN00001}"; TITLE="${EMUSUNI_TITLE:-EmuSuNi}"; LABEL="${EMUSUNI_LABEL:-EMUSUNI}"
 STAGE="$BUILD/stage"
 OUT="$BUILD/out"
 rm -rf "$STAGE"
@@ -129,5 +131,6 @@ python3 -I "$HERE/preflight.py" --stage "$STAGE" || true
 # The Sony Piglet modules aren't used (the display is Mesa's RADV): an empty module folder.
 mkdir -p "$BUILD/no-modules"
 # Plain param.sfo values: the homebrew identity RADV needs (see build.sh).
-SFO_STYLE=plain DOLPHIN_PS4_MODULES_DIR="$BUILD/no-modules" "$HERE/make-pkg.sh" "$STAGE" "$TITLE_ID" "$TITLE" "$VERSION" "$LABEL" "$OUT"
+# (bash: the script isn't executable in a fresh clone - git keeps it 100644 - or on a drive that takes no chmod.)
+SFO_STYLE=plain DOLPHIN_PS4_MODULES_DIR="$BUILD/no-modules" bash "$HERE/make-pkg.sh" "$STAGE" "$TITLE_ID" "$TITLE" "$VERSION" "$LABEL" "$OUT"
 ls -la "$OUT"

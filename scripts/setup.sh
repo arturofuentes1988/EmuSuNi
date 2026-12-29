@@ -80,6 +80,8 @@ BEETLE_PCE_FAST_COMMIT=4eee99c451f85ebe66d1591de88b892015b23059   # libretro/bee
 STELLA_COMMIT=514efcfea1216d43b0ed9068669a5d456e011c26           # stella-emu/stella, 2026-10-30 (8.0_pre)
 PROSYSTEM_COMMIT=8a88014287c7a01cd568067e5a557d0a2b2a051f        # libretro/prosystem-libretro, 2026-08-22
 VIRTUALJAGUAR_COMMIT=34696082dbc0448caf23aa4ecb5ed40817cb8da0    # libretro/virtualjaguar-libretro, v3.11.0, 2026-11-01
+# The Atari Lynx, built by scripts/build-lynx-core.sh: Handy (K. Wilkins', zlib licence; libretro's port).
+HANDY_COMMIT=bc55d462f0b2d6b073ea93dc552ebd73cec60fd1            # libretro/libretro-handy, 2026-04-20
 # The Game Boy link cable online (00.95), built by scripts/build-gblink-core.sh: SameBoy (MIT; libretro's copy, with its
 # libretro port and its own boot ROMs prebuilt), two Game Boys joined by the cable in one core.
 SAMEBOY_COMMIT=aa158a889a48b538a0302873704a34577c8eb67d          # libretro/SameBoy, 2026-07-23 (0.15.4)
@@ -135,12 +137,13 @@ if [ ! -d "$OPENORBIS" ]; then
     rm -rf /tmp/openorbis && mkdir -p /tmp/openorbis
     tar xJf /tmp/openorbis.tar.xz -C /tmp/openorbis
     mkdir -p "$(dirname "$OPENORBIS")"
-    mv "$(find /tmp/openorbis -maxdepth 6 -type d -name openorbis | head -1)" "$OPENORBIS"
+    # -mindepth 1: /tmp/openorbis itself is named openorbis too, and would be the first match.
+    mv "$(find /tmp/openorbis -mindepth 1 -maxdepth 6 -type d -name openorbis | head -1)" "$OPENORBIS"
 fi
 # PkgTool.Core (which makes the .pkg) needs OpenSSL 1.1, gone from Ubuntu 24.04.
 if [ ! -e /usr/lib/x86_64-linux-gnu/libssl.so.1.1 ]; then
     pool=http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/
-    deb=$(curl -s "$pool" | grep -o 'libssl1.1_1.1.1f-1ubuntu2[^"]*_amd64.deb' | sort -u | tail -1)
+    deb=$(curl -sf --retry 5 --retry-all-errors "$pool" | grep -o 'libssl1.1_1.1.1f-1ubuntu2[^"]*_amd64.deb' | sort -u -V | tail -1)   # -V: 2.24 after 2
     wget -q "$pool$deb" -O /tmp/libssl11.deb
     apt-get install -y -qq /tmp/libssl11.deb >/dev/null
 fi
@@ -152,7 +155,7 @@ checkout https://github.com/iHaiDeeZ/DolphinPS4 "$SRC_ROOT/DolphinPS4" "$DOLPHIN
 # submission thread, off by default (/data/EmuSuNi/gpu-submitthread-on).
 apply_patch "$SRC_ROOT/DolphinPS4" "$SCRIPTS/patches/dolphinps4-ac_ps4_drm-emusuni.diff"
 cd "$SRC_ROOT/DolphinPS4"
-chmod +x toolchain/*.sh scripts/*.sh 2>/dev/null || true
+chmod +x toolchain/*.sh toolchain/bin/* scripts/*.sh 2>/dev/null || true   # (bin/: ps4-cc, ps4-c++)
 # The 2022 PacBrew C library only declares qsort_s(): Mesa has to use its own.
 grep -q UHAVE_QSORT_S scripts/build-mesa.sh ||
     sed -i "s/'-D__ORBIS__', '-DPS4',/'-D__ORBIS__', '-DPS4', '-UHAVE_QSORT_S',/" scripts/build-mesa.sh
@@ -189,7 +192,8 @@ checkout https://github.com/libretro/swanstation.git "$SRC_ROOT/swanstation" "$S
 # by CMake.
 checkout https://github.com/JesseTG/melonds-ds.git "$SRC_ROOT/melonds-ds" "$MELONDSDS_COMMIT"
 echo "$MELONDSDS_DEPS" | while read -r name url commit; do
-    [ -n "$name" ] && checkout "$url" "$SRC_ROOT/melonds-ds-deps/$name" "$commit"
+    # (|| and not &&: the list's last line is empty, and a false && as the loop's last command stops the setup - set -e)
+    [ -z "$name" ] || checkout "$url" "$SRC_ROOT/melonds-ds-deps/$name" "$commit"
 done
 # PPSSPP (PSP): its libretro core built with its own CMake by scripts/build-psp-core.sh, which
 # patches it each time and builds its FFmpeg first; the submodules at the commits it pins.
@@ -241,6 +245,8 @@ checkout https://github.com/libretro/virtualjaguar-libretro.git "$SRC_ROOT/virtu
 # The Game Boy link cable (00.95): built by scripts/build-gblink-core.sh (a CMake of its own made there), which patches
 # it each time from the files as git has them.
 checkout https://github.com/libretro/SameBoy.git "$SRC_ROOT/SameBoy" "$SAMEBOY_COMMIT"
+# The Atari Lynx: built by scripts/build-lynx-core.sh (a CMake of its own made there; no patches).
+checkout https://github.com/libretro/libretro-handy.git "$SRC_ROOT/libretro-handy" "$HANDY_COMMIT"
 checkout https://github.com/ocornut/imgui.git "$SRC_ROOT/imgui" "$IMGUI_COMMIT"
 # RetroAchievements (00.73): built by CMakeLists.txt as they are (no patches).
 checkout https://github.com/RetroAchievements/rcheevos.git "$SRC_ROOT/rcheevos" "$RCHEEVOS_COMMIT"
