@@ -19,6 +19,55 @@ version 00.23.
 **Public release v00.27 (2026-12-02)** is v00.26 with the PlayStation's and the Nintendo 64's online play and the
 Wheel's see-through backgrounds fixed (the section below).
 
+## Contributed on top of 00.27 (not a release)
+
+A contribution built from the public tree of v00.27 (`with-saturn`, `with-gblink`, `with-online-public`; no PS Vita,
+GameCube or OpenBOR: their sources aren't fetched by `scripts/setup.sh`) and tried on a PS4 as an app of its own
+beside the release (`EMSD00001`, "EmuSuNi Dev"). One Folder for All Consoles and the read's status were tried on the
+console; the Atari Lynx core ran only a PC test (a cartridge from memory, 420 frames, a state saved and loaded, under
+AddressSanitizer) and Random Game was not tried on the console.
+
+- **Atari Lynx** (scripts/build-lynx-core.sh, scripts/build.sh, scripts/setup.sh, CMakeLists.txt, src/Systems.cpp,
+  src/Systems.h, src/Cores.cpp, src/Cores.h, src/Emulator.cpp, src/Controls.cpp, src/Menu.cpp, src/Settings.cpp,
+  src/Settings.h and the lists of consoles in src/Achievements.cpp, src/CoverDownload.cpp, src/GamePictures.cpp,
+  src/GameRename.cpp, src/Ratings.cpp, src/Portable.cpp, src/Cheats.cpp, src/IngameMenu.cpp, src/MenuShowcase.h):
+  libretro's Handy (K. Wilkins, zlib licence; libretro/libretro-handy at bc55d46) as one object, `handy_retro_*`,
+  built by a script made from `build-beetle-cores.sh` with no changes to the core's sources and the same checks at
+  the end; `EMUSUNI_LYNX`, `build.sh no-lynx` leaves it out. SystemId 27, key `lynx`, Roms/lynx; `.lnx` and `.lyx`, or
+  a `.zip` of one; `lynxboot.img` in system is optional (the core's own boot otherwise). A on Circle, B on Cross,
+  OPTION 1 and 2 on L1 and R1, PAUSE on Options. 60 Hz, the picture turned by the core for the vertical games,
+  RGB565. RetroAchievements' console and libretro's covers. No cheats (the core takes none: the in-game menu says so)
+  and no bezel of its own.
+- **Settings -> Game Folders -> One Folder for All Consoles** (src/Library.cpp, src/Library.h, src/FolderConsole.h,
+  src/Menu.cpp): the player chooses the folder all the games are in and each console's own folder is found in it,
+  whatever the folders are called, by what they hold (`Library::DiscoverFolders`): the files' extensions; for the
+  kinds several consoles share, what some of them hold (eight of a folder's `.zip` files opened, then sixty-four, then
+  all of them when none says anything; the disc images and `.bin` files the same way); an arcade romset by its name.
+  A folder whose files say nothing is the console's its name says (`FolderConsole::KeyOf`: "Super Nintendo",
+  "megadrive", "psx", RetroArch's playlist names...), else its parent's. A console's folder is the one around all the
+  folders with its games, and one it has to itself where that can be: its `.zip` files are then its games without
+  being opened, as in a folder chosen by hand - a player's 1471 Super Nintendo `.zip` files, of which the read of a
+  folder shared by every console knew 18, all show. A few games strayed among another console's are left out rather
+  than making the two share a folder. It runs on a thread (6 levels of folders); the folders found are written as the
+  consoles' own in Game Folders (`games_dir.<key>`), a console none was found for keeps its folder. While
+  `auto_root` is set in xmb.ini no Roms/<console> is made on the USB drives (the player's folders are named their own
+  way), and the empty ones the app had made there are removed (`std::filesystem::remove`: none with something in it).
+- **The read of the games says what it is doing** (src/Library.cpp, src/Library.h, src/Menu.cpp): a floating panel
+  under the toast while a read lasts more than 0.8 s - the console being read, the folders and files read, the games
+  found so far, the folder read last and a bar (the consoles read of all of them, a light moving along it) - and a
+  toast with the number of games when it ends. `Library::ScanProgress` counts them (`console`, `consoles`, `folders`,
+  `files`, `looked`, the folder read last); they change nothing of the read.
+- **Game options -> Random Game** (src/Menu.cpp; issue #132): another game of the list, when it has more than one.
+- **Twelve languages** (assets/xmb/lang): the new texts in all of them; no character missing from the CJK fonts.
+- **Build scripts, a clean Ubuntu 24.04** (scripts/setup.sh, scripts/package.sh): OpenOrbis's folder found with
+  `-mindepth 1` (/tmp/openorbis itself matched); libssl1.1's `.deb` asked for with retries and `sort -V` (the oldest
+  was taken, and archive.ubuntu.com answers 403 now and then); `chmod +x` on toolchain/bin; the loop over melonDS's
+  dependencies no longer ends setup.sh with 1 under `set -e`; make-pkg.sh run with `bash` (git keeps it 100644).
+  `EMUSUNI_TITLE_ID`, `EMUSUNI_TITLE` and `EMUSUNI_LABEL` make a package that installs beside the release's.
+- Seen while building the public tree, not changed here: `scripts/preflight.py` stops because CMakeLists.txt names
+  src/MugenGo.cpp, which isn't published (`EMUSUNI_PREFLIGHT=0` goes past it); `build.sh no-3ds` doesn't compile
+  (src/Menu.cpp: `Tr` is defined only under `EMUSUNI_3DS` and used outside it).
+
 ## 00.27 (public release, 2026-12-02)
 
 v00.26's source with two changes, built with `with-saturn`, `with-gblink`, `with-openbor`, `with-vita-nokeys`,
