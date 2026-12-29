@@ -23,9 +23,9 @@ Wheel's see-through backgrounds fixed (the section below).
 
 A contribution built from the public tree of v00.27 (`with-saturn`, `with-gblink`, `with-online-public`; no PS Vita,
 GameCube or OpenBOR: their sources aren't fetched by `scripts/setup.sh`) and tried on a PS4 as an app of its own
-beside the release (`EMSD00001`, "EmuSuNi Dev"). One Folder for All Consoles and the read's status were tried on the
-console; the Atari Lynx core ran only a PC test (a cartridge from memory, 420 frames, a state saved and loaded, under
-AddressSanitizer) and Random Game was not tried on the console.
+beside the release (`EMSD00001`, "EmuSuNi Dev"). One Folder for All Consoles, the read's status, the Atari Lynx core
+and Random Game were all tried on the console; the Lynx core also ran a PC test (a cartridge from memory, 420 frames,
+a state saved and loaded, under AddressSanitizer).
 
 - **Atari Lynx** (scripts/build-lynx-core.sh, scripts/build.sh, scripts/setup.sh, CMakeLists.txt, src/Systems.cpp,
   src/Systems.h, src/Cores.cpp, src/Cores.h, src/Emulator.cpp, src/Controls.cpp, src/Menu.cpp, src/Settings.cpp,
