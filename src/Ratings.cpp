@@ -75,6 +75,9 @@ const std::vector<ConsolePlatforms>& Table()
       {SystemId::A2600, {"Atari 2600"}},
       {SystemId::A7800, {"Atari 7800"}},
       {SystemId::JAGUAR, {"Atari Jaguar"}},
+#ifdef EMUSUNI_LYNX
+      {SystemId::LYNX, {"Atari Lynx"}},
+#endif
       {SystemId::ARCADE, {"Arcade", "SNK Neo Geo MVS", "SNK Neo Geo AES"}},
       {SystemId::NAOMI, {"Sega Naomi", "Sega Naomi 2", "Arcade"}},
       {SystemId::ATOMISWAVE, {"Sammy Atomiswave", "Arcade"}},

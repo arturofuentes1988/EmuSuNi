@@ -280,6 +280,19 @@ const std::vector<Binding> A7800_BINDINGS = {
     {"fast_forward", "Fast Forward (hold)", "R2", false},
     EMUSUNI_MACROS,
 };
+#ifdef EMUSUNI_LYNX
+// The Atari Lynx (Handy's RetroPad: A and B on A and B, OPTION 1 and OPTION 2 on L and R, PAUSE on START; a game held
+// upright has its D-pad turned by the core): A and B on Circle and Cross, as they sit on the Lynx (B left of A), the
+// two OPTION buttons on L1 and R1, PAUSE on Options.
+const std::vector<Binding> LYNX_BINDINGS = {
+    {"a", "A", "Circle", false},                           {"b", "B", "Cross", false},
+    {"l", "OPTION 1", "L1", false},                        {"r", "OPTION 2", "R1", false},
+    {"start", "PAUSE", "Options", false},
+    {"dpad", "D-Pad", "D-Pad + Left Stick", true},
+    {"fast_forward", "Fast Forward (hold)", "R2", false},
+    EMUSUNI_MACROS,
+};
+#endif
 // The Atari Jaguar (00.90, Virtual Jaguar's RetroPad: A, B, C on A, B, Y, PAUSE on SELECT, OPTION on START, the number
 // pad's 0 on X and 1-6 on L, R, L2, R2, L3, R3): B, A, C on Cross, Circle, Square as on the Jaguar's pad (C B A from
 // left to right); PAUSE on Options, OPTION on Triangle; the number pad's 1-4, which most games use most, on L1, R1, L2,
@@ -823,6 +836,10 @@ const std::vector<Binding>& Bindings(SystemId system)
 #ifdef EMUSUNI_GAMECUBE
   case SystemId::GAMECUBE:
     return GAMECUBE_BINDINGS;
+#endif
+#ifdef EMUSUNI_LYNX
+  case SystemId::LYNX:
+    return LYNX_BINDINGS;
 #endif
   default:
     return SNES_BINDINGS;

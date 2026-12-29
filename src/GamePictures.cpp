@@ -1445,6 +1445,9 @@ bool PackOf(const std::string& name, SystemId* system, int* kind)
 #ifdef EMUSUNI_GAMECUBE
       {SystemId::GAMECUBE, "nintendo gamecube|nintendo game cube|gamecube"},
 #endif
+#ifdef EMUSUNI_LYNX
+      {SystemId::LYNX, "atari lynx|lynx"},
+#endif
   };
   // The longest console's name it starts with, a word of its own after it that doesn't name another console ("Sony
   // Playstation 2", "Sony Playstation Portable", "Sega Genesis 32X" aren't the PlayStation's and the Mega Drive's).

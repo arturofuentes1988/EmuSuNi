@@ -116,4 +116,7 @@ extern const CoreApi IKEMEN;
 // EMUSUNI_GAMECUBE, with-gamecube).
 extern const CoreApi DOLPHIN;
 #endif
+#ifdef EMUSUNI_LYNX
+extern const CoreApi HANDY;  // Atari Lynx (Handy; builds with EMUSUNI_LYNX, scripts/build-lynx-core.sh)
+#endif
 }  // namespace Cores

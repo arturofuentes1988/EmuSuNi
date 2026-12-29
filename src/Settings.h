@@ -65,6 +65,11 @@ constexpr uint32_t FOR_VITA = 1u << static_cast<int>(SystemId::VITA);  // ((01.7
 #ifdef EMUSUNI_GAMECUBE
 constexpr uint32_t FOR_GAMECUBE = 1u << static_cast<int>(SystemId::GAMECUBE);  // ((02.04) its Bezel; with-gamecube)
 #endif
+#ifdef EMUSUNI_LYNX
+constexpr uint32_t FOR_LYNX = 1u << static_cast<int>(SystemId::LYNX);  // (the Atari Lynx: Handy)
+#else
+constexpr uint32_t FOR_LYNX = 0;  // (no console of this build)
+#endif
 static_assert(SYSTEM_COUNT <= 32, "the consoles' masks are 32-bit");
 // Atari's consoles (00.90): the 2600, the 7800 and the Jaguar.
 constexpr uint32_t FOR_ATARI = FOR_A2600 | FOR_A7800 | FOR_JAGUAR;
@@ -81,7 +86,9 @@ constexpr uint32_t FOR_LCD = FOR_HANDHELD | FOR_GG;
 constexpr uint32_t FOR_RETRO = FOR_SNES | FOR_NES;
 // The consoles whose picture the CPU hands over as pixels (Resolution, Upscaling Filter): the Arcade's
 // too (FinalBurn Neo draws its boards on the CPU).
-constexpr uint32_t FOR_PIXELS = FOR_RETRO | FOR_HANDHELD | FOR_NDS | FOR_SEGA | FOR_ARCADE | FOR_PCE | FOR_ATARI;
+// (The Lynx's too: Handy draws on the CPU.)
+constexpr uint32_t FOR_PIXELS =
+    FOR_RETRO | FOR_HANDHELD | FOR_NDS | FOR_SEGA | FOR_ARCADE | FOR_PCE | FOR_ATARI | FOR_LYNX;
 
 struct Setting
 {

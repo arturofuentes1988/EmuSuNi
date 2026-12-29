@@ -70,10 +70,16 @@ enum class SystemId
   GAMECUBE = 26,    // the Nintendo GameCube (experimental): Dolphin (EMUSUNI_GAMECUBE, with-gamecube; 26 with or without
                     // OpenBOR, the PS Vita and MUGEN)
 #endif
+#ifdef EMUSUNI_LYNX
+  LYNX = 27,        // the Atari Lynx: Handy (builds with EMUSUNI_LYNX, scripts/build-lynx-core.sh; 27 with or without
+                    // OpenBOR, the PS Vita, MUGEN and the GameCube)
+#endif
 };
 // The most there can be: Systems() has those of this build (at most 32: the settings' console masks are 32-bit,
 // Settings.h FOR_ALL).
-#if defined(EMUSUNI_GAMECUBE)
+#if defined(EMUSUNI_LYNX)
+constexpr int SYSTEM_COUNT = 28;
+#elif defined(EMUSUNI_GAMECUBE)
 constexpr int SYSTEM_COUNT = 27;
 #elif defined(EMUSUNI_MUGEN)
 constexpr int SYSTEM_COUNT = 26;
@@ -143,6 +149,17 @@ inline bool IsFlycast(SystemId id)
 inline bool IsRomsetSystem(SystemId id)
 {
   return id == SystemId::ARCADE || IsFlycastBoard(id);
+}
+// The Atari Lynx (Handy; false in a build without it: SystemId::LYNX is EMUSUNI_LYNX's only). Not one of IsAtari's:
+// a handheld with a screen of its own, 160x102 square dots (102x160 for the games held upright).
+inline bool IsLynx(SystemId id)
+{
+#ifdef EMUSUNI_LYNX
+  return id == SystemId::LYNX;
+#else
+  (void)id;
+  return false;
+#endif
 }
 // Atari's consoles (00.90): the 2600, the 7800 and the Jaguar, each its own core.
 inline bool IsAtari(SystemId id)

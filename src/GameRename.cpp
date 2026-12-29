@@ -83,6 +83,9 @@ bool ConsoleTakes(SystemId system)
   case SystemId::A2600:
   case SystemId::A7800:
   case SystemId::JAGUAR:
+#ifdef EMUSUNI_LYNX
+  case SystemId::LYNX:
+#endif
     return true;
   default:
     return false;

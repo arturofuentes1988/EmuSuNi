@@ -90,6 +90,9 @@ DECLARE_CORE(prosystem)
 #ifdef EMUSUNI_GBLINK
 DECLARE_CORE(sameboy)
 #endif
+#ifdef EMUSUNI_LYNX
+DECLARE_CORE(handy)
+#endif
 #ifdef EMUSUNI_GBALINK
 DECLARE_CORE(gbalink)
 #endif
@@ -172,5 +175,8 @@ const CoreApi IKEMEN = CORE_TABLE(mugen, "Ikemen GO");
 #endif
 #ifdef EMUSUNI_GAMECUBE
 const CoreApi DOLPHIN = CORE_TABLE(dolphin, "Dolphin");
+#endif
+#ifdef EMUSUNI_LYNX
+const CoreApi HANDY = CORE_TABLE(handy, "Handy");
 #endif
 }  // namespace Cores

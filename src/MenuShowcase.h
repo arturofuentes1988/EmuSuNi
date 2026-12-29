@@ -287,6 +287,8 @@ inline Facts FactsOf(SystemId id)
   if (id == SystemId::GAMECUBE)
     return {"Nintendo", 2001, 0};
 #endif
+  if (IsLynx(id))
+    return {"Atari", 1989, 0};
   return {"", 0, 0};
 }
 // "Nintendo · 2001 · 32-bit" ("" for none): "{}-bit" is the only text to translate (the whole line is looked up, its

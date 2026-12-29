@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -56,6 +57,26 @@ bool IsRomName(const std::string& name);
 std::vector<Game> Scan(const std::string& folder, SystemId system, bool open_zips = true);
 // How many of a console's games a folder holds directly (the folder browser).
 int CountGames(const std::string& folder, SystemId system);
+// (One Folder for All Consoles, a player: "si tengo juegos en carpetas con nombres personalizados, que escanee el
+// contenido y resuelva a qué consola pertenece") Each console's folder in `root`, whatever the folders are called, by
+// what they hold: `root` and its folders (6 levels) are listed, and each folder's files say whose it is - a file's
+// extension; for the kinds several consoles share, what a few of them hold (eight of its .zip files opened, eight of
+// its disc images and .bin files looked at: a folder of thousands isn't read whole) - an arcade romset by its name. A
+// folder whose files say nothing (.zip files that can't be read) is the console's its name says (src/FolderConsole.h),
+// else the one of the folder it is in. A console's folder is then the one around all the folders with its games - one
+// it has to itself where it can: its .zip files are then its games without being opened, as in a folder chosen by
+// hand; a few games strayed among another console's are left out rather than making the consoles share a folder.
+// Nothing is written. `progress`: the folders and files counted, its stop followed.
+struct ScanProgress;
+struct Discovery
+{
+  std::array<std::string, SYSTEM_COUNT> folder;      // each console's folder ("": none of its games found)
+  std::array<int, SYSTEM_COUNT> games{};             // about how many of its games are in it
+  int consoles = 0;                                  // how many consoles have a folder
+  std::vector<std::pair<std::string, int>> unknown;  // the files that are no console's, by extension, the most first
+  bool stopped = false;
+};
+Discovery DiscoverFolders(const std::string& root, ScanProgress* progress = nullptr);
 // The ROM's bytes (a .zip's: its first file with one of the console's extensions; a .md or a .bin,
 // a readme's or a CD track's too, only when there is no other).
 bool ReadRom(const std::string& path, SystemId system, std::vector<uint8_t>* data, std::string* error);
@@ -177,6 +198,33 @@ struct ScanProgress
 {
   std::atomic<int> games{0};  // found so far (a game a later step leaves out - a disc's track, one found twice - too)
   std::atomic<bool> stop{false}, pause{false};
+  // (A player: "el escaneo debe mostrar indicador con detalles") What the read is doing, for the menu's floating
+  // status: the console whose games it is reading (a SystemId; -1 before the first), how many consoles are read,
+  // the folders read and the files listed in them, the files looked inside (a .zip, a disc image: not those an
+  // earlier read learnt), and the folder read last. Counted up as it goes; they change nothing of the read.
+  std::atomic<int> console{-1}, consoles{0}, folders{0}, files{0}, looked{0};
+  void SetFolder(const std::string& path)
+  {
+    std::lock_guard lock(m_mutex);
+    m_folder = path;
+  }
+  std::string Folder()
+  {
+    std::lock_guard lock(m_mutex);
+    return m_folder;
+  }
+  // A new read: its counts from none (stop and pause are the menu's to set).
+  void Restart()
+  {
+    games = 0;
+    console = -1;
+    consoles = folders = files = looked = 0;
+    SetFolder({});
+  }
+
+private:
+  std::mutex m_mutex;
+  std::string m_folder;
 };
 // Every console's games, as above; with a progress (its games counted up, its stop and pause followed) and the files'
 // contents: what an earlier read learnt of them in, what this one learnt of the files it looked at out (a read stopped

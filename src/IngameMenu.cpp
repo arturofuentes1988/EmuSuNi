@@ -314,6 +314,10 @@ void IngameMenu::BuildRows()
     // (00.90) Stella and ProSystem take none (their retro_cheat_set does nothing); Virtual Jaguar does.
     rows.push_back({"The Atari 2600's and 7800's emulators take no cheat codes", "", true});
   }
+  else if (m_page == Page::Cheats && IsLynx(m_system))
+  {
+    rows.push_back({"The Atari Lynx's emulator takes no cheat codes", "", true});  // (Handy's retro_cheat_set: nothing)
+  }
   else if (m_page == Page::Cheats && m_system == SystemId::ARCADE)
   {
     // ((01.26, the owner) FinalBurn Neo's own cheats - libretro's collection doesn't fit it -: the options its core made
