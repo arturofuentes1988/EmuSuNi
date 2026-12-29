@@ -199,6 +199,14 @@ const std::vector<System>& Systems()
        {".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wia", ".tgc", ".dol", ".m3u"},
        "Nintendo - GameCube", "libretro-thumbnails/Nintendo_-_GameCube", &Cores::DOLPHIN, true},
 #endif
+#ifdef EMUSUNI_LYNX
+      // The Atari Lynx: Handy (scripts/build-lynx-core.sh). Cartridges: a .lnx (with its header) or a headerless
+      // .lyx, or a .zip of one, read by the app and handed over from memory. Its boot ROM (lynxboot.img, the
+      // player's own, in /data/EmuSuNi/system) is optional: the games start without it. The badge in an amber no
+      // other console has.
+      {SystemId::LYNX, "lynx", "Atari Lynx", "Atari Lynx", "Lynx", "LYNX", "LYNX", 0xE08A00, 0xE08A00, "lynx/",
+       "/usb0/Roms/lynx", {".lnx", ".lyx"}, "Atari - Lynx", "libretro-thumbnails/Atari_-_Lynx", &Cores::HANDY},
+#endif
   };
   return SYSTEMS;
 }

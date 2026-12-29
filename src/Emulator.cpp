@@ -2768,6 +2768,25 @@ void BuildA7800Variables(const std::string&)
   set("gamepad_dual_stick_hack", "disabled");
 }
 
+#ifdef EMUSUNI_LYNX
+// Handy's options (the Atari Lynx): the picture at the TV's 60 Hz (the Lynx draws at a rate of its own, up to 75 Hz:
+// the core hands over the frame of each of the TV's), a game held upright turned by the core itself (its cartridge's
+// header says which way: the picture comes out 102x160 and the D-pad turned with it), no ghosting filter, the
+// console's own clock, no frame skipping of its own (the app's Frame Skip).
+void BuildLynxVariables(const std::string&)
+{
+  const std::string p = "handy_";
+  auto set = [&](const char* key, const std::string& value) { s_variables[p + key] = value; };
+  set("refresh_rate", "60");
+  set("rot", "Auto");
+  set("gfx_colors", "16bit");
+  set("lcd_ghosting", "disabled");
+  set("overclock", "1");
+  set("frameskip", "disabled");
+  set("frameskip_threshold", "33");
+}
+#endif
+
 #ifdef EMUSUNI_JAGUAR
 // Virtual Jaguar's options (the Jaguar, 00.90): its HLE BIOS, or the player's own boot ROM (Jaguar BIOS: On; the core
 // looks for jagboot.rom, "[BIOS] Atari Jaguar (World).j64"... in /data/EmuSuNi/system, else boots through its HLE BIOS:
@@ -2963,6 +2982,10 @@ void BuildVariables()
 #ifdef EMUSUNI_VITA
   else if (s_system == SystemId::VITA)
     BuildVitaVariables(s_game_id);
+#endif
+#ifdef EMUSUNI_LYNX
+  else if (s_system == SystemId::LYNX)
+    BuildLynxVariables(s_game_id);
 #endif
   else
     BuildSnesVariables(s_game_id);
@@ -3171,7 +3194,7 @@ bool Environment(unsigned command, void* data)
     // Fast (00.82) read all the buttons at once (InputState's mask); the others as before.
     return IsHandheld(s_system) || s_system == SystemId::PS1 || s_system == SystemId::NDS ||
            s_system == SystemId::PSP || IsFlycast(s_system) || IsGpgx(s_system) || s_system == SystemId::ARCADE ||
-           s_system == SystemId::SATURN || s_system == SystemId::PCE || IsAtari(s_system);
+           s_system == SystemId::SATURN || s_system == SystemId::PCE || IsAtari(s_system) || IsLynx(s_system);
   case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE:
   {
     // (01.27) The 3DS's only with 3DS Motion Sensor: DualShock 4 (Motion3ds).
@@ -4209,7 +4232,8 @@ Picture PlacePicture(const std::string& game, bool framed)
   // A handheld's screen keeps its shape (10:9, the Game Boy Advance's 3:2) at Auto and Pixel
   // Perfect: its dots are square. The Super Game Boy's 256x224 picture was a TV's. The Game Gear's
   // LCD has the grid between its dots too, its shape 4:3 at Auto (Genesis Plus GX's 6:5 pixels).
-  const bool screen = (IsHandheld(s_system) && s_frame_w != 256) || s_system == SystemId::NDS;
+  // (The Lynx's too: 160x102 square dots, 102x160 for a game held upright.)
+  const bool screen = (IsHandheld(s_system) && s_frame_w != 256) || s_system == SystemId::NDS || IsLynx(s_system);
   // (The DS's grid is drawn on each screen, DrawScreens: the whole picture's for the screens at one size.)
   if ((screen || (HasLcd(s_system) && s_frame_w != 256)) && (!two || screens.layout.same_scale))
     picture.columns = frame_w;
@@ -6669,6 +6693,13 @@ Result Run(Display& display, const Library::Game& game, ImFont* regular, ImFont*
   if (s_system == SystemId::A2600)
   {
     s_save_dir += "/atari2600";
+    MakeDirs(s_save_dir);
+  }
+  // The Atari Lynx: its own saves' folder (Handy keeps a cartridge's EEPROM there, "<game>.eeprom"); its optional boot
+  // ROM, lynxboot.img, right in /data/EmuSuNi/system.
+  if (IsLynx(s_system))
+  {
+    s_save_dir += "/lynx";
     MakeDirs(s_save_dir);
   }
 #ifdef EMUSUNI_OPENBOR

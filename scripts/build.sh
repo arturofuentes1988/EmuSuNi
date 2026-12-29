@@ -85,6 +85,7 @@ SATURN=OFF
 PCE=ON
 ATARI=ON
 JAGUAR=ON
+LYNX=ON
 GBLINK=OFF
 OPENBOR=OFF
 VITA=OFF
@@ -108,6 +109,7 @@ for arg in "$@"; do
         no-pce) PCE=OFF ;;
         no-atari) ATARI=OFF ;;
         no-jaguar) JAGUAR=OFF ;;
+        no-lynx) LYNX=OFF ;;
         with-gblink) GBLINK=ON ;;
         with-openbor) OPENBOR=ON ;;
         with-vita) VITA=ON ;;
@@ -234,6 +236,15 @@ fi
 EXTRA="$EXTRA -DA2600_CORE_OBJECT=$A2600_OBJECT -DA7800_CORE_OBJECT=$A7800_OBJECT -DJAGUAR_CORE_OBJECT=$JAGUAR_OBJECT"
 # Mbed TLS (curl's TLS, HTTPS): PacBrew's libraries with bignum.c rebuilt with upstream's fix (00.73: PacBrew's fail
 # every RSA handshake), by scripts/build-mbedtls.sh (once).
+# The Atari Lynx: Handy (/root/src/libretro-handy), by scripts/build-lynx-core.sh (in <build>/lynx; no-lynx leaves it
+# out).
+if [ "$LYNX" = ON ]; then
+    bash "$HERE/build-lynx-core.sh" "$BUILD/lynx"
+    LYNX_OBJECT="$BUILD/lynx/lynx_core.o"
+else
+    LYNX_OBJECT=""
+fi
+EXTRA="$EXTRA -DLYNX_CORE_OBJECT=$LYNX_OBJECT"
 bash "$HERE/build-mbedtls.sh" "$BUILD/mbedtls"
 MBEDTLS_LIB_DIR="$BUILD/mbedtls/lib"
 EXTRA="$EXTRA -DMBEDTLS_LIB_DIR=$MBEDTLS_LIB_DIR"
@@ -363,6 +374,10 @@ else
     # Atari's cores in or out (no-atari), or a build directory from before them (00.90).
     if ! grep -q "^A2600_CORE_OBJECT:FILEPATH=$A2600_OBJECT\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DA2600_CORE_OBJECT="$A2600_OBJECT")
+    fi
+    # The Lynx's core's object in or out (no-lynx), or a build directory from before it.
+    if ! grep -q "^LYNX_CORE_OBJECT:FILEPATH=$LYNX_OBJECT\$" "$BUILD/CMakeCache.txt"; then
+        AGAIN+=(-DLYNX_CORE_OBJECT="$LYNX_OBJECT")
     fi
     if ! grep -q "^A7800_CORE_OBJECT:FILEPATH=$A7800_OBJECT\$" "$BUILD/CMakeCache.txt"; then
         AGAIN+=(-DA7800_CORE_OBJECT="$A7800_OBJECT")

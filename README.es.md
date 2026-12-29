@@ -73,6 +73,7 @@
 | **Atari 2600** | Stella | `.a26` `.bin` | No hace falta |
 | **Atari 7800** | ProSystem | `.a78` | No hace falta |
 | **Atari Jaguar** — *experimental* | Virtual Jaguar 3.11 | `.j64` `.jag` `.abs` `.cof` | No hace falta |
+| **Atari Lynx** | Handy 0.97 | `.lnx` `.lyx` | No hace falta (opcional: `lynxboot.img`) |
 | **PS Vita** — *experimental* | Vita3K (port propio) | `.vpk`, o un `.zip` de un volcado descifrado | **Lo tuyo**: firmware 3.74 y `vita-keys.txt` ([BIOS](#bios)) |
 | **GameCube** — *experimental* | Dolphin 2609 | `.rvz` `.iso` `.gcm` `.gcz` `.ciso` `.wia` `.m3u` | No hace falta |
 | **Arcade**: Neo Geo, Capcom CPS1/CPS2/CPS3, Sega, Konami, Taito... | FinalBurn Neo 1.0.0.03 | Un `.zip` / `.7z` por juego, sin descomprimir | Neo Geo: **la tuya**, `neogeo.zip` |
@@ -884,6 +885,7 @@ cambió); `no-n64`, `no-ps1`, `no-nds`, `no-psp`, `no-dc`, `no-sega`, `no-arcade
   [Mednafen](https://mednafen.github.io) (PC Engine), **[Stella](https://stella-emu.github.io)** (Atari 2600),
   **[ProSystem](https://github.com/libretro/prosystem-libretro)** (Atari 7800),
   **[Virtual Jaguar](https://github.com/libretro/virtualjaguar-libretro)** (Atari Jaguar),
+  **[Handy](https://github.com/libretro/libretro-handy)** (Atari Lynx),
   **[FinalBurn Neo](https://github.com/finalburnneo/FBNeo)** (Arcade),
   **[SameBoy](https://sameboy.github.io)** (el cable link de Game Boy online) y
   **[OpenBOR](https://github.com/DCurrent/openbor)**, en [el núcleo libretro de zanac](https://github.com/zanac/openbor-6391-libretro).

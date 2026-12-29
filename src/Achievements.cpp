@@ -360,6 +360,9 @@ std::string CorePart(SystemId system, const std::string& library_version)
 #ifdef EMUSUNI_GAMECUBE
   case SystemId::GAMECUBE: break;  // (with-gamecube: no achievements yet, ConsoleId 0)
 #endif
+#ifdef EMUSUNI_LYNX
+  case SystemId::LYNX: name = "handy_libretro"; break;
+#endif
   }
   if (!name)
     return {};
@@ -4816,6 +4819,10 @@ uint32_t ConsoleId(SystemId system)
 #ifdef EMUSUNI_GAMECUBE
   // (with-gamecube) Not yet: RetroAchievements has the GameCube (console 16), but its discs' hash is for later.
   case SystemId::GAMECUBE: return 0;
+#endif
+#ifdef EMUSUNI_LYNX
+  // (The Lynx: a cartridge hashed without its .lnx header - rcheevos' rhash.)
+  case SystemId::LYNX: return RC_CONSOLE_ATARI_LYNX;
 #endif
   }
   return 0;

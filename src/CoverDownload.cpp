@@ -1330,6 +1330,9 @@ const char* LaunchBoxPlatform(SystemId system)
 #ifdef EMUSUNI_GAMECUBE
   case SystemId::GAMECUBE: return "Nintendo GameCube";  // (02.11)
 #endif
+#ifdef EMUSUNI_LYNX
+  case SystemId::LYNX: return "Atari Lynx";
+#endif
   default: return "";
   }
 }

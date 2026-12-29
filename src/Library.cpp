@@ -23,6 +23,7 @@
 
 #include "Arcade.h"
 #include "DrivePaths.h"
+#include "FolderConsole.h"
 #include "Log.h"
 #include "Naomi.h"
 
@@ -467,6 +468,16 @@ public:
       }
       listing.failed = static_cast<bool>(ec);
     }
+    if (m_progress)
+    {
+      // (The menu's floating status: this folder, and its files, read now - once, whichever console asks.)
+      int files = 0;
+      for (const Entry& entry : listing.entries)
+        files += entry.folder ? 0 : 1;
+      m_progress->folders++;
+      m_progress->files += files;
+      m_progress->SetFolder(folder);
+    }
     return m_listings.emplace(folder, std::move(listing)).first->second;
   }
 
@@ -527,6 +538,7 @@ public:
       const System* system = SystemOfZip(path);
       facts->zip = system ? static_cast<int>(system->id) : -1;
       facts->looked |= LOOKED_ZIP;
+      CountLook();
     }
     const SystemId id = static_cast<SystemId>(facts->zip);
     return facts->zip >= 0 && facts->zip < SYSTEM_COUNT && HasSystem(id) ? &GetSystem(id) : nullptr;
@@ -542,6 +554,7 @@ public:
       facts->cd_data = track.data;
       facts->cd_playstation = track.playstation;
       facts->looked |= LOOKED_CD;
+      CountLook();
     }
     CdTrack track;
     track.data = facts->cd_data;
@@ -573,6 +586,7 @@ public:
     {
       facts->dreamcast = IsDreamcastDisc(path);
       facts->looked |= LOOKED_DREAMCAST;
+      CountLook();
     }
     return facts->dreamcast;
   }
@@ -587,6 +601,7 @@ public:
     {
       facts->psp = IsPspDisc(path);
       facts->looked |= LOOKED_PSP;
+      CountLook();
     }
     return facts->psp;
   }
@@ -618,6 +633,7 @@ public:
     {
       facts->saturn = SaturnSector(image);
       facts->looked |= LOOKED_SATURN;
+      CountLook();
     }
     return facts->saturn;
   }
@@ -635,6 +651,7 @@ public:
     {
       facts->dolphin = static_cast<int8_t>(look(path));
       facts->looked |= LOOKED_DOLPHIN;
+      CountLook();
     }
     return facts->dolphin;
   }
@@ -652,6 +669,7 @@ public:
       facts->naomi_export = read.export_title;
       facts->naomi_vertical = read.vertical;
       facts->looked |= LOOKED_NAOMI;
+      CountLook();
     }
     if (facts->naomi)
     {
@@ -675,6 +693,7 @@ public:
     {
       facts->listed = ListedFiles(path);
       facts->looked |= LOOKED_LISTED;
+      CountLook();
     }
     return facts->listed;
   }
@@ -692,6 +711,12 @@ public:
   {
     if (m_progress)
       m_progress->games++;
+  }
+  // A file looked inside now (not one an earlier read learnt): the menu's floating status counts them.
+  void CountLook()
+  {
+    if (m_progress)
+      m_progress->looked++;
   }
   // (01.06) A file its folder lists that isn't there: the drive says "no such file" when asked about it. v00.23's
   // DHJ99Y: a game deleted from the menu (the delete said it was done) came back at the next read, still in its
@@ -2177,6 +2202,8 @@ Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places&
       found.found_in[id].assign(found.folders[id].size(), 0);  // ((02.04) another console's: not read)
       continue;
     }
+    if (progress)
+      progress->console = static_cast<int>(id);  // (the menu's floating status: whose games are being read)
     std::set<std::string> seen;
     for (size_t f = 0; f < found.folders[id].size(); f++)
     {
@@ -2195,6 +2222,8 @@ Found ScanAll(const std::array<std::string, SYSTEM_COUNT>& chosen, const Places&
       found.counts[id] += here;
       found.stopped = found.stopped || reader.Stopped();
     }
+    if (progress)
+      progress->consoles++;
   }
   if (contents)
     reader.Finish(found.stopped || only >= 0);  // ((02.04) one console's: the others' files as they were learnt)
@@ -2745,5 +2774,256 @@ bool LoadCache(const std::string& path, Cache* cache, const std::string& drive)
     }
   }
   return versioned && ended;
+}
+
+// ---- One Folder for All Consoles: each console's folder found by what the folders hold ----
+namespace
+{
+struct FolderVotes
+{
+  std::string path;
+  std::array<int, SYSTEM_COUNT> votes{};  // how many of each console's games the folder itself holds (about)
+};
+
+// The console a folder's name says (a SystemId of this build), -1 none.
+int ConsoleOfName(const std::string& name)
+{
+  const std::string key = FolderConsole::KeyOf(name);
+  const System* system = key.empty() ? nullptr : SystemByKey(key);
+  return system ? static_cast<int>(system->id) : -1;
+}
+
+// Up to `most` of the files, from all along the list.
+std::vector<std::string> SomeOf(const std::vector<std::string>& files, size_t most)
+{
+  if (files.size() <= most)
+    return files;
+  std::vector<std::string> some;
+  for (size_t i = 0; i < most; i++)
+    some.push_back(files[i * files.size() / most]);
+  return some;
+}
+
+void DiscoverIn(Reader& reader, const std::string& dir, int depth, int inherited, std::vector<FolderVotes>* found,
+                std::map<std::string, int>* unknown)
+{
+  if (reader.Stopped())
+    return;
+  const int named = depth > 0 ? ConsoleOfName(std::filesystem::path(dir).filename().string()) : -1;
+  FolderVotes mine;
+  mine.path = dir;
+  std::vector<std::string> zips, bins, discs, folders;
+  bool cue = false;
+  for (const Reader::Entry& entry : reader.List(dir).entries)
+  {
+    const std::string& name = entry.name;
+    if (name.empty() || name[0] == '.' || name == "System Volume Information" || name == "$RECYCLE.BIN" ||
+        strcasecmp(name.c_str(), PORTABLE_FOLDER) == 0)
+      continue;
+    if (entry.folder)
+    {
+      if (strcasecmp(name.c_str(), "textures") != 0 && strcasecmp(name.c_str(), "fondos") != 0)  // (as ScanFolder)
+        folders.push_back(name);
+      continue;
+    }
+    const std::string path = JoinPath(dir, name);
+    if (HasExtension(name, {".zip", ".7z"}))
+    {
+      // An arcade romset, a NAOMI's or an Atomiswave's: by its name (never opened: the core reads it).
+      const std::string stem = std::filesystem::path(name).stem().string();
+      int romset = -1;
+      const Arcade::Driver* driver = HasSystem(SystemId::ARCADE) ? Arcade::Find(stem) : nullptr;
+      if (driver && driver->arcade)
+        romset = static_cast<int>(SystemId::ARCADE);
+      else if (const Naomi::Set* set = Naomi::Find(stem))
+      {
+        for (SystemId id : {SystemId::NAOMI, SystemId::ATOMISWAVE})
+        {
+          if (romset < 0 && HasSystem(id) && Naomi::Plays(id, *set))
+            romset = static_cast<int>(id);
+        }
+      }
+      if (romset >= 0)
+        mine.votes[static_cast<size_t>(romset)]++;
+      else if (HasExtension(name, {".zip"}))
+        zips.push_back(path);
+      else
+        (*unknown)[".7z"]++;
+      continue;
+    }
+    const System* of = SystemOfFile(name);
+    if (!of)
+    {
+      const size_t dot = name.rfind('.');
+      (*unknown)[dot == std::string::npos ? std::string("(no extension)") : Lower(name.substr(dot))]++;
+      continue;
+    }
+    cue = cue || HasExtension(name, {".cue", ".gdi"});
+    if (HasExtension(name, {".bin"}))
+      bins.push_back(path);  // (a Genesis cartridge, an Atari 2600 one, a CD's track)
+    else if (DiscFamily(of))
+      discs.push_back(path);  // (a disc image: the PlayStation's, the PSP's, the Dreamcast's, the Saturn's)
+    else
+      mine.votes[static_cast<size_t>(of->id)]++;
+  }
+  // The kinds several consoles share: what a few of them hold says whose they all are, in the same shares; none of
+  // them readable: nobody's yet (the folder's console's, below).
+  const auto share = [&reader, &mine](const std::vector<std::string>& files, const auto& whose) {
+    if (files.empty())
+      return 0;
+    std::array<int, SYSTEM_COUNT> seen{};
+    int known = 0;
+    // (Eight of them; none of those readable - a player's 1471 Super Nintendo .zip files, of which the read of a
+    // shared folder knew 18 -: sixty-four, then all of them: the few that say something say whose the folder is.)
+    for (const size_t most : {size_t{8}, size_t{64}, files.size()})
+    {
+      for (const std::string& file : SomeOf(files, most))
+      {
+        if (reader.Stopped())
+          return 0;
+        const int id = whose(file);
+        if (id >= 0 && id < SYSTEM_COUNT)
+        {
+          seen[static_cast<size_t>(id)]++;
+          known++;
+        }
+      }
+      if (known > 0 || files.size() <= most)
+        break;
+      seen.fill(0);
+    }
+    if (known == 0)
+      return static_cast<int>(files.size());
+    for (size_t id = 0; id < seen.size(); id++)
+    {
+      if (seen[id] > 0)
+        mine.votes[id] += std::max(1, static_cast<int>(static_cast<uint64_t>(seen[id]) * files.size() / known));
+    }
+    return 0;
+  };
+  // (As in a folder the consoles share: IsGameOf with its .zip files opened, its disc images looked into.)
+  const auto by_content = [&reader](const std::string& file) {
+    const std::filesystem::path path(file);
+    for (const System& system : Systems())
+    {
+      if (!IsRomsetSystem(system.id) && (HasOwnExtension(system, file) || system.id == SystemId::PS1) &&
+          IsGameOf(reader, path, system, true))
+        return static_cast<int>(system.id);
+    }
+    return -1;
+  };
+  int orphans = share(zips, [&reader](const std::string& file) {
+    const System* system = reader.ZipSystem(file);
+    return system ? static_cast<int>(system->id) : -1;
+  });
+  if (!cue)
+    orphans += share(bins, by_content);  // (beside a .cue or a .gdi they are its tracks)
+  orphans += share(discs, by_content);
+  int top = -1;
+  for (size_t id = 0; id < mine.votes.size(); id++)
+  {
+    if (mine.votes[id] > 0 && (top < 0 || mine.votes[id] > mine.votes[static_cast<size_t>(top)]))
+      top = static_cast<int>(id);
+  }
+  // The folder's console: the one most of its files are of, else the one its name says, else its folder's.
+  const int owner = top >= 0 ? top : named >= 0 ? named : inherited;
+  if (orphans > 0 && owner >= 0)
+    mine.votes[static_cast<size_t>(owner)] += orphans;
+  else if (orphans > 0)
+    (*unknown)["(nothing readable inside)"] += orphans;
+  if (top >= 0 || (orphans > 0 && owner >= 0))
+    found->push_back(mine);
+  if (depth >= 6)
+    return;
+  // The folders in it are its console's when theirs say nothing: the one its name says, else the one most of its own
+  // files are of (three at least, six in ten: a game strayed here says nothing of the folders), else its folder's.
+  int total = 0;
+  for (const int votes : mine.votes)
+    total += votes;
+  const bool mostly = top >= 0 && total >= 3 && static_cast<int64_t>(mine.votes[static_cast<size_t>(top)]) * 10 >= static_cast<int64_t>(total) * 6;
+  const int theirs = named >= 0 ? named : mostly ? top : top >= 0 ? -1 : inherited;
+  for (const std::string& folder : folders)
+    DiscoverIn(reader, JoinPath(dir, folder), depth + 1, theirs, found, unknown);
+}
+}  // namespace
+
+Discovery DiscoverFolders(const std::string& root_asked, ScanProgress* progress)
+{
+  Discovery result;
+  const std::string root = TidyPath(root_asked);
+  Reader reader(nullptr, nullptr, progress);
+  std::vector<FolderVotes> found;
+  std::map<std::string, int> unknown;
+  DiscoverIn(reader, root, 0, -1, &found, &unknown);
+  result.stopped = reader.Stopped();
+  if (result.stopped)
+    return result;
+  const auto under = [](const std::string& path, const std::string& folder) {
+    const std::string start = folder == "/" ? folder : folder + "/";
+    return path.size() > start.size() && path.compare(0, start.size(), start) == 0;
+  };
+  for (const System& system : Systems())
+  {
+    const size_t id = static_cast<size_t>(system.id);
+    std::string at = root;
+    for (;;)
+    {
+      // The console's games right in `at`, and in each folder of it (with those below).
+      std::map<std::string, int> below;
+      int here = 0;
+      const std::string start = at == "/" ? at : at + "/";
+      for (const FolderVotes& folder : found)
+      {
+        if (folder.votes[id] <= 0)
+          continue;
+        if (folder.path == at)
+          here += folder.votes[id];
+        else if (under(folder.path, at))
+          below[folder.path.substr(start.size(), folder.path.find('/', start.size()) - start.size())] += folder.votes[id];
+      }
+      int all = here;
+      for (const auto& [name, votes] : below)
+        all += votes;
+      result.games[id] = all;
+      if (all == 0)
+        break;
+      // Down into the one folder with all of them; or with nine in ten of them, when staying here would have the
+      // console share this folder with another one's games that aren't in that folder.
+      std::string next;
+      for (const auto& [name, votes] : below)
+      {
+        if (votes == all && here == 0)
+        {
+          next = name;
+        }
+        else if (static_cast<int64_t>(votes) * 10 >= static_cast<int64_t>(all) * 9)
+        {
+          const std::string inner = start + name;
+          bool others = false;
+          for (const FolderVotes& folder : found)
+          {
+            if ((folder.path != at && !under(folder.path, at)) || folder.path == inner || under(folder.path, inner))
+              continue;
+            for (size_t other = 0; other < folder.votes.size(); other++)
+              others = others || (other != id && folder.votes[other] > 0);
+          }
+          if (others)
+            next = name;
+        }
+      }
+      if (next.empty())
+        break;
+      at = start + next;
+    }
+    if (result.games[id] > 0)
+    {
+      result.folder[id] = at;
+      result.consoles++;
+    }
+  }
+  result.unknown.assign(unknown.begin(), unknown.end());
+  std::sort(result.unknown.begin(), result.unknown.end(),
+            [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+  return result;
 }
 }  // namespace Library

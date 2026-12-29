@@ -286,7 +286,7 @@ bool Importable(SystemId system)
 {
   // ((01.89) the Dreamcast and the 3DS too: their cores take cheats since 01.26)
   bool none = (IsFlycast(system) && system != SystemId::DC) || system == SystemId::ARCADE ||
-              system == SystemId::A2600 || system == SystemId::A7800 || IsVita(system);
+              system == SystemId::A2600 || system == SystemId::A7800 || IsVita(system) || IsLynx(system);
 #ifdef EMUSUNI_OPENBOR
   none = none || system == SystemId::OPENBOR;
 #endif

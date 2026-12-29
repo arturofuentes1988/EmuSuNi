@@ -68,6 +68,10 @@ set(SATURN_CORE_OBJECT "" CACHE FILEPATH "YabaSanshiro as one object (scripts/bu
 # libretro API is beetle_pce_retro_*): in the app (EMUSUNI_PCE=1, its tab) when scripts/build.sh passes the object
 # (build.sh no-pce leaves it out). (00.80 to 00.82 also had the 32X - PicoDrive -, the Neo Geo Pockets - Beetle NeoPop
 # - and the WonderSwans - Beetle Cygne -: gone in 00.83.)
+# The Atari Lynx (libretro's Handy, built by scripts/build-lynx-core.sh into one object whose libretro API is
+# handy_retro_*): in the app (EMUSUNI_LYNX=1, its tab) when scripts/build.sh passes the object (build.sh no-lynx
+# leaves it out).
+set(LYNX_CORE_OBJECT "" CACHE FILEPATH "Handy as one object (scripts/build-lynx-core.sh)")
 set(PCE_CORE_OBJECT "" CACHE FILEPATH "Beetle PCE Fast as one object (scripts/build-beetle-cores.sh)")
 # The Game Boy link cable online (00.95: SameBoy's two Game Boys in one core, built by scripts/build-gblink-core.sh into
 # one object whose libretro API is sameboy_retro_*; src/GbLink.h): in the app (EMUSUNI_GBLINK=1) when scripts/build.sh
@@ -466,6 +470,14 @@ if(PCE_CORE_OBJECT)
   endif()
   target_compile_definitions(emusuni PRIVATE EMUSUNI_PCE=1)
   target_link_libraries(emusuni PRIVATE ${PCE_CORE_OBJECT})
+endif()
+# The Atari Lynx: a plain core (no threads, no recompiler, nothing of the app's but its heap).
+if(LYNX_CORE_OBJECT)
+  if(NOT EXISTS "${LYNX_CORE_OBJECT}")
+    message(FATAL_ERROR "LYNX_CORE_OBJECT ${LYNX_CORE_OBJECT} doesn't exist (scripts/build-lynx-core.sh)")
+  endif()
+  target_compile_definitions(emusuni PRIVATE EMUSUNI_LYNX=1)
+  target_link_libraries(emusuni PRIVATE ${LYNX_CORE_OBJECT})
 endif()
 # The Game Boy link cable online (00.95): a plain C core (no threads, nothing of the app's but its heap).
 if(GBLINK_CORE_OBJECT)

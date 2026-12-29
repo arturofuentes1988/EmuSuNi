@@ -73,6 +73,7 @@
 | **Atari 2600** | Stella | `.a26` `.bin` | Not needed |
 | **Atari 7800** | ProSystem | `.a78` | Not needed |
 | **Atari Jaguar** — *experimental* | Virtual Jaguar 3.11 | `.j64` `.jag` `.abs` `.cof` | Not needed |
+| **Atari Lynx** | Handy 0.97 | `.lnx` `.lyx` | Not needed (optional: `lynxboot.img`) |
 | **Arcade**: Neo Geo, Capcom CPS1/CPS2/CPS3, Sega, Konami, Taito... | FinalBurn Neo 1.0.0.03 | One `.zip` / `.7z` per game, not unpacked | Neo Geo: **yours**, `neogeo.zip` |
 | **PS Vita** — *experimental* | Vita3K (EmuSuNi's own port) | `.vpk`, or a `.zip` of a decrypted dump | **Yours**: firmware 3.74 and `vita-keys.txt` ([BIOS](#bios-files)) |
 | **GameCube** — *experimental* | Dolphin 2609 | `.rvz` `.iso` `.gcm` `.gcz` `.ciso` `.wia` `.m3u` | Not needed |
@@ -898,6 +899,7 @@ regenerates the icon, the start-up pictures, the logo and the 8-bit sounds (Pyth
   [Mednafen](https://mednafen.github.io) (PC Engine), **[Stella](https://stella-emu.github.io)** (Atari 2600),
   **[ProSystem](https://github.com/libretro/prosystem-libretro)** (Atari 7800),
   **[Virtual Jaguar](https://github.com/libretro/virtualjaguar-libretro)** (Atari Jaguar),
+  **[Handy](https://github.com/libretro/libretro-handy)** (Atari Lynx),
   **[FinalBurn Neo](https://github.com/finalburnneo/FBNeo)** (Arcade),
   **[SameBoy](https://sameboy.github.io)** (the Game Boy's link cable online) and
   **[OpenBOR](https://github.com/DCurrent/openbor)**, in [zanac's libretro core](https://github.com/zanac/openbor-6391-libretro).

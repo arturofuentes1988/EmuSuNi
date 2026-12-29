@@ -1459,6 +1459,7 @@ const std::vector<Setting> SETTINGS = {
       {"naomi", "NAOMI"}, {"atomiswave", "Atomiswave"}, {"saturn", "Saturn"}, {"sg1000", "SG-1000"},
       {"sms", "Master System"}, {"gg", "Game Gear"}, {"md", "Genesis"}, {"pce", "PC Engine"}, {"arcade", "Arcade"},
       {"atari2600", "Atari 2600"}, {"atari7800", "Atari 7800"}, {"atarijaguar", "Atari Jaguar"},
+      {"lynx", "Atari Lynx"},
       {"openbor", "OpenBOR"},
       {"mine", "My Song (Roms/musica)", "Your own .ogg or .mp3 in Roms/musica on a USB drive (none there: no music)."},
       // ((02.07, Gabriel) My Music Folder's songs as a list, one after another (Playlist Order); an empty folder: each

@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -874,6 +875,9 @@ struct Preferences
   std::map<std::string, std::string> icons, songs;
   std::map<std::string, std::string> wheel_art;  // ((02.13) Wheel Pictures per Console: a console's picture
   std::string music_folder;
+  // (One Folder for All Consoles) The folder each console's own was last looked for in ("": never): while there is
+  // one, no Roms/<console> is made on the drives (the player's folders are named their own way).
+  std::string auto_root;
 
   void Load(const std::string& path)
   {
@@ -932,6 +936,8 @@ struct Preferences
         songs[key.substr(5)] = Portable::FromStored(value);
       else if (key == "music_folder")
         music_folder = Portable::FromStored(value);
+      else if (key == "auto_root")
+        auto_root = Portable::FromStored(value);
     }
     if (console_order_version < 2)
     {
@@ -966,6 +972,8 @@ struct Preferences
       text += "wheelart." + key + "=" + Portable::ToStored(file) + "\n";  // (02.13)
     if (!music_folder.empty())
       text += "music_folder=" + Portable::ToStored(music_folder) + "\n";
+    if (!auto_root.empty())
+      text += "auto_root=" + Portable::ToStored(auto_root) + "\n";
     // (01.24) A player's PS5 lost its Game Folders at every start (v00.23): a save that fails says so, once a session.
     static bool failed_said = false;
     if (!WriteTextFile(path, text) && !failed_said)
@@ -1039,6 +1047,22 @@ enum class Category
 #endif
   GamecubeGames,  // builds with the GameCube (EMUSUNI_GAMECUBE, with-gamecube): Dolphin
 #endif
+#ifdef EMUSUNI_LYNX
+// (With the Lynx: the places of the consoles before it that this build hasn't, never shown, as above.)
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  NoOpenborGames,
+#endif
+#if !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  NoVitaGames,
+#endif
+#if !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  NoMugenGames,
+#endif
+#ifndef EMUSUNI_GAMECUBE
+  NoGamecubeGames,
+#endif
+  LynxGames,  // builds with the Atari Lynx (EMUSUNI_LYNX): Handy
+#endif
   Favorites,
   SavedData,
   Themes,
@@ -1046,7 +1070,11 @@ enum class Category
   JackSparrow,  // JackSparrow inside EmuSuNi: the download manager's tab (src/JackSparrowUi.h)
   Home,  // ((02.01) the Showcase style's first tab: the consoles' cards and Continue Playing - no list of its own)
 };
-#if defined(EMUSUNI_GAMECUBE)
+#if defined(EMUSUNI_LYNX)
+constexpr int CATEGORY_COUNT = 36;
+static_assert(static_cast<int>(Category::LynxGames) ==
+              static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::LYNX));
+#elif defined(EMUSUNI_GAMECUBE)
 constexpr int CATEGORY_COUNT = 35;
 static_assert(static_cast<int>(Category::GamecubeGames) ==
               static_cast<int>(Category::Games) + 1 + static_cast<int>(SystemId::GAMECUBE));
@@ -1126,6 +1154,21 @@ constexpr const char* CATEGORY_NAMES[CATEGORY_COUNT] = {
 #endif
     "GameCube",
 #endif
+#ifdef EMUSUNI_LYNX
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+    "",  // (OpenBOR's place: Category::NoOpenborGames)
+#endif
+#if !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+    "",  // (the PS Vita's place: Category::NoVitaGames)
+#endif
+#if !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+    "",  // (MUGEN's place: Category::NoMugenGames)
+#endif
+#ifndef EMUSUNI_GAMECUBE
+    "",  // (the GameCube's place: Category::NoGamecubeGames)
+#endif
+    "Atari Lynx",
+#endif
     "Favorites", "Saved Data", "Themes", "Online", "Downloads", "Home"};
 constexpr const char* SORT_NAMES[][2] = {
     {"title", "A-Z"}, {"recent", "Recently Played"}, {"region", "Region"}, {"console", "Console"},
@@ -1196,6 +1239,9 @@ constexpr SystemId STANDARD_ORDER[] = {SystemId::GB,  SystemId::NES, SystemId::G
                                        SystemId::PS1, SystemId::PSP, SystemId::SG1000, SystemId::SMS,
                                        SystemId::GG,  SystemId::MD,  SystemId::SATURN, SystemId::DC,
                                        SystemId::PCE, SystemId::A2600, SystemId::A7800, SystemId::JAGUAR,
+#ifdef EMUSUNI_LYNX
+                                       SystemId::LYNX,  // (Atari's handheld, after its consoles)
+#endif
                                        SystemId::ARCADE, SystemId::NAOMI, SystemId::ATOMISWAVE};
 
 // The consoles of this build in the standard order (any not in it after them).
@@ -1604,6 +1650,11 @@ constexpr ConsoleNote CONSOLE_NOTES[] = {
     // (00.90. The 7800's and the Jaguar's BIOS are optional: their games start without it.)
     {SystemId::A2600, "Atari 2600 (VCS) cartridges", nullptr, ".a26, or a .bin of 64 KB or less, or a .zip of one"},
     {SystemId::A7800, "Atari 7800 cartridges", nullptr, ".a78 (with its header), or a .zip of one"},
+#ifdef EMUSUNI_LYNX
+    // (Its boot ROM is optional: the games start without it.)
+    {SystemId::LYNX, "Atari Lynx cartridges", "Optional: lynxboot.img in /data/EmuSuNi/system",
+     ".lnx (with its header), .lyx, or a .zip of one"},
+#endif
     // (Experimental as the Saturn: the 3D games are slower than the console. Its number pad: the touchpad, Emulator.cpp.)
     {SystemId::JAGUAR, "Atari Jaguar cartridges (experimental); its number pad on the touchpad", nullptr,
      ".j64, .jag (homebrew: .abs, .cof), or a .zip of one"},
@@ -2104,6 +2155,9 @@ public:
     m_read_wake.notify_all();
     if (m_read_thread.joinable())
       m_read_thread.join();
+    m_discover_progress.stop = true;  // (One Folder for All Consoles' look under way: it ends at its next file)
+    if (m_discover.valid())
+      m_discover.wait();
     m_dl_cancel = true;
     if (m_dl_thread.joinable())
       m_dl_thread.join();
@@ -2210,6 +2264,7 @@ private:
     std::string covers_on;                         // Settings -> Covers Saved On
     Library::Places known;                         // the places the menu had (a look: the games read when they changed)
     int only = -1;  // ((02.04) the games of that console (a SystemId) alone - its tab's Square -, -1 every console's
+    bool drive_folders = true;  // Roms/<console> made on the drives where missing (not with One Folder for All Consoles)
   };
   struct ReadDone
   {
@@ -2286,7 +2341,7 @@ private:
   void PlacesFound(const Library::Places& places);
   // Every console's Roms/<key> made where it is missing: the internal storage and the drives a player keeps games
   // on (Library::GameRomsFolders); one line in the log per folder.
-  void MakeFolders(const std::vector<std::string>& drives);
+  void MakeFolders(const std::vector<std::string>& drives, bool drives_too = true);
   // Settings -> Consoles Shown: the tabs and the XMB's columns follow it (every frame: the tour's "set" too).
   std::string ShownMode() const;
   std::string ShownDetail() const;
@@ -3118,6 +3173,7 @@ private:
   void DrawCollectionGames(ImDrawList* dl, float alpha, int c);
   void DrawCollectionHome(ImDrawList* dl, float alpha);
   bool JumpLetter(int direction);              // Collection's L2 / R2: the previous or next first letter
+  bool RandomGame();                           // (Issue 132) the list goes to another of its games, picked at random
   uint32_t SpineColor(int game);               // its cover's colour, once known (else its console's)
   void LoadSpineColors();
   void KeepSpineColor(const std::string& key, const ImageRGBA& image);
@@ -3596,6 +3652,8 @@ private:
 
   std::string m_browse_dir;  // Game Folder browser: the folder shown ("" = the places)
   SystemId m_browse_system = SystemId::SNES;  // whose game folder it picks
+  // (One Folder for All Consoles) The browser picks the folder every console's games are in, not one console's.
+  bool m_browse_all = false;
   float m_tab_pos = 0.0f;
   // A page of Settings fades in where its list was (and the list again when it closes).
   int m_drawn_category = -1;
@@ -3628,6 +3686,21 @@ private:
   std::string m_toast;  // a short notice at the top ("Added to Favorites")
   int m_toast_icon = 0;  // 1 a star, 2 an empty star
   float m_toast_time = 0.0f;
+  // (A player: "el escaneo debe mostrar indicador con detalles del escaneo") The read's floating status: how long the
+  // read under way has lasted (shown from 0.8 s: a start's read of folders already known is over before), and whether
+  // it was shown (its end then says how many games there are).
+  float m_scan_time = 0.0f;
+  bool m_scan_shown = false;
+  void DrawScanStatus(ImDrawList* dl, float dt);
+  void DrawScanPanel(ImDrawList* dl, float alpha, float time, const std::string& title, const std::string& counts,
+                     const std::string& folder, float part);
+  // (One Folder for All Consoles) Each console's folder being looked for in m_discover_root, on a thread
+  // (Library::DiscoverFolders): its result taken by DrawScanStatus when it ends (ApplyDiscovery).
+  std::future<Library::Discovery> m_discover;
+  Library::ScanProgress m_discover_progress;
+  std::string m_discover_root;
+  float m_discover_time = 0.0f;
+  void ApplyDiscovery(const Library::Discovery& found);
   float m_toast_length = 2.2f;  // ((01.91) ShowToast's seconds: the fade in counts from it)
 
   // The user's names for games (key -> name).
@@ -3898,6 +3971,7 @@ void Menu::Impl::AskRead(bool games, bool covers, int only)
   ask.covers = covers || games;
   ask.only = games && m_games_known && only >= 0 && only < SYSTEM_COUNT ? only : -1;  // ((02.04) no games yet: all)
   ask.chosen = ChosenFolders();
+  ask.drive_folders = m_prefs.auto_root.empty();
   ask.covers_on = Settings::Get("covers_on");
   ask.known = m_places;
   {
@@ -4007,7 +4081,7 @@ void Menu::Impl::ReadMain()
       m_read_busy_games = ask.games;
       m_read_busy_only = ask.games ? ask.only : -1;
       m_read_progress.stop = false;
-      m_read_progress.games = 0;
+      m_read_progress.Restart();  // (its games and the floating status's counts from none)
     }
     ReadDone done;
     const bool complete = ReadNow(ask, &done);
@@ -4054,7 +4128,9 @@ bool Menu::Impl::ReadNow(const ReadAsk& ask, ReadDone* done)
   }
   if (games)
   {
-    MakeFolders(drives);  // (first: the folders made are found below, the next look sees the same places)
+    // (One Folder for All Consoles: the player's games are in folders named their own way, each console's found by
+    // what it holds; no Roms/<console> made on the drives, empty, among them.)
+    MakeFolders(drives, ask.drive_folders);  // (first: the folders made are found below, the next look sees the same places)
     done->places = Library::FindPlaces(m_data_dir, drives);
   }
   done->usb_covers = Library::UsbCoversFolder(done->places.drives);
@@ -5706,11 +5782,12 @@ void Menu::Impl::PlacesFound(const Library::Places& places)
 // one, never one that looks like the PS4's own storage (Library::GameRomsFolders). Only what is missing is made
 // (one look at each Roms folder); a read-only or full drive stops at its first failure and is said once. One line
 // in the log per folder: the first time, then only when something is made.
-void Menu::Impl::MakeFolders(const std::vector<std::string>& drives)
+// (`drives_too` false - One Folder for All Consoles -: the internal storage's only, none on the drives.)
+void Menu::Impl::MakeFolders(const std::vector<std::string>& drives, bool drives_too)
 {
   const std::string found = Library::FindEntry(m_data_dir, "Roms");  // (its own spelling)
   std::vector<std::string> folders = {found.empty() ? m_data_dir + "/Roms" : found};
-  for (const std::string& roms : Library::GameRomsFolders(drives))
+  for (const std::string& roms : drives_too ? Library::GameRomsFolders(drives) : std::vector<std::string>())
     folders.push_back(roms);
   for (const std::string& roms : folders)
   {
@@ -5941,6 +6018,10 @@ void Menu::Impl::OpenGameFolders()
   m_panel.open = true;
   m_panel.setting = SET_FOLDERS;
   m_panel.title = "Game Folders";
+  // (One Folder for All Consoles: the folder all the games are in, each console's own found in it by what it holds.)
+  m_panel.rows.push_back({"Every Console", "", "", true});
+  // (Its value: the folder the consoles' own were last looked for in.)
+  m_panel.rows.push_back({"One Folder for All Consoles", m_prefs.auto_root, "folder:*"});
   for (const System& system : Systems())
   {
     m_panel.rows.push_back({system.name, "", "", true});
@@ -6073,7 +6154,7 @@ void Menu::Impl::OpenFolderBrowser(const std::string& path)
   m_panel = {};
   m_panel.open = true;
   m_panel.setting = SET_GAMES_DIR;
-  m_panel.title = std::string("Game Folder: ") + system.name;
+  m_panel.title = std::string("Game Folder: ") + (m_browse_all ? "All Consoles" : system.name);
   m_browse_dir = path;
   std::vector<SettingRow> rows;
   std::error_code ec;
@@ -6115,9 +6196,17 @@ void Menu::Impl::OpenFolderBrowser(const std::string& path)
         folders.push_back(name);
     }
     std::sort(folders.begin(), folders.end());
-    const int games = Library::CountGames(path, m_browse_system);
-    rows.push_back({"Use This Folder", std::to_string(games) + (games == 1 ? " game" : " games"),
-                    "usedir"});
+    if (m_browse_all)
+    {
+      // (One Folder for All Consoles: no count - its games are in its subfolders, read when it is chosen.)
+      rows.push_back({"Use This Folder", "All Consoles", "usedir"});
+    }
+    else
+    {
+      const int games = Library::CountGames(path, m_browse_system);
+      rows.push_back({"Use This Folder", std::to_string(games) + (games == 1 ? " game" : " games"),
+                      "usedir"});
+    }
     std::string parent = std::filesystem::path(path).parent_path().string();
     if (parent.empty())
       parent = "/";
@@ -7952,9 +8041,16 @@ void Menu::Impl::ChangeSettingRow(int direction)
   }
   if (m_panel.setting == SET_FOLDERS)
   {
+    if (direction > 0 && row.key == "folder:*")
+    {
+      m_browse_all = true;  // (One Folder for All Consoles: from the places)
+      OpenFolderBrowser({});
+      return;
+    }
     const System* system = row.key.rfind("folder:", 0) == 0 ? SystemByKey(row.key.substr(7)) : nullptr;
     if (direction > 0 && system)
     {
+      m_browse_all = false;
       m_browse_system = system->id;
       OpenFolderBrowser(GamesFolder(system->id));
     }
@@ -7984,6 +8080,25 @@ void Menu::Impl::ChangeSettingRow(int direction)
     if (row.key.rfind("dir:", 0) == 0)
     {
       OpenFolderBrowser(row.key.substr(4));
+    }
+    else if (row.key == "usedir" && m_browse_all)
+    {
+      // (One Folder for All Consoles) Each console's folder is looked for in this one, by what the folders hold
+      // (Library::DiscoverFolders, on a thread: it lists the folders and opens some of their files); DrawScanStatus
+      // shows it going and ApplyDiscovery gives the consoles their folders when it ends.
+      if (m_discover.valid())
+        return;  // (one under way)
+      m_discover_root = m_browse_dir;
+      m_discover_time = 0.0f;
+      m_discover_progress.stop = false;
+      m_discover_progress.Restart();
+      LogF("menu: One Folder for All Consoles: looking in %s", m_discover_root.c_str());
+      m_discover = std::async(std::launch::async, [this, root = m_discover_root] {
+        return Library::DiscoverFolders(root, &m_discover_progress);
+      });
+      m_browse_all = false;
+      m_panel.open = false;
+      Play("confirm");
     }
     else if (row.key == "usedir")
     {
@@ -8778,6 +8893,10 @@ void Menu::Impl::OpenGameOptions()
   }
   if (IsFlycast(game.rom.system) && game.rom.system != SystemId::DC)
     m_panel.options.erase(std::find(m_panel.options.begin(), m_panel.options.end(), "Cheats"));
+  // (Issue 132) Random Game, after Start: this list goes to another of its games, picked at random (the All tab: any
+  // game; a console's tab: one of that console's). Only in a list with another game to go to.
+  if (std::count_if(items.begin(), items.end(), [](const Item& item) { return item.game >= 0; }) > 1)
+    m_panel.options.insert(m_panel.options.begin() + 1, "Random Game");
   // ((01.27) OpenBOR's and the PS Vita's cores have no states: the in-game menu has no Load State for them.)
   bool no_states = false;
 #ifdef EMUSUNI_OPENBOR
@@ -12092,6 +12211,12 @@ void Menu::Impl::HandleInput(uint32_t pressed)
       {
         m_panel.open = false;
         ActivateItem(item);
+        return;
+      }
+      if (choice == "Random Game")
+      {
+        m_panel.open = false;
+        RandomGame();  // (Issue 132: Triangle, Random Game again picks another)
         return;
       }
       if (choice == "Add to Favorites" || choice == "Remove from Favorites")
@@ -24382,6 +24507,37 @@ void Menu::Impl::DrawCategoryIcon(ImDrawList* dl, Category category, ImVec2 c, f
     break;
   }
 #endif
+#ifdef EMUSUNI_LYNX
+// (With the Lynx: the places of the consoles before it that this build hasn't, never shown, as above.)
+#if !defined(EMUSUNI_OPENBOR) && !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  case Category::NoOpenborGames:
+#endif
+#if !defined(EMUSUNI_VITA) && !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  case Category::NoVitaGames:
+#endif
+#if !defined(EMUSUNI_MUGEN) && !defined(EMUSUNI_GAMECUBE)
+  case Category::NoMugenGames:
+#endif
+#ifndef EMUSUNI_GAMECUBE
+  case Category::NoGamecubeGames:
+#endif
+    break;
+  case Category::LynxGames:
+  {
+    // The Lynx seen from the front: the long body with its screen in the middle, the D-pad on the left, the two
+    // buttons on the right (no overlap: the colour can be see-through).
+    const ImU32 hole = IM_COL32(0, 0, 0, 130);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.98f, c.y - r * 0.46f), ImVec2(c.x + r * 0.98f, c.y + r * 0.46f), color,
+                      r * 0.2f);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.34f, c.y - r * 0.28f), ImVec2(c.x + r * 0.34f, c.y + r * 0.2f), hole,
+                      r * 0.04f);  // the screen
+    dl->AddRectFilled(ImVec2(c.x - r * 0.78f, c.y - r * 0.06f), ImVec2(c.x - r * 0.5f, c.y + r * 0.04f), hole);
+    dl->AddRectFilled(ImVec2(c.x - r * 0.69f, c.y - r * 0.15f), ImVec2(c.x - r * 0.59f, c.y + r * 0.13f), hole);
+    dl->AddCircleFilled(ImVec2(c.x + r * 0.58f, c.y + r * 0.08f), r * 0.08f, hole, 12);
+    dl->AddCircleFilled(ImVec2(c.x + r * 0.78f, c.y - r * 0.1f), r * 0.08f, hole, 12);
+    break;
+  }
+#endif
   case Category::Favorites:
     DrawFavoritesIcon(dl, c, s, r * 0.95f, color);  // ((02.09) its own picture, else the star)
     break;
@@ -24983,6 +25139,9 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
         if (const auto why = m_cover_why.find(row.key.substr(8)); why != m_cover_why.end())
           help += "\n" + why->second;
       }
+      else if (row.key == "folder:*")  // (One Folder for All Consoles: before the consoles' own rows)
+        help = "Choose the folder that holds all your games. Each console's folder is found in it by what the folders "
+               "hold, whatever their names.";
       else if (row.key.rfind("folder:", 0) == 0)
         help = "Cross: choose a folder of this console's games (its subfolders count too). Roms/<console> on a "
                "USB drive and in /data/EmuSuNi are looked in anyway.";
@@ -25009,6 +25168,9 @@ void Menu::Impl::DrawSidePanel(ImDrawList* dl, float dt)
         help = "Cross picks this console up; Up / Down move it; Cross again puts it down. Left / Right move it at once.";
       else if (row.key.rfind("ctlsys:", 0) == 0)
         help = "Cross: this console's buttons on the DualShock 4.";
+      else if (row.key == "usedir" && m_browse_all)
+        help = "Choose the folder that holds all your games. Each console's folder is found in it by what the folders "
+               "hold, whatever their names.";
       else if (row.key == "usedir")
         help = "Cross: look for games in this folder and its subfolders.";
       // RetroAchievements (00.73).
@@ -25697,7 +25859,7 @@ void Menu::Impl::Draw(float dt)
   DrawFriendInvite(dl, dt);  // ((01.92) a friend's invitation, as well)
   // ((02.02, Biblioteca grande) No game to show yet and the first read under way: how many it has found, on Showcase's
   // pages too (the other looks say it in their empty lists) - a big USB drive's first read takes minutes.)
-  if (Showcase() && m_reading_shown >= 0 && m_games.empty() && m_toast_time <= 0.0f)
+  if (Showcase() && m_reading_shown >= 0 && m_games.empty() && m_toast_time <= 0.0f && !m_scan_shown)
   {
     const int console = ReadingConsole();  // ((02.04) one console's read: its name)
     const std::string reading =
@@ -25710,6 +25872,7 @@ void Menu::Impl::Draw(float dt)
     dl->AddRect(p0, p1, Rgba(CurrentTheme().wave, 0.9f), h * 0.5f, 0, 2.0f);
     Text(dl, m_bold, 30, ImVec2(p0.x + 32, y + 11), Rgba(0xFFFFFF, 1.0f), reading, false);
   }
+  DrawScanStatus(dl, dt);  // (the read of the games under way: what it is doing)
   DrawToast(dl, dt);
   DrawNowPlaying(dl);  // ((02.10) the song's name a few seconds; (02.11) at the top left)
   if (Library() && m_panel.slide < 0.5f && m_online_ask < 0 && !m_friend_invite_open)
@@ -26263,6 +26426,9 @@ void Menu::Impl::DrawLibrary(ImDrawList* dl, float dt)
 #endif
 #ifdef EMUSUNI_GAMECUBE
   case Category::GamecubeGames:
+#endif
+#ifdef EMUSUNI_LYNX
+  case Category::LynxGames:
 #endif
   case Category::Favorites:
     if (Collection())
@@ -29795,6 +29961,31 @@ uint32_t Menu::Impl::SpineColor(int game)
   return g.rom.region.find("Japan") == 0 ? system.color_japan : system.color;
 }
 
+// (Issue 132) The list goes to another of its games, picked at random - never the one it is on, so that choosing it
+// again always moves. Seeded by the clock, as online play's codes (the PS4's std::random_device isn't relied on).
+bool Menu::Impl::RandomGame()
+{
+  const auto& items = m_items[m_category];
+  const int count = static_cast<int>(items.size());
+  int& selected = m_selected[m_category];
+  std::vector<int> others;
+  for (int i = 0; i < count; i++)
+  {
+    if (i != selected && items[static_cast<size_t>(i)].game >= 0)
+      others.push_back(i);
+  }
+  if (others.empty())
+    return false;
+  static std::mt19937 rng(static_cast<uint32_t>(Clock::now().time_since_epoch().count()));
+  const int to = others[std::uniform_int_distribution<size_t>(0, others.size() - 1)(rng)];
+  if (std::abs(to - selected) > 12)
+    m_item_pos[m_category] = static_cast<float>(to);  // (far: there at once, as JumpLetter)
+  selected = to;
+  m_show_actions = false;
+  Play("move");
+  return true;
+}
+
 bool Menu::Impl::JumpLetter(int direction)
 {
   auto& items = m_items[m_category];
@@ -31367,6 +31558,155 @@ void Menu::Impl::DrawToast(ImDrawList* dl, float dt)
   else if (m_toast_icon == 2)
     DrawStar(dl, ImVec2(p0.x + 46, y + h * 0.5f), 16.0f, Rgba(0x000000, 0.0f), Rgba(0xFFD34D, a));
   Text(dl, m_bold, 30, ImVec2(p0.x + 32 + icon_w, y + 11), Rgba(0xFFFFFF, a), m_toast, false);
+}
+
+// (A player, of One Folder for All Consoles: "el escaneo debe mostrar indicador con detalles del escaneo o una status
+// bar, o una notificación flotante para saber qué está haciendo") The read of the games under way, floating under the
+// toast: the console whose games it is reading, the folders and files read and the games found so far, the folder read
+// last (as the drive spells it: not translated) and a bar - the consoles read of all of them, with a light moving
+// along it while the read goes on (the first console's read of a folder they all share is most of the work: it lists
+// every folder and looks inside every .zip). From 0.8 s of read, so a start's quick one doesn't flash; when one that
+// was shown ends, a toast says how many games there are.
+void Menu::Impl::DrawScanStatus(ImDrawList* dl, float dt)
+{
+  // (One Folder for All Consoles) Each console's folder being looked for: the same panel, the folders and files it
+  // has listed and the files it has looked inside; its end gives the consoles their folders (ApplyDiscovery).
+  if (m_discover.valid())
+  {
+    if (m_discover.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+      const Library::Discovery found = m_discover.get();  // (no longer valid(): the read that follows is drawn below)
+      ApplyDiscovery(found);
+    }
+    else
+    {
+      m_discover_time += dt;
+      if (m_bold && m_font)
+        DrawScanPanel(dl, std::clamp(m_discover_time / 0.25f, 0.0f, 1.0f), m_discover_time, "Reading your games...",
+                      std::to_string(m_discover_progress.folders.load()) + " folders  -  " +
+                          std::to_string(m_discover_progress.files.load()) + " files",
+                      m_discover_progress.Folder(), 0.0f);
+      return;
+    }
+  }
+  if (ReadingGames() < 0)
+  {
+    if (m_scan_shown)
+      ShowToast("Done  -  " + std::to_string(m_games.size()) + (m_games.size() == 1 ? " game" : " games"), 0, 4.0f);
+    m_scan_time = 0.0f;
+    m_scan_shown = false;
+    return;
+  }
+  m_scan_time += dt;
+  if (m_scan_time < 0.8f || !m_bold || !m_font)
+    return;
+  m_scan_shown = true;
+  const int console = m_read_progress.console.load();
+  const int total = std::max(1, static_cast<int>(Systems().size()));
+  const bool one = ReadingConsole() >= 0;  // (one console's read: no "of all of them")
+  const float part = one ? 0.0f : std::clamp(static_cast<float>(m_read_progress.consoles.load()) / total, 0.0f, 1.0f);
+  const bool named = console >= 0 && console < SYSTEM_COUNT && HasSystem(static_cast<SystemId>(console));
+  DrawScanPanel(dl, std::clamp((m_scan_time - 0.8f) / 0.25f, 0.0f, 1.0f), m_scan_time,
+                named ? "Reading the games of " + std::string(GetSystem(static_cast<SystemId>(console)).name) + "..." :
+                        std::string("Reading your games..."),
+                std::to_string(m_read_progress.folders.load()) + " folders  -  " +
+                    std::to_string(m_read_progress.files.load()) + " files  -  " +
+                    std::to_string(m_read_progress.games.load()) + " found so far",
+                m_read_progress.Folder(), part);
+}
+
+// The floating status's panel: a title, the counts, the folder read last (as the drive spells it: not translated,
+// its end kept when it is too long) and the bar - `part` of it filled, a light moving along it.
+void Menu::Impl::DrawScanPanel(ImDrawList* dl, float a, float time, const std::string& title, const std::string& counts,
+                               const std::string& folder_read, float part)
+{
+  const Theme& theme = CurrentTheme();
+  constexpr float PANEL_W = 820.0f, PANEL_H = 156.0f, PAD = 30.0f, TOP = 196.0f;
+  const ImVec2 p0(W * 0.5f - PANEL_W * 0.5f, TOP), p1(W * 0.5f + PANEL_W * 0.5f, TOP + PANEL_H);
+  dl->AddRectFilled(p0, p1, Rgba(0x000000, 0.84f * a), 20.0f);
+  dl->AddRect(p0, p1, Rgba(theme.wave, 0.9f * a), 20.0f, 0, 2.0f);
+  const float inner = PANEL_W - PAD * 2.0f;
+  Text(dl, m_bold, 28, ImVec2(p0.x + PAD, p0.y + 16), Rgba(0xFFFFFF, a), Fit(m_bold, 28, title, inner), false);
+  Text(dl, m_font, 24, ImVec2(p0.x + PAD, p0.y + 56), Rgba(0xFFFFFF, 0.86f * a), Fit(m_font, 24, counts, inner), false);
+  std::string folder = folder_read;
+  const auto width = [this](const std::string& text) { return m_font->CalcTextSizeA(22, FLT_MAX, 0.0f, text.c_str()).x; };
+  if (width(folder) > inner)
+  {
+    while (folder.size() > 4 && width("..." + folder) > inner)
+    {
+      size_t cut = 1;  // (a whole UTF-8 character)
+      while (cut < folder.size() && (static_cast<unsigned char>(folder[cut]) & 0xC0) == 0x80)
+        cut++;
+      folder.erase(0, cut);
+    }
+    folder = "..." + folder;
+  }
+  dl->AddText(m_font, 22, ImVec2(p0.x + PAD, p0.y + 90), Rgba(0xFFFFFF, 0.6f * a), folder.c_str());
+  const ImVec2 b0(p0.x + PAD, p1.y - 26), b1(p1.x - PAD, p1.y - 18);
+  dl->AddRectFilled(b0, b1, Rgba(0xFFFFFF, 0.16f * a), 4.0f);
+  if (part > 0.0f)
+    dl->AddRectFilled(b0, ImVec2(b0.x + inner * part, b1.y), Rgba(theme.wave, a), 4.0f);
+  const float light = 0.14f * inner, at = std::fmod(time * 0.55f, 1.0f) * (inner - light);
+  dl->AddRectFilled(ImVec2(b0.x + at, b0.y), ImVec2(b0.x + at + light, b1.y), Rgba(0xFFFFFF, 0.5f * a), 4.0f);
+}
+
+// (One Folder for All Consoles, a player: "que escanee el contenido y resuelva a qué consola pertenece") The folders
+// found become the consoles' own, as if each had been chosen by hand in Game Folders - a console alone in its folder
+// has its .zip files as its games without their being opened, as before. A console none was found for keeps its
+// folder, but one left at the folder looked in (00.27's first builds gave it to every console) goes back to its
+// default one. The Roms/<console> folders the app made on the drives go, those left empty (remove() takes no folder
+// with something in it), and none is made there again. The log says each console's folder, about how many games, and
+// the files that are no console's by their extension.
+void Menu::Impl::ApplyDiscovery(const Library::Discovery& found)
+{
+  if (found.stopped)
+    return;
+  std::string unknown;
+  for (size_t i = 0; i < found.unknown.size() && i < 8; i++)
+    unknown += (unknown.empty() ? "" : ", ") + found.unknown[i].first + " x" + std::to_string(found.unknown[i].second);
+  if (!unknown.empty())
+    LogF("menu: One Folder for All Consoles: no console's: %s", unknown.c_str());
+  if (found.consoles == 0)
+  {
+    LogF("menu: One Folder for All Consoles: %s: no console's games found", m_discover_root.c_str());
+    ShowToast("No games found", 0, 4.0f);
+    Play("error");
+    return;
+  }
+  for (const System& system : Systems())
+  {
+    const size_t id = static_cast<size_t>(system.id);
+    const std::string& folder = found.folder[id];
+    if (!folder.empty())
+    {
+      m_prefs.games_dirs[system.key] = folder == DefaultFolder(system) ? "" : folder;
+      LogF("menu: One Folder for All Consoles: %s: %s (about %d games)", system.key, folder.c_str(), found.games[id]);
+    }
+    else if (const auto chosen = m_prefs.games_dirs.find(system.key);
+             chosen != m_prefs.games_dirs.end() && chosen->second == m_discover_root)
+    {
+      chosen->second.clear();
+    }
+  }
+  m_prefs.auto_root = m_discover_root;
+  m_prefs.Save(UserDir() + "/xmb.ini");
+  int removed = 0;
+  for (const std::string& roms : Library::GameRomsFolders(Library::UsbDrives()))
+  {
+    for (const System& system : Systems())
+    {
+      const std::string made = Library::FindEntry(roms, system.key);
+      std::error_code ec;
+      if (!made.empty() && made != found.folder[static_cast<size_t>(system.id)] && std::filesystem::remove(made, ec))
+        removed++;
+    }
+  }
+  if (removed > 0)
+    LogF("menu: One Folder for All Consoles: %d empty Roms/<console> folders removed from the drives", removed);
+  RefreshGames();
+  OpenGameFolders();  // (each console with its folder: what was found)
+  ShowToast("Done  -  " + std::to_string(found.consoles) + " consoles", 0, 4.0f);
+  Play("confirm");
 }
 
 // Saved Data: the games with saves on the left, the selected game's save states (pictures) on the

@@ -431,6 +431,7 @@ bool HasBios(const std::string& sys, const std::string& key)
       // (00.90) Atari's optional ones, right in system (ProSystem's names; Virtual Jaguar's: src/Emulator.cpp).
       {"atari7800", {"7800 BIOS (U).rom", "7800 BIOS (E).rom"}},
       {"atarijaguar", {"[BIOS] Atari Jaguar (World).j64", "jagboot.rom"}},
+      {"lynx", {"lynxboot.img"}},  // (the Lynx's, optional too: Handy's name)
   };
   const auto it = NAMES.find(key);
   if (it != NAMES.end())
